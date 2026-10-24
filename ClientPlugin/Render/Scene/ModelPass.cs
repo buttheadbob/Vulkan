@@ -425,7 +425,7 @@ internal sealed unsafe class ModelPass : IDisposable
             };
 
             api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Compute, palettePipeline);
-            api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.Compute,
+            api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
                 0, (uint)sizeof(PalettePushConstants), &palettePush);
             api.vkCmdDispatch(commands, (uint)((indexCount + 63) / 64), 1, 1);
 
@@ -461,7 +461,7 @@ internal sealed unsafe class ModelPass : IDisposable
             };
 
             api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Compute, skinningPipeline);
-            api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.Compute,
+            api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
                 0, (uint)sizeof(SkinningPushConstants), &push);
             api.vkCmdDispatch(commands, (lod.VertexCount + 63) / 64, 1, 1);
 
@@ -519,6 +519,12 @@ internal sealed unsafe class ModelPass : IDisposable
     public bool ShadowPassRecorded { get; private set; }
 
     public GpuDiagnosticsCounters Diagnostics => gpuDraws.Counters;
+
+    public void DumpDrawBuckets(int frameSlot)
+    {
+        for (var i = 0; i < FrameLoop.FramesInFlight; i++)
+            gpuDraws.DumpFrame(i, context.Bindless.WrittenTextureSlotCount);
+    }
 
     // CPU profiling for the diagnostics log.
     public double LastSkinningMs { get; private set; }
@@ -1260,7 +1266,11 @@ internal sealed unsafe class ModelPass : IDisposable
             var actor = cached.Actor;
             var state = actorStates[cached.LodStateIndex];
             var skip = (actor.Flags & (RenderFlags.SkipInMainView | RenderFlags.SkipInForward)) != 0;
-            if (!actor.Visible || skip)
+            // BuildActorState leaves Instances 0 when the actor's instance range is missing or not a
+            // cube buffer. Do not re-enable it here: parts carry the Instanced material flag from
+            // HasInstances, and drawing them without an instance buffer fetches from address 0.
+            var instancesValid = !actor.HasInstances || state.Instances != 0;
+            if (!actor.Visible || skip || !instancesValid)
                 state.Flags &= ~GpuSceneActor.Visible;
             else
                 state.Flags |= GpuSceneActor.Visible;
@@ -1406,7 +1416,8 @@ internal sealed unsafe class ModelPass : IDisposable
         gpuDraws.Dispatch(commands, camera.CullingViewProjection, camera.Position,
             camera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f),
             allocation.Address, (uint)actorCount, partBuffers[frameSlot].DeviceAddress,
-            rangeBuffers[frameSlot].DeviceAddress, lodStateBuffers[frameSlot].DeviceAddress, lodding);
+            rangeBuffers[frameSlot].DeviceAddress, lodStateBuffers[frameSlot].DeviceAddress, lodding,
+            context.Bindless.WrittenTextureSlotCount);
         gpuSubmitted = true;
     }
 
@@ -1460,7 +1471,7 @@ internal sealed unsafe class ModelPass : IDisposable
             camera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f),
             actors, actorCount, partBuffers[frameSlot].DeviceAddress,
             rangeBuffers[frameSlot].DeviceAddress, lodStateBuffers[frameSlot].DeviceAddress, lodding,
-            skinnedOffset);
+            skinnedOffset, context.Bindless.WrittenTextureSlotCount);
         gpuSubmitted = true;
     }
 

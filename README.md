@@ -23,8 +23,10 @@ Implemented and verified in game:
 - **Voxel/planet rendering is always enabled**: the game clipmap supplies cells, meshes upload to device-local
   buffers, and stock ColorMetal/NormalGloss/Extensions textures are sampled with triplanar mapping, including
   snow/ice/rock/grass materials. Safety limits: 256 MB budget, 8192 draw cap, distance culling, `VULKAN_NO_VOXEL`
-  diagnostic mode, device-fault logging and a crash-loop marker. **Known blocker:** framing a tree still causes a
-  GPUVM page fault at address 0 even with voxels disabled; tree/foliage support remains open. Atmosphere, foliage
+  diagnostic mode, device-fault logging and a crash-loop marker. The former tree-camera GPUVM page fault at address 0
+  is fixed: the skinned-actor visibility refresh could re-enable actors whose instance buffer was missing, so an
+  instanced material draw fetched the instance buffer at null. The GPU culling now validates draw pointers and
+  material slots and skips invalid parts, and the vertex shaders reject null draw data. Atmosphere, foliage
   billboards/grass and voxel shadows are not implemented yet.
 - Cube instance buffers (generic instance buffers are stored but not drawn yet), per-actor LOD
   selection, frustum/view-distance culling.
@@ -70,8 +72,8 @@ Implemented and verified in game:
 
 Known rendering gaps (see the roadmap): reflection calibration against stock and probe quality on large, close
 surfaces (shadowed faces still lean on the ambient floor). `DECAL_CUTOUT` paneling/decals are now rendered;
-blended and projected decals are not. Still open: tree/foliage camera crash, voxel/planet atmosphere and foliage billboards; contact shadows/SSAO,
-LOD1+ shadow verification, skinned/transparent casters, SSAO/GTAO,
+blended and projected decals are not. Still open: voxel/planet atmosphere, foliage billboards/grass, voxel shadows,
+contact shadows/SSAO, LOD1+ shadow verification, skinned/transparent casters, SSAO/GTAO,
 additive glares, GPU particles, TAA/FSR 3, HDR output, video playback, Windows test pass.
 
 ## Requirements
@@ -114,7 +116,10 @@ For GPU debugging, the plugin supports `VULKAN_VALIDATION=1` and
 `VULKAN_VALIDATION_GPU=1` (GPU-assisted validation). If the Khronos layer is not installed system-wide,
 download the `vulkan-validationlayers` package, extract it, and point
 `VK_LAYER_PATH`/`LD_LIBRARY_PATH` at its `explicit_layer.d`/library directories. RADV fault reports can be
-combined with `AMD_DEBUG=hang` and `RADV_DEBUG=zerovram`.
+combined with `AMD_DEBUG=hang` and `RADV_DEBUG=hang,zerovram` (the hang dump names the faulting pipeline).
+The GPU culling also validates draw pointers and bindless material slots every frame and skips invalid parts;
+it logs a rate-limited `GPU draw validation: ...` warning and dumps its host-visible draw buckets on a device
+loss. `VULKAN_NO_PROBE=1` disables the reflection probe pass for isolation.
 
 For automated visual checks, the renderer supports `VULKAN_AUTOLOAD=<seconds>`,
 `VULKAN_SCREENSHOT=/path.png`, `VULKAN_SCREENSHOT_DELAY=<seconds>` and a long-duration test

@@ -91,6 +91,7 @@ public sealed class VulkanRender : IMyRender
     private int lastDrawnActors;
     private int reportedModelChanges;
     private int lastCulledActors;
+    private long lastInvalidMaterialLog;
 
     private double lastMessagesMs;
     private double lastUploadsMs;
@@ -198,11 +199,14 @@ public sealed class VulkanRender : IMyRender
             bloomPass = new BloomPass(gpu);
             skyboxPass = new SkyboxPass(gpu, sceneSamples);
             billboards = new BillboardPass(gpu, textures);
-            probePass = new ProbePass(gpu, modelPass, skyboxPass, billboards, voxelPass,
-                ProbeResolution(Config.Current.ReflectionProbeQuality));
-            // A cubemap capture is sampled through blurred mips; MSAA would multiply the probe's
-            // memory and bandwidth six times for no visible gain.
-            probePass.SetSamples(VkSampleCountFlags.Count1);
+            if (!probeDisabled)
+            {
+                probePass = new ProbePass(gpu, modelPass, skyboxPass, billboards, voxelPass,
+                    ProbeResolution(Config.Current.ReflectionProbeQuality));
+                // A cubemap capture is sampled through blurred mips; MSAA would multiply the probe's
+                // memory and bandwidth six times for no visible gain.
+                probePass.SetSamples(VkSampleCountFlags.Count1);
+            }
 
             settings = requested;
             ForwardWindowMode(force: true);
@@ -529,7 +533,16 @@ public sealed class VulkanRender : IMyRender
             UploadRenderSettings();
 
         var commands = frameLoop.Commands;
-        var transferValue = gpu.Transfer.Submit(commands);
+        ulong transferValue;
+        try
+        {
+            transferValue = gpu.Transfer.Submit(commands);
+        }
+        catch
+        {
+            modelPass?.DumpDrawBuckets(frameLoop.FrameSlot);
+            throw;
+        }
         gpu.Uploads.Record(commands);
         lastUploadsMs = Ms(stageStart);
         stageStart = Stopwatch.GetTimestamp();
@@ -543,6 +556,16 @@ public sealed class VulkanRender : IMyRender
                 sceneTargets.OitRevealSlot, sceneTargets.Extent);
         }
         var counters = modelPass?.Diagnostics ?? default;
+        if ((counters.InvalidMaterials != 0 || counters.InvalidDrawData != 0) &&
+            Environment.TickCount64 - lastInvalidMaterialLog > 1000)
+        {
+            lastInvalidMaterialLog = Environment.TickCount64;
+            RenderLog.Warning($"GPU draw validation: {counters.InvalidMaterials} invalid material part(s) " +
+                              $"(first part {counters.FirstInvalidPart}, slot {counters.FirstInvalidSlot}), " +
+                              $"{counters.InvalidDrawData} invalid pointer draw(s) " +
+                              $"(first part {counters.FirstInvalidDrawPart}, field {counters.FirstInvalidDrawKind}); " +
+                              $"written slot count {gpu.Bindless.WrittenTextureSlotCount}");
+        }
         gui.SetDiagnostics(new DiagnosticsStats
         {
             Visible = Config.Current.Diagnostics,
@@ -568,7 +591,15 @@ public sealed class VulkanRender : IMyRender
         gui.RecordTextLayout(commands);
         RecordFrame(commands);
         lastGuiMs = Ms(stageStart);
-        frameLoop.EndFrame(transferValue, gpu.Transfer.Timeline);
+        try
+        {
+            frameLoop.EndFrame(transferValue, gpu.Transfer.Timeline);
+        }
+        catch
+        {
+            modelPass?.DumpDrawBuckets(frameLoop.FrameSlot);
+            throw;
+        }
         var workMs = (Stopwatch.GetTimestamp() - workStart) * 1000.0 / Stopwatch.Frequency;
         rawFrameMilliseconds = workMs;
         frameMilliseconds = frameMilliseconds * 0.9 + workMs * 0.1;
@@ -949,6 +980,9 @@ public sealed class VulkanRender : IMyRender
         constants.SceneColor = sceneTargets.ColorSlot;
         constants.SceneDepth = sceneTargets.DepthSlot;
         constants.SceneGBuffer = sceneTargets.GBufferSlot;
+        // Bindless 2D slots below this value were written at least once. The model/culling shaders
+        // use it to reject corrupted material slots before they can sample an unbound descriptor.
+        constants.ScenePad = gpu.Bindless.WrittenTextureSlotCount;
 
         if (!probeDisabled && probePass is { HasActive: true })
         {

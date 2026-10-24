@@ -80,7 +80,7 @@ struct CullParams
     uint lodUpdate;
     uint actorCount;
     uint maxParts;
-    uint pad0;
+    uint textureSlotBound; // slots at or above this were never written (0 = validation disabled)
     uint64_t bucket0;
     uint64_t bucket1;
     uint64_t bucket2;
@@ -100,10 +100,62 @@ struct GpuDiagnostics
     uint instances;
     uint visibleActors;
     uint culledActors;
-    uint pad0;
-    uint pad1;
-    uint pad2;
+    uint invalidMaterials;
+    uint firstInvalidPart;
+    uint firstInvalidSlot;
+    uint invalidDrawData;
+    uint firstInvalidDrawPart;
+    uint firstInvalidDrawKind; // 1: vertices, 2: indices, 3: instances, 4: skinned vertices
 };
+
+// A material slot is valid when it is one of the fixed slots (0-3) or below the slot count that
+// was actually written. Sampling an unwritten bindless slot has no image and faults on RADV.
+bool validPartMaterial(DrawMaterial material, uint slotBound)
+{
+    if (slotBound == 0)
+        return true;
+    return material.colorMetal < slotBound && material.normalGloss < slotBound &&
+           material.extensions < slotBound && material.alphamask < slotBound;
+}
+
+uint invalidMaterialSlot(DrawMaterial material, uint slotBound)
+{
+    if (material.colorMetal >= slotBound) return material.colorMetal;
+    if (material.normalGloss >= slotBound) return material.normalGloss;
+    if (material.extensions >= slotBound) return material.extensions;
+    if (material.alphamask >= slotBound) return material.alphamask;
+    return 0xFFFFFFFFu;
+}
+
+bool rejectPart(ScenePart part, uint partIndex, uint slotBound, GpuDiagnostics* diag)
+{
+    if (slotBound == 0)
+        return false;
+    uint badSlot = invalidMaterialSlot(part.material, slotBound);
+    if (badSlot == 0xFFFFFFFFu)
+        return false;
+    InterlockedAdd(diag->invalidMaterials, 1u);
+    InterlockedMin(diag->firstInvalidPart, partIndex);
+    InterlockedMin(diag->firstInvalidSlot, badSlot);
+    return true;
+}
+
+// Returns 0 when the draw data will have valid pointers, otherwise the offending field. A skinned
+// draw replaces the vertex pointer with the skinning output; an instanced draw must carry an
+// instance buffer. Both are null when the corresponding GPU work has not produced data, and either
+// would make the vertex shader fetch from address 0.
+uint invalidDrawDataKind(SceneActor actor, ScenePart part)
+{
+    if (part.vertices == nullptr)
+        return 1;
+    if (part.indices == nullptr)
+        return 2;
+    if ((part.material.flags & 64u) != 0 && actor.instances == 0)
+        return 3;
+    if ((actor.flags & 8u) != 0 && actor.skinnedVertices == 0)
+        return 4;
+    return 0;
+}
 
 // Must match Scene/Model.slang (32 bytes of bones, packed ortho matrix, key color)
 struct CubeInstance
@@ -244,6 +296,9 @@ DrawData makeDrawData(SceneActor actor, ScenePart part, float3 camera, CullParam
         draw.instances = (CubeInstance*)0;
         draw.instanceStart = 0;
         draw.instanceCount = 1;
+        // Skinned draws are never instanced: clear the flag so the vertex shader never dereferences
+        // the (deliberately) null instance pointer.
+        draw.material.flags &= ~64u;
     }
     else
     {
@@ -356,8 +411,22 @@ void main(uint3 threadId : SV_DispatchThreadID)
         if (part.indexCount == 0 || part.vertices == nullptr || part.indices == nullptr)
             continue;
 
+        uint absolutePart = range.start + partIndex;
+        if (rejectPart(part, absolutePart, params.textureSlotBound, diag))
+            continue;
+        uint badKind = invalidDrawDataKind(actor, part);
+        if (badKind != 0)
+        {
+            InterlockedAdd(diag->invalidDrawData, 1u);
+            InterlockedMin(diag->firstInvalidDrawPart, absolutePart);
+            InterlockedMin(diag->firstInvalidDrawKind, badKind);
+            continue;
+        }
+
         uint slot;
         InterlockedAdd(counter[0], 1, slot);
+        if (slot >= params.maxParts)
+            break;
 
         uint instanceCount = (actor.flags & 8u) != 0 ? 1u : max(actor.instanceCount, 1u);
         InterlockedAdd(diag->triangles, (part.indexCount / 3u) * instanceCount);
@@ -397,9 +466,25 @@ void main(uint3 threadId : SV_DispatchThreadID)
     for (uint partIndex = 0; partIndex < shadowRange.count; partIndex++)
     {
         ScenePart part = push.parts[shadowRange.start + partIndex];
+        if (part.indexCount == 0 || part.vertices == nullptr || part.indices == nullptr)
+            continue;
+
+        uint absolutePart = shadowRange.start + partIndex;
+        if (rejectPart(part, absolutePart, params.textureSlotBound, diag))
+            continue;
+        uint badKind = invalidDrawDataKind(actor, part);
+        if (badKind != 0)
+        {
+            InterlockedAdd(diag->invalidDrawData, 1u);
+            InterlockedMin(diag->firstInvalidDrawPart, absolutePart);
+            InterlockedMin(diag->firstInvalidDrawKind, badKind);
+            continue;
+        }
 
         uint slot;
         InterlockedAdd(shadowCounter[0], 1, slot);
+        if (slot >= params.maxParts)
+            break;
 
         uint instanceCount = max(actor.instanceCount, 1u);
         DrawCommand command;

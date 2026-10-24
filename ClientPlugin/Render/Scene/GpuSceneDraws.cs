@@ -76,7 +76,7 @@ internal struct CullParams
     public uint LodUpdate;
     public uint ActorCount;
     public uint MaxParts;
-    public uint Pad0;
+    public uint TextureSlotBound;
     public ulong Bucket0;
     public ulong Bucket1;
     public ulong Bucket2;
@@ -189,7 +189,12 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         slot = frameSlot;
         // The fence for this slot was waited on, so the previous use's counters are complete.
         Counters = *(GpuDiagnosticsCounters*)diagnosticsBuffers[slot].Mapped;
-        *(GpuDiagnosticsCounters*)diagnosticsBuffers[slot].Mapped = default;
+        var counters = (GpuDiagnosticsCounters*)diagnosticsBuffers[slot].Mapped;
+        *counters = default;
+        counters->FirstInvalidPart = uint.MaxValue;
+        counters->FirstInvalidSlot = uint.MaxValue;
+        counters->FirstInvalidDrawPart = uint.MaxValue;
+        counters->FirstInvalidDrawKind = uint.MaxValue;
         EnsureCapacity(maxDraws);
         for (var bucket = 0; bucket < 4; bucket++)
             *(uint*)bucketBuffers[slot, bucket].Mapped = 0;
@@ -248,7 +253,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
 
     public void Dispatch(VkCommandBuffer commands, Matrix cullingViewProjection, Vector3D cameraPosition,
         float lodCoefficient, ulong actors, uint actorCount, ulong parts, ulong ranges, ulong lodStates,
-        MyNewLoddingSettings lodding)
+        MyNewLoddingSettings lodding, uint textureSlotBound)
     {
         if (actorCount == 0)
             return;
@@ -283,6 +288,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             LodUpdate = settings.IsUpdateEnabled ? 1u : 0u,
             ActorCount = actorCount,
             MaxParts = (uint)capacities[slot],
+            TextureSlotBound = textureSlotBound,
             Bucket0 = bucketBuffers[slot, 0].DeviceAddress,
             Bucket1 = bucketBuffers[slot, 1].DeviceAddress,
             Bucket2 = bucketBuffers[slot, 2].DeviceAddress,
@@ -310,7 +316,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         };
 
         api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Compute, pipeline);
-        api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.Compute,
+        api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
             0, (uint)sizeof(CullPushConstants), &push);
         api.vkCmdDispatch(commands, (actorCount + 63) / 64, 1, 1);
 
@@ -331,7 +337,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
 
     public void DispatchProbe(VkCommandBuffer commands, Matrix cullingViewProjection, Vector3D cameraPosition,
         float lodCoefficient, ulong actors, uint actorCount, ulong parts, ulong ranges, ulong lodStates,
-        MyNewLoddingSettings lodding, Vector3 skinnedOffset)
+        MyNewLoddingSettings lodding, Vector3 skinnedOffset, uint textureSlotBound)
     {
         if (actorCount == 0)
             return;
@@ -368,6 +374,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             LodUpdate = 0,
             ActorCount = actorCount,
             MaxParts = (uint)capacities[slot],
+            TextureSlotBound = textureSlotBound,
             Bucket0 = bucketBuffers[slot, 4].DeviceAddress,
             Bucket1 = bucketBuffers[slot, 5].DeviceAddress,
             Bucket2 = bucketBuffers[slot, 4].DeviceAddress,
@@ -387,7 +394,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             Params = paramsAllocation.Address,
         };
         api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Compute, pipeline);
-        api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.Compute,
+        api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
             0, (uint)sizeof(CullPushConstants), &push);
         api.vkCmdDispatch(commands, (actorCount + 63) / 64, 1, 1);
         var drawBarrier = new VkMemoryBarrier2
@@ -399,6 +406,61 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         };
         var drawDependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &drawBarrier };
         api.vkCmdPipelineBarrier2(commands, &drawDependency);
+    }
+
+    // Device-lost forensics: the bucket command and draw-data buffers are host visible, so after a
+    // fault we can print what the culling compute produced for that frame. Any draw with a null
+    // vertex/index pointer, an instanced draw without instances, or a material slot at or above the
+    // written texture range is reported with its command slot and world position.
+    public unsafe void DumpFrame(int frameSlot, uint textureSlotBound)
+    {
+        if (frameSlot < 0 || frameSlot >= FrameLoop.FramesInFlight)
+            return;
+
+        var capacity = capacities[frameSlot];
+        if (capacity == 0)
+            return;
+
+        for (var bucket = 0; bucket < 6; bucket++)
+        {
+            var buffer = bucketBuffers[frameSlot, bucket];
+            if (buffer == null)
+                continue;
+
+            var mapped = buffer.Mapped;
+            var count = *(uint*)mapped;
+            var draws = (GpuDrawData*)(mapped + CommandOffset + (ulong)capacity * 16);
+            var limit = Math.Min(count, (uint)capacity);
+            var bad = 0;
+            var reported = 0;
+            for (var i = 0u; i < limit; i++)
+            {
+                var draw = draws[i];
+                var instanced = (draw.Material.Flags & DrawMaterial.Instanced) != 0;
+                var invalid = draw.Vertices == 0 || draw.Indices == 0 ||
+                              (instanced && draw.Instances == 0) ||
+                              (textureSlotBound != 0 &&
+                               (draw.Material.ColorMetal >= textureSlotBound ||
+                                draw.Material.NormalGloss >= textureSlotBound ||
+                                draw.Material.Extensions >= textureSlotBound ||
+                                draw.Material.Alphamask >= textureSlotBound));
+                if (!invalid)
+                    continue;
+
+                bad++;
+                if (reported++ >= 8)
+                    continue;
+
+                RenderLog.Error($"GPU draw bucket {bucket} slot {i}: vertices 0x{draw.Vertices:X}, " +
+                                $"indices 0x{draw.Indices:X}, instances 0x{draw.Instances:X} x{draw.InstanceCount}, " +
+                                $"index {draw.IndexStart}+{draw.IndexCount}, flags 0x{draw.Material.Flags:X}, " +
+                                $"slots {draw.Material.ColorMetal}/{draw.Material.NormalGloss}/" +
+                                $"{draw.Material.Extensions}/{draw.Material.Alphamask}, " +
+                                $"world {draw.World3.X:F1},{draw.World3.Y:F1},{draw.World3.Z:F1}");
+            }
+
+            RenderLog.Error($"GPU draw bucket {bucket}: count {count}, capacity {capacity}, invalid {bad}");
+        }
     }
 
     public VkBuffer BucketBuffer(int bucket) => bucketBuffers[slot, bucket].Handle;

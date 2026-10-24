@@ -308,7 +308,7 @@ internal sealed unsafe class GpuTextRenderer : IDisposable
             RunCount = (uint)batch.RunList.Count,
         };
         api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Compute, pipeline);
-        api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.Compute,
+        api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
             0, (uint)sizeof(TextPushConstants), &push);
         api.vkCmdDispatch(commands, ((uint)batch.RunList.Count + 63) / 64, 1, 1);
 

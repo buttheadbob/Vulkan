@@ -45,6 +45,17 @@ internal sealed unsafe class BindlessDescriptors : IDisposable
     private GpuImage defaultCube;
 
     public uint MaxTextures { get; }
+
+    // Slots below this were allocated and written at least once. A material slot at or above this
+    // value was never written and its descriptor has no image (sampling it faults on RADV).
+    public uint WrittenTextureSlotCount
+    {
+        get
+        {
+            lock (sync)
+                return nextSlot;
+        }
+    }
     public VkDescriptorSetLayout SetLayout { get; private set; }
     public VkDescriptorPool Pool { get; private set; }
     public VkDescriptorSet Set { get; private set; }

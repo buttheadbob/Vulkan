@@ -197,6 +197,19 @@ struct VertexOutput
     nointerpolation uint drawIndex : TEXCOORD5;
 };
 
+VertexOutput invalidVertexOutput()
+{
+    VertexOutput output;
+    output.position = float4(2.0, 2.0, 2.0, 1.0); // outside the clip volume
+    output.uv = float2(0.0, 0.0);
+    output.normal = float3(0.0, 0.0, 1.0);
+    output.tangent = float4(1.0, 0.0, 0.0, 1.0);
+    output.worldPosition = float3(0.0, 0.0, 0.0);
+    output.colorMaskHsv = float4(0.0, 0.0, 0.0, 0.0);
+    output.drawIndex = 0;
+    return output;
+}
+
 [shader("vertex")]
 VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
     uint drawIndex : SV_DrawIndex)
@@ -216,6 +229,9 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
         // GPU-driven path: the draw command is non-indexed; the culling compute supplied the model's
         // index buffer, so fetch the index from device memory and then the vertex.
         DrawData draw = push.drawData[drawIndex];
+        if (draw.vertices == nullptr || draw.indices == nullptr ||
+            (((draw.material.flags & uint(MaterialFlags.Instanced)) != 0) && draw.instances == nullptr))
+            return invalidVertexOutput();
         uint index = draw.indices[draw.indexStart + vertexId];
         material = draw.material;
         vertex = draw.vertices[index];
@@ -229,6 +245,8 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     }
     else
     {
+        if (push.vertices == nullptr)
+            return invalidVertexOutput();
         material = *push.material;
         vertex = push.vertices[vertexId];
         world0 = push.world0;
@@ -237,6 +255,9 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
         world3 = push.world3;
         colorMaskHsv = push.colorMaskHsv;
     }
+
+    if ((material.flags & uint(MaterialFlags.Instanced)) != 0 && cubeInstances == nullptr)
+        return invalidVertexOutput();
 
     float4 position = vertex.position;
     float3 normal = unpackNormal(vertex.normal);
@@ -414,6 +435,15 @@ ShadowVertexOutput shadowMain(uint vertexId : SV_VertexID, uint instanceId : SV_
     uint drawIndex : SV_DrawIndex)
 {
     DrawData draw = push.drawData[drawIndex];
+    if (draw.vertices == nullptr || draw.indices == nullptr)
+    {
+        ShadowVertexOutput invalid;
+        invalid.position = float4(2.0, 2.0, 2.0, 1.0);
+        invalid.uv = float2(0.0, 0.0);
+        invalid.alphamask = 0;
+        invalid.flags = 0;
+        return invalid;
+    }
     uint index = draw.indices[draw.indexStart + vertexId];
     ModelVertex vertex = draw.vertices[index];
     float4 position = vertex.position;
@@ -448,8 +478,10 @@ ShadowVertexOutput shadowMain(uint vertexId : SV_VertexID, uint instanceId : SV_
 [shader("fragment")]
 void shadowFragment(ShadowVertexOutput input)
 {
+    uint slotBound = push.frame.scenePad;
     if ((input.flags & uint(MaterialFlags.AlphaMasked)) != 0 &&
-        (input.flags & uint(MaterialFlags.HasAlphamask)) != 0)
+        (input.flags & uint(MaterialFlags.HasAlphamask)) != 0 &&
+        (slotBound == 0 || input.alphamask < slotBound))
     {
         float alpha = sampleTexture(input.alphamask, SamplerSlot.LinearClamp, input.uv).r;
         if (alpha < 0.5)
@@ -554,6 +586,31 @@ FragmentOutput fragmentMain(VertexOutput input)
     DrawMaterial material = push.drawData != nullptr
         ? push.drawData[input.drawIndex].material
         : *push.material;
+    // Defensive: a slot at or above the written bindless range has no image and faults the GPU.
+    uint slotBound = push.frame.scenePad;
+    if (slotBound != 0)
+    {
+        if (material.colorMetal >= slotBound)
+        {
+            material.colorMetal = uint(TextureSlot.White);
+            material.flags &= ~uint(MaterialFlags.HasColorMetal);
+        }
+        if (material.normalGloss >= slotBound)
+        {
+            material.normalGloss = uint(TextureSlot.White);
+            material.flags &= ~uint(MaterialFlags.HasNormalGloss);
+        }
+        if (material.extensions >= slotBound)
+        {
+            material.extensions = uint(TextureSlot.White);
+            material.flags &= ~uint(MaterialFlags.HasExtensions);
+        }
+        if (material.alphamask >= slotBound)
+        {
+            material.alphamask = uint(TextureSlot.White);
+            material.flags &= ~uint(MaterialFlags.HasAlphamask);
+        }
+    }
     uint flags = material.flags;
 
     float4 cm = float4(1.0, 1.0, 1.0, 0.0);

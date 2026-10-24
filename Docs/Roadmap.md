@@ -17,8 +17,10 @@ below). The renderer now has IBL/eye adaptation, transparency/OIT, skinning, cul
 the dynamic reflection probe now updates **one face per frame** with a current/target blend and a distance-based
 close/far mip tier (see the newest 2026-10-24 entry); **voxel planets/asteroids are always enabled** and now use
 stock ColorMetal/NormalGloss/Extensions textures through a triplanar material buffer, with GPU budget,
-device-fault reporting and a crash-loop marker; **a tree-model camera path still reproduces a GPUVM page fault at
-address 0 even with voxels disabled**, so it is the current blocker for tree/foliage work; sun shadows are opt-in
+device-fault reporting and a crash-loop marker; **the tree-camera GPUVM page fault is fixed** (a skinned-actor
+visibility refresh re-enabled actors with a missing instance buffer, so instanced draws fetched the instance buffer
+at address 0; GPU culling now validates draw pointers/material slots and the vertex shaders reject null draw data);
+foliage billboards/grass, atmosphere and voxel shadows remain; sun shadows are opt-in
 and validated below. **Monitor selection fixed and verified by the user across restarts** (2026-10-17): the adapter (game
 "Video Adapter", an adapter+output pair) is now forwarded on adapter changes too, and the SDL window targets the
 matching display so fullscreen lands on the selected monitor. The world correctness pass is also in: all MWM LODs
@@ -187,10 +189,12 @@ Temporary lighting diagnostics and the flip env flags were removed. No shadow wo
    grow the host-visible buffers instead of rebuilding all 130k parts; the rebuild is now the largest load hitch at
    ~50-123 ms), upload actor state only when it changes, move skinned actors and transparent parts into GPU buckets,
    and keep the direct path only for unsupported techniques. Goal: no per-frame actor/part walk.
-3. **Voxel/tree blocker (highest priority)**: the planet surface with triplanar textures is stable, but framing a tree still causes a GPUVM page fault at address 0 even with voxels disabled. Reproduce with the tree debug camera, isolate the exact model/part/texture, then continue foliage/grass/atmosphere.
+3. **Voxel/foliage follow-up**: the tree-camera GPUVM fault is fixed (see the newest session entry). Continue with
+   foliage billboards/grass, atmosphere and voxel shadows; validate the new GPU draw/material validation in the
+   planet scene at 4K, and follow up on the validation-layer hazards listed in the newest entry.
 4. **G-buffer + motion vectors** (frame constants already carry the camera; add previous-frame matrices and the
    MRT pass) so TAA/FSR/GI can build on it.
-5. Remaining Phase 2: static/merge groups, world sprites/particles; voxel ground textures are in (trees/foliage camera crash, atmosphere and voxel shadows open); remaining Phase 1 odds: options
+5. Remaining Phase 2: static/merge groups, world sprites/particles; voxel ground textures are in (atmosphere, foliage billboards/grass and voxel shadows open); remaining Phase 1 odds: options
    presets.
 6. When flying away, watch the LOD histogram in the diagnostics overlay to confirm LOD switching.
 
@@ -272,7 +276,7 @@ Pulsar client plugin, that:
 | Monitor selection | The game's "Video Adapter" is an adapter+output pair (`MyAdapterInfo.OutputName`/`DesktopBounds`); SE stores its index (`VideoAdapter`). We forward `AdapterOrdinal` changes (not only window-mode changes) and select the SDL display whose bounds/name matches, via `SDL_SetWindowPosition(SDL_WINDOWPOS_CENTERED_DISPLAY(id), …)`: SDL records it as the pending fullscreen display even on Wayland, where moving a toplevel is refused. Done on LinuxCompat's SDL thread through reflection on `SdlRenderThread.Dispatch`. |
 | Winding / culling | D3D's default front face is **clockwise** (`FrontCounterClockwise=false`). Our projection negates `M22` for Vulkan, which cancels Vulkan's opposite framebuffer Y direction, so final screen-space winding stays clockwise: model pipelines use `FrontFace.Clockwise` + `CullMode.Back` (or `None` for `NoBackFaceCulling`). Pipelines that do not follow this will show holes/inside-out geometry. |
 | Image-based lighting | Static pass: `BackgroundCube.dds` is the depth-less background; `BackgroundCubeIndirect.dds` (10 prefiltered mips) gives diffuse irradiance (last mip) and roughness-based reflections; `ambient_brdf.dds` (R16G16F, linear) gives the split-sum BRDF. A camera-centred `ProbePass` captures the scene into a configurable 128²/256²/512² cubemap (restart required) and replaces the static cube for reflections. Cubemaps use their own bindless array (set 0, binding 2); sampling follows stock `ApplySkyboxOrientation`. The probe now renders **one face per frame** into a target cube; the target is copied from the completed cube at the start of each cycle, and `Environment.slang` blends current/target over a live-configurable time window (default 0.25 s), so reflections do not step. The completed cube is used directly between cycles. `Reflection close/far distance`, `far blur` and `minimum blur` select a smooth receiver-distance mip tier from the same live scene cube (no second scene pass and no sky-only far cube). The probe renders single-sample (no MSAA), with `ShadowEnabled = 0`; faces use the **plain stock projection** (no D3D→Vulkan flips). Captures use the **static skybox IBL** to avoid feedback. Thruster/glow billboards are included; voxels are **not** drawn into the probe by default (`VULKAN_VOXEL_PROBE=1` enables the old 3 km experiment). SSR is now **off by default** (optional metal/high-gloss sharpening); GGX prefiltering remains later work. A simple 1x1 exposure pass and Hable tonemapping are in place. |
-| Voxels / planets | Clipmap renderer in `VoxelPass`/`Voxel.slang`, **always enabled** (no user option): the game's `IMyLodController` supplies cells and the stock `MyMeshes` render-data provider; cell meshes are interleaved into a 24 B position+material/normal stream, uploaded to **device-local** buffers through `UploadQueue`, and drawn with standard vertex input + `DrawIndexed`. A persistent 256-entry material buffer holds stock ColorMetal/NormalGloss/Extensions bindless slots plus tiling and Far3Color; the fragment shader does stock-style triplanar sampling and uses gloss/AO. Safety: 256 MB device-local budget, per-cell validity/index/size checks, 8192 draw cap, 20 km main / 3 km probe cell distance, no probe voxels by default, `VULKAN_NO_VOXEL` diagnostic safe mode, `VK_EXT_device_fault` fault-address logging, and a crash-loop marker (written when drawing starts, cleared after 30 s stable; only logs now, does not disable voxels). Planet surface is verified with textures; **tree/foliage camera path still causes a GPUVM page fault at address 0 even with voxels disabled**. Atmosphere, foliage billboards/grass, voxel shadows and full tree/foliage material support remain. |
+| Voxels / planets | Clipmap renderer in `VoxelPass`/`Voxel.slang`, **always enabled** (no user option): the game's `IMyLodController` supplies cells and the stock `MyMeshes` render-data provider; cell meshes are interleaved into a 24 B position+material/normal stream, uploaded to **device-local** buffers through `UploadQueue`, and drawn with standard vertex input + `DrawIndexed`. A persistent 256-entry material buffer holds stock ColorMetal/NormalGloss/Extensions bindless slots plus tiling and Far3Color; the fragment shader does stock-style triplanar sampling and uses gloss/AO. Safety: 256 MB device-local budget, per-cell validity/index/size checks, 8192 draw cap, 20 km main / 3 km probe cell distance, no probe voxels by default, `VULKAN_NO_VOXEL` diagnostic safe mode, `VK_EXT_device_fault` fault-address logging, and a crash-loop marker (written when drawing starts, cleared after 30 s stable; only logs now, does not disable voxels). Planet surface is verified with textures; the former tree-camera GPUVM page fault is fixed (see the newest session entry). Atmosphere, foliage billboards/grass, voxel shadows and full tree/foliage material support remain. |
 | Transparent models | Glass/holo/shield parts look up `VRageRender.MyTransparentMaterials` by material name (fallback `GlassCCW`), use the stock material color (linear), color add, light multiplier, reflectivity/fresnel/gloss and texture/gloss texture. **Weighted-blended OIT**: a second pass writes RGBA16F accumulation (`color * alpha * weight`, additive) and R16F revealage (`dst *= 1 - alpha` via `OneMinusSrcColor`) with depth test read-only/no depth write, per-material `TriangleFaceCulling`; composite resolves `accum.rgb/accum.a` over the scene with `1 - reveal`. No CPU sort. |
 | Skinning | **All GPU**: the skinned MWM buffer (64 B/vertex with bone indices/weights) is deformed by a compute pass; a second compute pass (`BonePalette.slang`) assembles the model-bone palette (bind-inverse × absolute) on the GPU. The CPU only uploads the skeleton skin transforms, the per-frame absolute transforms and the model→skeleton index map. Output is the normal 32 B static vertex layout, so the forward pass is unchanged. The game calls `Render.Draw` only for IDs reported in `MyRenderProxy.VisibleObjectsWrite`, so visible IDs of actors with `SetVisibilityUpdates` are published each frame; without this the game never sends `SetCharacterTransforms`. |
 | Material coloring | `ColorMaskHSV` is a **delta from the grey/magenta paint base**, not a final colour. Stock `ColorizeGray` adds `TextureDebugMultipliers.ColorizeHSV` (default `(0, 0.8, -0.1)`) after zeroing the texture's HSV; we do the same. `RemoveMetalnessFromColoring` is applied unless the effective material flags include `RenderFlags.MetalnessColorable` (asset-modifier skins). Pre-create colour/skin messages are kept on a pending actor and applied at creation. |
@@ -858,6 +862,39 @@ CometWorks/linux-compat) into a scratch dir such as `/tmp/vk-research/`; never v
 
 ## Session log
 
+- **2026-10-24 (tree-camera GPUVM fault: root cause and fix)** — Fixed the blocker. The fault was **not** in the
+  tree MWM/texture path: it needed the voxel clipmap to be loading cells (`VULKAN_NO_VOXEL=1` was stable for
+  90+ s), but it also reproduced with `VULKAN_VOXEL_NO_DRAW=1` (cell uploads only), shadows off and probe capture
+  off. RADV's hang report (`RADV_DEBUG=hang`) showed `GCVM_L2_PROTECTION_FAULT_STATUS` with `CLIENT_ID (TCP) 0x8`,
+  **failing VM page 0**, and a **Model.slang** forward pipeline — a null draw-data/buffer pointer, not a bad
+  vertex/index range. A GPU-side pointer check in `Culling.slang` then reported **30 invalid draws, field 3
+  (instances), first part 133922**: the material carried the `Instanced` flag while the instance pointer was null.
+  Root cause: `UpdateSkinnedActorStates` re-derived the visibility of every skinned actor from `Actor.Visible`
+  and the skip flags, ignoring that `BuildActorState` had already hidden actors with a missing/non-cube instance
+  buffer. Tree/vegetation models carry blend data (so they are treated as skinned), and vegetation actors use
+  instance buffers; when the instance range was not valid the actor was re-enabled, `makeDrawData` supplied
+  `instances = 0` (or the skinned branch deliberately nulls it) while `MaterialFlags.Instanced` was still set, and
+  `vertexMain` fetched `cubeInstances[instanceId]` from address 0.
+
+  Fix: `UpdateSkinnedActorStates` keeps the actor hidden when `HasInstances` is true but `state.Instances` is 0;
+  skinned draws clear the `Instanced` material flag because skinned instancing is not supported. Defense in depth
+  added: culling validates each part's material slots against the written bindless range and its draw pointers
+  (vertices/indices/instances/skinned output), skips invalid parts, and records counters (`GPU draw validation`
+  warning, rate-limited); `Model.slang` vertex/shadow/fragment entry points reject null draw data and clamp
+  out-of-range material slots; `GpuSceneDraws` dumps its host-visible buckets on device loss
+  (`DumpDrawBuckets`); bucket appends stop at `maxParts`. Also fixed the validation VUID
+  `vkCmdPushConstants-offset-01796` (compute pushes used `Compute` inside the shared `All` range) and made
+  `VULKAN_NO_PROBE=1` actually skip the probe pass (it previously only stopped IBL sampling).
+
+  Verification: persistent GPUVM faults are gone. At 1280x720 the tree camera ran 60+ s with 599 voxel cells /
+  8,136 draws and 42 MB cell buffers; the final 4K build (including the push-constant fix) ran 80+ s with 8,137
+  draws, no device fault and no invalid-draw warning (`/tmp/vk_tree_fixed.png`, `/tmp/vk_tree_final.png`; the debug
+  camera's tree is not visible because the save has the player in space, but the voxel scene and model path are
+  stable). `dotnet build` 0 warnings/errors, shader check clean, `VulkanSmokeTest` 61 fps. Remaining
+  validation-layer findings, not addressed here: `vkCmdEndRendering` depth
+  MSAA-resolve WRITE_AFTER_WRITE/READ_AFTER_WRITE pairs and a 512x512 `vkCmdCopyImage` WRITE_AFTER_WRITE (mip
+  generation). GPU-AV cannot validate past 8192 draws per command buffer, so the voxel scene must be tested with
+  `VULKAN_VOXEL_NO_DRAW=1` (or fewer cells) for descriptor checks. No git operations.
 - **2026-10-24 (voxel materials, always-on, tree-path blocker)** — Voxels are no longer optional; the
   **Voxels/planets setting was removed and the path is always enabled**. Added real planet/voxel texturing:
   `VoxelPass` now loads each material's stock ColorMetal/NormalGloss/Extensions files through `TextureCache`,
@@ -867,7 +904,8 @@ CometWorks/linux-compat) into a scratch dir such as `/tmp/vk-research/`; never v
   Verified on EarthLike: `/tmp/vk_voxel_tex.png` shows textured snow/rock and dark ice/ground; 425→~600 cells,
   ~8,000 material draws, 42 MB cell buffers, 30+ s stable with no validation VUIDs or page faults.
 
-  Current blocker: the **tree/foliage camera path** crashes with a GPUVM page fault at address 0. It reproduces with
+  Current blocker: the **tree/foliage camera path** crashed with a GPUVM page fault at address 0. **Resolved on the
+  same day; see the newest entry.** It reproduced with
   `VULKAN_NO_VOXEL=1` and `VULKAN_DEBUG_LOOKAT=Tree`, so it is in the tree MWM/model path, not the voxel renderer.
   Added null-buffer guards in `BuildGpuPart`, transparent/direct/probe draws and `Culling.slang`, but the crash still
   reproduces. GPU-AV on the tree camera is too slow at 4K and times out (no VUID); the next session must isolate a

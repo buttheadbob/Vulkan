@@ -13,7 +13,10 @@ internal struct GpuDiagnosticsCounters
     public uint Instances;
     public uint VisibleActors;
     public uint CulledActors;
-    public uint Pad0;
-    public uint Pad1;
-    public uint Pad2;
+    public uint InvalidMaterials;
+    public uint FirstInvalidPart;
+    public uint FirstInvalidSlot;
+    public uint InvalidDrawData;
+    public uint FirstInvalidDrawPart;
+    public uint FirstInvalidDrawKind; // 1: vertices, 2: indices, 3: instances, 4: skinned vertices
 }
