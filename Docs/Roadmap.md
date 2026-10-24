@@ -886,6 +886,14 @@ CometWorks/linux-compat) into a scratch dir such as `/tmp/vk-research/`; never v
   `vkCmdPushConstants-offset-01796` (compute pushes used `Compute` inside the shared `All` range) and made
   `VULKAN_NO_PROBE=1` actually skip the probe pass (it previously only stopped IBL sampling).
 
+  Follow-up in the same session: the first version of the fragment guard also read `push.frame.scenePad` in
+  `shadowFragment`, but the shadow pass intentionally does not supply frame constants (`push.frame` is null), so
+  an alpha-masked shadow caster produced a second GPUVM fault at address 0, now reported as **SQC (data)**
+  (`RADV_DEBUG=hang` dump: `shadowMain`/`shadowFragment`). The alphamask slot is already validated in the culling
+  pass, so the shadow fragment no longer touches frame constants. Verified the normal (non-debug) camera scene for
+  80+ s with the planet streaming from 580 to 596 cells / 8,044 draws, no fault and no invalid-draw warning
+  (`/tmp/vk_normal_fixed.png`); the tree camera remains stable.
+
   Verification: persistent GPUVM faults are gone. At 1280x720 the tree camera ran 60+ s with 599 voxel cells /
   8,136 draws and 42 MB cell buffers; the final 4K build (including the push-constant fix) ran 80+ s with 8,137
   draws, no device fault and no invalid-draw warning (`/tmp/vk_tree_fixed.png`, `/tmp/vk_tree_final.png`; the debug

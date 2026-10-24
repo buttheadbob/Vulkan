@@ -478,10 +478,10 @@ ShadowVertexOutput shadowMain(uint vertexId : SV_VertexID, uint instanceId : SV_
 [shader("fragment")]
 void shadowFragment(ShadowVertexOutput input)
 {
-    uint slotBound = push.frame.scenePad;
+    // The culling shader already rejects parts with an unwritten alphamask slot, and the shadow
+    // pass does not provide frame constants (push.frame is null here), so do not read it.
     if ((input.flags & uint(MaterialFlags.AlphaMasked)) != 0 &&
-        (input.flags & uint(MaterialFlags.HasAlphamask)) != 0 &&
-        (slotBound == 0 || input.alphamask < slotBound))
+        (input.flags & uint(MaterialFlags.HasAlphamask)) != 0)
     {
         float alpha = sampleTexture(input.alphamask, SamplerSlot.LinearClamp, input.uv).r;
         if (alpha < 0.5)

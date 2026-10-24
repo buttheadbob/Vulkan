@@ -26,8 +26,9 @@ Implemented and verified in game:
   diagnostic mode, device-fault logging and a crash-loop marker. The former tree-camera GPUVM page fault at address 0
   is fixed: the skinned-actor visibility refresh could re-enable actors whose instance buffer was missing, so an
   instanced material draw fetched the instance buffer at null. The GPU culling now validates draw pointers and
-  material slots and skips invalid parts, and the vertex shaders reject null draw data. Atmosphere, foliage
-  billboards/grass and voxel shadows are not implemented yet.
+  material slots and skips invalid parts, and the model vertex/shadow/fragment shaders reject null draw data. A
+  shadow-fragment guard must not read frame constants (the shadow pass does not supply them); alphamask slots are
+  validated in culling instead. Atmosphere, foliage billboards/grass and voxel shadows are not implemented yet.
 - Cube instance buffers (generic instance buffers are stored but not drawn yet), per-actor LOD
   selection, frustum/view-distance culling.
 - GPU-driven opaque rendering: persistent part/material/LOD ranges, GPU LOD selection with stock
