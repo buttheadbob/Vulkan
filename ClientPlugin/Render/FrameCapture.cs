@@ -11,26 +11,35 @@ using static Vortice.Vulkan.Vulkan;
 namespace ClientPlugin.Render;
 
 // Development aid: saves one presented frame as PNG, so rendering can be checked without looking at the screen.
-// Enabled by environment variables: VULKAN_SCREENSHOT=<file.png> [VULKAN_SCREENSHOT_DELAY=<seconds>, default 20]
+// Enabled by environment variables: VULKAN_SCREENSHOT=<file.png> [VULKAN_SCREENSHOT_DELAY=<seconds>, default 20].
+// VULKAN_SCREENSHOT_COUNT=<n> (default 1) writes n frames, VULKAN_SCREENSHOT_INTERVAL=<seconds> apart (default 1),
+// named <file>_0.png, <file>_1.png, ... when n > 1.
 internal sealed unsafe class FrameCapture : IDisposable
 {
     private readonly GpuContext context;
     private readonly string path;
     private readonly double delaySeconds;
+    private readonly int count;
+    private readonly double intervalSeconds;
     private readonly Stopwatch time = Stopwatch.StartNew();
+    private int index;
     private GpuBuffer readback;
     private VkExtent2D extent;
     private VkFormat format;
-    private bool done;
 
     public bool Pending { get; private set; }
 
-    private FrameCapture(GpuContext context, string path, double delaySeconds)
+    private FrameCapture(GpuContext context, string path, double delaySeconds, int count, double intervalSeconds)
     {
         this.context = context;
         this.path = path;
         this.delaySeconds = delaySeconds;
+        this.count = Math.Max(1, count);
+        this.intervalSeconds = Math.Max(0.0, intervalSeconds);
     }
+
+    // Raised on the render thread when a capture is recorded (index, total count); test hooks log state with it.
+    public static event Action<int, int> Capturing;
 
     public static FrameCapture FromEnvironment(GpuContext context)
     {
@@ -39,11 +48,20 @@ internal sealed unsafe class FrameCapture : IDisposable
             return null;
 
         var delay = double.TryParse(Environment.GetEnvironmentVariable("VULKAN_SCREENSHOT_DELAY"), out var d) ? d : 20;
-        RenderLog.Info($"Frame capture enabled: {path} after {delay} s");
-        return new FrameCapture(context, path, delay);
+        var count = int.TryParse(Environment.GetEnvironmentVariable("VULKAN_SCREENSHOT_COUNT"), out var c) ? c : 1;
+        var interval = double.TryParse(Environment.GetEnvironmentVariable("VULKAN_SCREENSHOT_INTERVAL"),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var i) ? i : 1;
+        RenderLog.Info($"Frame capture enabled: {path} after {delay} s ({count} x {interval} s)");
+        return new FrameCapture(context, path, delay, count, interval);
     }
 
-    public bool ShouldCapture => !done && !Pending && time.Elapsed.TotalSeconds >= delaySeconds;
+    public bool ShouldCapture => index < count && !Pending &&
+                                 time.Elapsed.TotalSeconds >= delaySeconds + index * intervalSeconds;
+
+    private string CurrentPath => count == 1
+        ? path
+        : Path.Combine(Path.GetDirectoryName(Path.GetFullPath(path)) ?? "",
+            $"{Path.GetFileNameWithoutExtension(path)}_{index}{Path.GetExtension(path)}");
 
     // Records a copy of the backbuffer, which must be in ColorAttachmentOptimal layout and is left in it
     public void Record(VkCommandBuffer commands, FrameLoop frameLoop, VkFormat backbufferFormat)
@@ -53,6 +71,7 @@ internal sealed unsafe class FrameCapture : IDisposable
         var size = (ulong)extent.width * extent.height * 4;
         readback = GpuBuffer.Create(context, size, VkBufferUsageFlags.TransferDst, hostVisible: true);
 
+        Capturing?.Invoke(index, count);
         var image = frameLoop.BackbufferImage;
         var range = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1);
         frameLoop.Barrier(image, range,
@@ -80,13 +99,14 @@ internal sealed unsafe class FrameCapture : IDisposable
             return;
 
         Pending = false;
-        done = true;
+        var file = CurrentPath;
+        index++;
         context.Device.WaitIdle();
 
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path)));
-            using var stream = File.Create(path);
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(file)));
+            using var stream = File.Create(file);
             var size = new Vector2I((int)extent.width, (int)extent.height);
             var pitch = (int)extent.width * 4;
             if (format is VkFormat.B8G8R8A8Srgb or VkFormat.B8G8R8A8Unorm)
@@ -94,7 +114,7 @@ internal sealed unsafe class FrameCapture : IDisposable
             else
                 MyImage.Save<Rgba32>(stream, MyImage.FileFormat.Png, (IntPtr)readback.Mapped, pitch, size, 4);
 
-            RenderLog.Info($"Frame captured to {path}");
+            RenderLog.Info($"Frame captured to {file}");
         }
         catch (Exception e)
         {

@@ -203,6 +203,7 @@ internal sealed unsafe class VulkanInstance : IDisposable
         caps.ShaderDrawParameters = features11.shaderDrawParameters;
         caps.TextureCompressionBC = features2.features.textureCompressionBC;
         caps.SamplerAnisotropy = features2.features.samplerAnisotropy;
+        caps.DrawIndirectFirstInstance = features2.features.drawIndirectFirstInstance;
         caps.TimelineSemaphore = features12.timelineSemaphore;
         caps.BufferDeviceAddress = features12.bufferDeviceAddress;
         caps.DescriptorIndexing = features12.descriptorIndexing

@@ -117,6 +117,27 @@ internal struct FrameConstants
     // w: minimum probe mip (0 = sharpest, 2+ = soft blobs)
     public Vector4 ReflectionParams;
 
+    // xyz: main camera/character up (local gravity) used to level environment instances.
+    public Vector4 CameraUp;
+
+    // rgb: linear weather fog color.
+    public Vector4 FogColor;
+
+    // x: density, y: multiplier, z: skybox intensity, w: atmosphere intensity.
+    public Vector4 FogParams;
+
+    // Rain wetness: xyz planet up, w amount. Sky-occlusion map rows/slot for sheltered (dry) surfaces.
+    public Vector4 Wetness;
+    public Vector4 SkyOcclusion0;
+    public Vector4 SkyOcclusion1;
+    public Vector4 SkyOcclusion2;
+    public Vector4 SkyOcclusion3;
+    public uint SkyOcclusionTexture;
+    public float SkyOcclusionBias;
+    public Vector2 SkyOcclusionPad;
+
+    // rgb: linear SunSpecularColorRaw (stock directionalLightSpecularColor).
+    public Vector4 SunSpecularColor;
 }
 
 // Camera from MyRenderMessageSetCameraViewMatrix, plus the stock projection and camera-relative setup.
@@ -188,6 +209,32 @@ internal sealed class CameraState
         HasValue = true;
     }
 
+    // Camera-relative orthographic camera (sky-occlusion map). No D3D->Vulkan flip: the map is only
+    // sampled through the same matrix, never displayed. The culling frustum is the same matrix.
+    public static CameraState CreateOrthographic(Matrix view, Matrix projection, Vector3D position) => new()
+    {
+        CullingViewProjection = view * projection,
+        ViewD = Matrix.Identity,
+        ViewAt0 = view,
+        ViewProjectionAt0 = view * projection,
+        Position = position,
+        Near = 0f,
+        Far = 0f,
+        HasValue = true,
+    };
+
+    // Same frame constants with a different camera-relative view-projection (e.g. the sky-occlusion map).
+    public static FrameConstants WithViewProjection(FrameConstants source, Matrix viewProjectionAt0)
+    {
+        var vp = Matrix.Transpose(viewProjectionAt0);
+        var constants = source;
+        constants.ViewProjection0 = new Vector4(vp.M11, vp.M12, vp.M13, vp.M14);
+        constants.ViewProjection1 = new Vector4(vp.M21, vp.M22, vp.M23, vp.M24);
+        constants.ViewProjection2 = new Vector4(vp.M31, vp.M32, vp.M33, vp.M34);
+        constants.ViewProjection3 = new Vector4(vp.M41, vp.M42, vp.M43, vp.M44);
+        return constants;
+    }
+
     // Camera for one face of the reflection cubemap: same position, 90 degree frustum, camera-relative.
     public CameraState CreateProbeFace(int face) => CreateProbeFace(face, Position);
 
@@ -257,12 +304,15 @@ internal sealed class CameraState
 
     // Development/test helper: override the game camera to frame a single model. Keeps the current
     // FOV/near/far so the result matches normal rendering.
-    public void SetDebugLookAt(Vector3D eye, Vector3D target, Vector2I resolution)
+    public void SetDebugLookAt(Vector3D eye, Vector3D target, Vector2I resolution) =>
+        SetDebugLookAt(eye, target, Vector3D.Up, resolution);
+
+    public void SetDebugLookAt(Vector3D eye, Vector3D target, Vector3D up, Vector2I resolution)
     {
         var fov = FovH > 0f ? FovH : 1.2f;
         var message = new MyRenderMessageSetCameraViewMatrix
         {
-            ViewMatrix = MatrixD.CreateLookAt(eye, target, Vector3D.Up),
+            ViewMatrix = MatrixD.CreateLookAt(eye, target, up),
             FOV = fov,
             NearPlane = Near > 0f ? Near : 0.05f,
             FarPlane = Far > 0f ? Far : 15000f,
@@ -295,7 +345,7 @@ internal sealed class CameraState
         return int.TryParse(value, out var view) ? view : 0f;
     }
 
-    public FrameConstants BuildFrameConstants(MyEnvironmentData environment,
+    public FrameConstants BuildFrameConstants(MyEnvironmentData environment, MyRenderFogSettings fog,
         uint skyboxCube, uint iblCube, uint brdfLut, uint iblMipCount)
     {
         var light = environment.EnvironmentLight;
@@ -324,6 +374,7 @@ internal sealed class CameraState
             ViewProjection3 = new Vector4(viewProjection.M41, viewProjection.M42, viewProjection.M43, viewProjection.M44),
             SunDirection = new Vector4(sunDirection, light.SunDiffuseFactor),
             SunColor = new Vector4(sun, light.SunSpecularFactor),
+            SunSpecularColor = new Vector4(light.SunSpecularColorRaw, 0f),
             AmbientColor = new Vector4(1f, 1f, 1f, ambient * light.AmbientDiffuseFactor),
             ColorizeHsv = new Vector4(environment.TextureMultipliers.ColorizeHSV.X,
                 environment.TextureMultipliers.ColorizeHSV.Y,
@@ -352,6 +403,11 @@ internal sealed class CameraState
             SkyboxCube = skyboxCube,
             IblCube = iblCube,
             BrdfLut = brdfLut,
+            CameraUp = new Vector4(Vector3.Normalize(new Vector3(
+                ViewAt0.M12, ViewAt0.M22, ViewAt0.M32)), 0f),
+            FogColor = new Vector4(fog.FogColor.ToVector3().ToLinearRGB(), 0f),
+            FogParams = new Vector4(fog.FogDensity, fog.FogMultiplier,
+                fog.FogSkybox, fog.FogAtmo),
         };
     }
 }

@@ -260,8 +260,16 @@ internal sealed unsafe class VoxelPass : IDisposable
 
         public void SetVisible(bool visible, bool notify = true)
         {
-            this.visible = visible;
+            // The clipmap batches cell swaps: applying visibility immediately makes the old LOD
+            // disappear before the replacement has its mesh, which reads as sections of terrain
+            // popping while moving.
+            if (Actor.IsBatching)
+                Actor.QueueVisibility(this, visible);
+            else
+                this.visible = visible;
         }
+
+        public void ApplyVisibility(bool value) => visible = value;
 
         public void Dispose()
         {
@@ -280,6 +288,8 @@ internal sealed unsafe class VoxelPass : IDisposable
     {
         private readonly VoxelPass pass;
         private readonly List<VoxelCell> cells = new();
+        private readonly List<(VoxelCell Cell, bool Visible)> pendingVisibility = new();
+        private readonly List<VoxelCell> pendingDeletion = new();
         public IMyLodController Clipmap { get; }
         public MatrixD WorldMatrix { get; private set; }
         public bool Visible { get; set; } = true;
@@ -312,12 +322,21 @@ internal sealed unsafe class VoxelPass : IDisposable
 
         public void DeleteCell(IMyVoxelActorCell cell, bool notify = false)
         {
-            if (cell is VoxelCell voxelCell)
+            if (cell is not VoxelCell voxelCell)
+                return;
+            if (IsBatching)
             {
-                cells.Remove(voxelCell);
-                voxelCell.Dispose();
+                // Keep drawing the old cell until the batch's replacement mesh is visible.
+                if (!pendingDeletion.Contains(voxelCell))
+                    pendingDeletion.Add(voxelCell);
+                return;
             }
+            cells.Remove(voxelCell);
+            voxelCell.Dispose();
         }
+
+        public void QueueVisibility(VoxelCell cell, bool visible) =>
+            pendingVisibility.Add((cell, visible));
 
         public void BeginBatch(MyVoxelActorTransitionMode? switchMode = null)
         {
@@ -326,6 +345,15 @@ internal sealed unsafe class VoxelPass : IDisposable
 
         public void EndBatch(bool justLoaded)
         {
+            foreach (var (cell, visible) in pendingVisibility)
+                cell.ApplyVisibility(visible);
+            pendingVisibility.Clear();
+            foreach (var cell in pendingDeletion)
+            {
+                cells.Remove(cell);
+                cell.Dispose();
+            }
+            pendingDeletion.Clear();
             IsBatching = false;
         }
 
@@ -351,10 +379,18 @@ internal sealed unsafe class VoxelPass : IDisposable
             foreach (var cell in cells)
                 cell.Dispose();
             cells.Clear();
+            pendingVisibility.Clear();
+            pendingDeletion.Clear();
         }
     }
 
     private const ulong VoxelByteBudget = 256UL * 1024 * 1024;
+
+    // Safety cap for pathological clips. Real planet views need ~8k material-part draws for ~600
+    // cells; the old 8192 limit silently truncated the tail of the cell list, which made whole
+    // terrain regions disappear/flicker while moving.
+    private const int MaxDrawsPerFrame = 65536;
+    private const int LegacyDrawCap = 8192;
     private static readonly string UnstableMarker = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
         "SpaceEngineers", "Storage", "Vulkan.voxels-unstable");
@@ -376,6 +412,7 @@ internal sealed unsafe class VoxelPass : IDisposable
     private readonly TextureCache textures;
     private readonly VkPipeline pipeline;
     private readonly VkPipeline probePipeline;
+    private readonly VkPipeline occlusionPipeline;
     private readonly Dictionary<uint, VoxelActor> actors = new();
     private readonly Vector4[] palette = new Vector4[256];
     private readonly GpuBuffer materialBuffer;
@@ -395,12 +432,20 @@ internal sealed unsafe class VoxelPass : IDisposable
     private long lastStatsTimestamp;
     private int lastCellCount;
     private int lastDrawCount;
+    private int lastFrameDrawCount;
+    private int maxDrawCountSinceLog;
+    private int drawCapHitsSinceLog;
     private bool markerWritten;
     private bool markerCleared;
     private long firstDrawTimestamp;
 
     public int ActorCount => actors.Count;
     public int DrawnCellCount { get; private set; }
+    public int Cells => lastCellCount;
+    public int DrawnParts => lastFrameDrawCount;
+    public int PeakDraws => maxDrawCountSinceLog;
+    public int CapHits => drawCapHitsSinceLog;
+    public ulong AllocatedBytes => allocatedBytes;
     private bool Enabled => !disabledByEnvironment;
 
     public VoxelPass(GpuContext context, TextureCache textures, VkSampleCountFlags samples)
@@ -460,6 +505,22 @@ internal sealed unsafe class VoxelPass : IDisposable
             CullMode = VkCullModeFlags.Back,
             FrontFace = VkFrontFace.Clockwise,
         }.Build(context, "voxel-probe");
+
+        // Depth-only top-down sky-occlusion map. The orthographic map has no Y flip, so the winding is
+        // mirrored relative to the scene; draw both faces (roof undersides count as occluders too).
+        occlusionPipeline = new GraphicsPipelineBuilder
+        {
+            Code = ShaderBytecode.Voxel.Code.ToArray(),
+            VertexEntry = ShaderBytecode.Voxel.VertexMain,
+            FragmentEntry = null,
+            DepthFormat = VkFormat.D32Sfloat,
+            VertexBindings = VertexBindings,
+            VertexAttributes = VertexAttributes,
+            Samples = VkSampleCountFlags.Count1,
+            DepthTest = true,
+            DepthWrite = true,
+            CullMode = VkCullModeFlags.None,
+        }.Build(context, "voxel-sky-occlusion");
     }
 
     private void AddBytes(ulong bytes) => allocatedBytes += bytes;
@@ -704,7 +765,17 @@ internal sealed unsafe class VoxelPass : IDisposable
     public void Record(VkCommandBuffer commands, SceneTargets targets, CameraState camera,
         ulong frameConstants)
     {
-        RecordInternal(commands, targets, camera, pipeline, frameConstants, 20000f);
+        // Planets can be placed tens of kilometres away; the clipmap bounds the loaded cells, so
+        // culling the whole planet by an absolute draw distance hides newly spawned planets.
+        RecordInternal(commands, targets.Extent, camera, pipeline, frameConstants, float.PositiveInfinity);
+    }
+
+    // Depth-only voxels into the sky-occlusion map (inside SkyOcclusionMap.Begin/End).
+    public void RecordSkyOcclusion(VkCommandBuffer commands, SkyOcclusionMap map, ulong frameConstants)
+    {
+        var radius = MathF.Sqrt(2f * SkyOcclusionMap.HalfExtent * SkyOcclusionMap.HalfExtent +
+                                SkyOcclusionMap.Height * SkyOcclusionMap.Height);
+        RecordInternal(commands, map.Extent, map.Camera, occlusionPipeline, frameConstants, radius, countStats: false);
     }
 
     public void RecordProbe(VkCommandBuffer commands, SceneTargets targets, CameraState probeCamera,
@@ -714,11 +785,11 @@ internal sealed unsafe class VoxelPass : IDisposable
             return;
         // Keep the probe to the nearby ground/asteroid colour. Planets are huge and drawing every
         // clipmap cell into six cube faces was the main cause of the loading GPU stall.
-        RecordInternal(commands, targets, probeCamera, probePipeline, frameConstants, 3000f);
+        RecordInternal(commands, targets.Extent, probeCamera, probePipeline, frameConstants, 3000f);
     }
 
-    private void RecordInternal(VkCommandBuffer commands, SceneTargets targets, CameraState camera,
-        VkPipeline boundPipeline, ulong frameConstants, float maxDistance)
+    private void RecordInternal(VkCommandBuffer commands, VkExtent2D extent, CameraState camera,
+        VkPipeline boundPipeline, ulong frameConstants, float maxDistance, bool countStats = true)
     {
         if (actors.Count == 0 || !Enabled || drawDisabledByEnvironment)
             return;
@@ -745,17 +816,29 @@ internal sealed unsafe class VoxelPass : IDisposable
         }
 
         var api = context.Device.Api;
-        var viewport = new VkViewport(0, 0, targets.Extent.width, targets.Extent.height, 0, 1);
-        var scissor = new VkRect2D(0, 0, targets.Extent.width, targets.Extent.height);
+        var viewport = new VkViewport(0, 0, extent.width, extent.height, 0, 1);
+        var scissor = new VkRect2D(0, 0, extent.width, extent.height);
         api.vkCmdSetViewport(commands, 0, 1, &viewport);
         api.vkCmdSetScissor(commands, 0, 1, &scissor);
         api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics, boundPipeline);
         context.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
 
+        if (countStats)
+        {
+            lastCellCount = 0;
+            foreach (var actor in actors.Values)
+                lastCellCount += actor.Cells.Count();
+        }
+
         var cameraPosition = camera.Position;
-        var frustum = new BoundingFrustum(camera.CullingViewProjection);
+        // The scene uses the game's infinite reverse-Z projection, which has no finite far plane;
+        // BoundingFrustum's sixth plane is degenerate and drops cells at the screen edges as the
+        // camera turns. Use the five-plane stock frustum (same as the opaque path).
+        var frustum = new Frustum(camera.CullingViewProjection);
         var maxDistanceSq = maxDistance * maxDistance;
         var drawCount = 0;
+        if (countStats)
+            lastFrameDrawCount = 0;
         foreach (var actor in actors.Values)
         {
             if (!actor.Visible)
@@ -781,8 +864,11 @@ internal sealed unsafe class VoxelPass : IDisposable
                 if (boundsValid)
                 {
                     var worldBounds = cell.Bounds.Transform((Matrix)cellWorld);
-                    if (worldBounds.Center.LengthSquared() > maxDistanceSq &&
-                        worldBounds.Min.LengthSquared() > maxDistanceSq)
+                    // Cell worlds are camera-relative; test the box's closest point to the camera
+                    // rather than its center/min corner, which culls long far cells that still
+                    // reach into range (terrain pops at the clip boundary as the camera moves).
+                    var closest = Vector3.Clamp(Vector3.Zero, worldBounds.Min, worldBounds.Max);
+                    if (closest.LengthSquared() > maxDistanceSq)
                         continue;
                     if (!frustum.Intersects(worldBounds))
                         continue;
@@ -822,15 +908,24 @@ internal sealed unsafe class VoxelPass : IDisposable
                     api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout,
                         VkShaderStageFlags.All, 0, (uint)sizeof(PushConstants), &push);
                     api.vkCmdDrawIndexed(commands, part.IndexCount, 1, part.StartIndex, 0, 0);
-                    DrawnCellCount++;
-                    if (++drawCount >= 8192)
+                    if (countStats)
+                        DrawnCellCount++;
+                    if (++drawCount >= MaxDrawsPerFrame)
                     {
+                        drawCapHitsSinceLog++;
+                        maxDrawCountSinceLog = Math.Max(maxDrawCountSinceLog, drawCount);
+                        lastFrameDrawCount = drawCount;
+                        RenderLog.Warning($"Voxel draw cap hit: {drawCount} draws; remaining cells skipped");
                         LogStats(drawCount);
                         return;
                     }
                 }
             }
         }
+        if (!countStats)
+            return;
+        lastFrameDrawCount = drawCount;
+        maxDrawCountSinceLog = Math.Max(maxDrawCountSinceLog, drawCount);
         LogStats(drawCount);
     }
 
@@ -840,12 +935,16 @@ internal sealed unsafe class VoxelPass : IDisposable
         if (now - lastStatsTimestamp < 5000)
             return;
         lastStatsTimestamp = now;
-        lastCellCount = 0;
-        foreach (var actor in actors.Values)
-            lastCellCount += actor.Cells.Count();
         lastDrawCount = drawCount;
-        RenderLog.Info($"Voxels: {actors.Count} actors, {lastCellCount} cells, {lastDrawCount} draws, " +
-                       $"{allocatedBytes / (1024 * 1024)} MB GPU buffers");
+        var peak = Math.Max(maxDrawCountSinceLog, drawCount);
+        var overLegacy = peak > LegacyDrawCap
+            ? $" (peak {peak} exceeds the old {LegacyDrawCap} draw cap)"
+            : "";
+        var capHits = drawCapHitsSinceLog > 0 ? $", {drawCapHitsSinceLog} cap-hit frame(s)" : "";
+        RenderLog.Info($"Voxels: {actors.Count} actors, {lastCellCount} cells, {lastDrawCount} draws" +
+                       $"{overLegacy}{capHits}, {allocatedBytes / (1024 * 1024)} MB GPU buffers");
+        maxDrawCountSinceLog = 0;
+        drawCapHitsSinceLog = 0;
     }
 
     private static IMyVoxelRenderDataProcessorProvider CreateProcessorProvider()
@@ -886,5 +985,7 @@ internal sealed unsafe class VoxelPass : IDisposable
         var probe = probePipeline;
         context.Release(() => api.vkDestroyPipeline(main, null));
         context.Release(() => api.vkDestroyPipeline(probe, null));
+        var occlusion = occlusionPipeline;
+        context.Release(() => api.vkDestroyPipeline(occlusion, null));
     }
 }

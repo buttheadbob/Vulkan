@@ -36,6 +36,7 @@ internal struct DrawMaterial
     public const uint HasTangent = 1 << 4;
     public const uint AlphaMasked = 1 << 5;
     public const uint Instanced = 1 << 6;
+    public const uint GenericInstanced = 1 << 10;
     public const uint MetalnessColorable = 1 << 7;
     public const uint Decal = 1 << 8;
     public const uint Screen = 1 << 9;
@@ -152,6 +153,12 @@ internal sealed unsafe class ModelPass : IDisposable
         public int PartCount;
         public bool Skinned;
         public bool Dead;
+        // Revision of the instance buffer the current GPU state was built from.
+        public long InstanceRevision = -1;
+        // Source range in that buffer. GpuSceneActor.InstanceStart/Count are replaced every frame
+        // by the camera-culled compacted range, so the original range lives here.
+        public int SourceInstanceStart;
+        public int SourceInstanceCount;
     }
 
     // OIT accumulation (RGBA16F): additive premultiplied color and alpha.
@@ -187,13 +194,19 @@ internal sealed unsafe class ModelPass : IDisposable
     private readonly TextureCache textures;
     private readonly GpuSceneDraws gpuDraws;
     private readonly bool shadowsEnabled;
+    private ulong currentFrameConstants;
     private readonly ShadowMap[] shadowMaps;
     private readonly VkPipeline shadowPipeline;
     private readonly VkPipeline shadowPipelineNoCull;
+    private readonly VkPipeline skyOcclusionPipeline;
     private readonly Matrix[] shadowViewProjections = new Matrix[ShadowMap.Count];
     private readonly List<SceneActor> directActors = new();
     private readonly List<SceneActor> drawActors = new();
     private readonly List<TransparentDraw> transparentDraws = new();
+    private static readonly bool debugInstances =
+        Environment.GetEnvironmentVariable("VULKAN_DEBUG_INSTANCES") == "1";
+    private int loggedTreeBuilds;
+    private int loggedTreeStates;
 
     private readonly List<CachedActor> cachedActors = new();
     private readonly List<GpuScenePart> cachedParts = new();
@@ -279,6 +292,21 @@ internal sealed unsafe class ModelPass : IDisposable
             shadowPipeline = ShadowBuilder(VkCullModeFlags.Back).Build(context, "shadow");
             shadowPipelineNoCull = ShadowBuilder(VkCullModeFlags.None).Build(context, "shadow-nocull");
         }
+
+        // Depth-only grids/models for the weather sky-occlusion map (always built; shadows are opt-in).
+        // The orthographic map has no Y flip, so both faces are drawn; alpha-tested parts keep their holes.
+        skyOcclusionPipeline = new GraphicsPipelineBuilder
+        {
+            Code = ShaderBytecode.Model.Code.ToArray(),
+            VertexEntry = ShaderBytecode.Model.ShadowMain,
+            FragmentEntry = ShaderBytecode.Model.ShadowFragment,
+            ColorFormats = [],
+            DepthFormat = SceneTargets.DepthFormat,
+            DepthTest = true,
+            DepthWrite = true,
+            DepthCompare = VkCompareOp.GreaterOrEqual, // Reverse Z
+            CullMode = VkCullModeFlags.None,
+        }.Build(context, "sky-occlusion-models");
 
         GraphicsPipelineBuilder Builder(VkCullModeFlags cullMode, VkSampleCountFlags sampleCount) => new()
         {
@@ -496,8 +524,31 @@ internal sealed unsafe class ModelPass : IDisposable
     public static float[] ShadowSplitEnds => ShadowMap.SplitEnds;
     public uint ShadowSlot => shadowMaps?[0].Slot ?? 0;
     public uint ShadowSlotAt(int cascade) => shadowMaps?[cascade].Slot ?? 0;
-    public Matrix ShadowViewProjectionAt(int cascade) => shadowViewProjections[cascade];
-    public float ShadowExtentAt(int cascade) => ShadowMap.Extents[cascade];
+    // Cascades rendered this frame use the fresh matrix; a cascade reused from an earlier frame (interleaved
+    // far cascades) uses the matrix it was rendered with, shifted by the camera movement since then.
+    public Matrix ShadowViewProjectionAt(int cascade) =>
+        shadowRenderThisFrame[cascade] || !shadowHasContent[cascade]
+            ? shadowViewProjections[cascade]
+            : Matrix.CreateTranslation((Vector3)(shadowCameraNow - renderedShadowCamera[cascade])) *
+              renderedShadowViewProjections[cascade];
+
+    public float ShadowExtentAt(int cascade) =>
+        shadowRenderThisFrame[cascade] || !shadowHasContent[cascade]
+            ? ShadowMap.Extents[cascade]
+            : renderedShadowExtents[cascade];
+
+    // Far-cascade interleaving: cascades 0-1 every frame, cascades 2 and 3 on alternate frames
+    // (VULKAN_SHADOW_INTERLEAVE=0 renders all every frame). Re-rendered at once on first use or when
+    // the sun moves.
+    private readonly Matrix[] renderedShadowViewProjections = new Matrix[ShadowMap.Count];
+    private readonly Vector3D[] renderedShadowCamera = new Vector3D[ShadowMap.Count];
+    private readonly float[] renderedShadowExtents = new float[ShadowMap.Count];
+    private readonly bool[] shadowHasContent = new bool[ShadowMap.Count];
+    private readonly bool[] shadowRenderThisFrame = { true, true, true, true };
+    private readonly bool shadowInterleave = Environment.GetEnvironmentVariable("VULKAN_SHADOW_INTERLEAVE") != "0";
+    private Vector3D shadowCameraNow;
+    private Vector3D lastShadowSun;
+    private int shadowFrameCounter;
     public bool ShadowsReady
     {
         get
@@ -534,6 +585,10 @@ internal sealed unsafe class ModelPass : IDisposable
     public double LastRecordMs { get; private set; }
     public double LastTransparentMs { get; private set; }
     public uint LastDirectTriangles { get; private set; }
+
+    // Generic (environment/tree) instance culling counters for the diagnostics overlay.
+    public int GenericInstancesVisible { get; private set; }
+    public int GenericInstancesCulled { get; private set; }
 
     // Rebuilds the persistent opaque parts when actors/models/materials change. The per-frame path then
     // uploads only actor world/colour/visibility state; the GPU selects the LOD and appends part draws.
@@ -621,14 +676,16 @@ internal sealed unsafe class ModelPass : IDisposable
         var material = BuildMaterial(actor, part, lod, instanced, cm, ng, ext, alpha,
             (materialFlags & RenderFlags.MetalnessColorable) != 0);
 
-        var hasBuffers = lod.Vertices is { DeviceAddress: not 0 } &&
-                         lod.Indices is { DeviceAddress: not 0 };
+        // The GPU-driven buckets draw indexed from the shared model index pool; a LOD that did not fit
+        // in the pool draws nothing here (logged by the pool).
+        var hasBuffers = lod.Vertices is { DeviceAddress: not 0 } && lod.IndexPoolFirst >= 0 &&
+                         lod.IndexPool != null;
         return new GpuScenePart
         {
             Material = material,
             Vertices = hasBuffers ? lod.Vertices.DeviceAddress : 0,
-            Indices = hasBuffers ? lod.Indices.DeviceAddress : 0,
-            IndexStart = (uint)part.IndexStart,
+            Indices = hasBuffers ? lod.IndexPool.Buffer.DeviceAddress : 0,
+            IndexStart = hasBuffers ? (uint)(lod.IndexPoolFirst + part.IndexStart) : 0u,
             // Hidden/empty parts keep their slot but draw nothing.
             IndexCount = visible && hasBuffers ? (uint)part.IndexCount : 0u,
         };
@@ -1039,6 +1096,16 @@ internal sealed unsafe class ModelPass : IDisposable
 
         var partCount = cachedParts.Count - partStart;
         var staticCount = actor.StaticMatrices?.Length ?? 0;
+        if (debugInstances && loggedTreeBuilds < 4 && IsEnvironmentModel(actor.Model))
+        {
+            loggedTreeBuilds++;
+            var parts = $"LOD0 parts {model.Lods[0].Parts.Length}";
+            foreach (var part in model.Lods[0].Parts)
+                parts += $" [{part.Technique} {part.IndexCount} idx]";
+            RenderLog.Info($"Tree cache {actor.Model} ({actor.Id}): HasInstances {actor.HasInstances}, " +
+                           $"instance buffer {actor.InstanceBufferId}, range {actor.InstanceStart}+{actor.InstanceCount}, " +
+                           $"static {staticCount}, skinned {skinnedModel}, lods {model.LodCount}, {parts}");
+        }
         if (staticCount > 0)
         {
             for (var staticIndex = 0; staticIndex < staticCount; staticIndex++)
@@ -1142,9 +1209,6 @@ internal sealed unsafe class ModelPass : IDisposable
 
         var worldT = Matrix.Transpose(world);
         var localBounds = actor.LocalAabb ?? model.Bounds;
-        var worldBounds = localBounds.Transform(world);
-        var center = (worldBounds.Min + worldBounds.Max) * 0.5f;
-        var radius = (worldBounds.Max - worldBounds.Min).Length() * 0.5f;
 
         var visible = actor.Visible && (actor.Flags & (RenderFlags.SkipInMainView | RenderFlags.SkipInForward)) == 0;
         var instances = (InstanceBuffer)null;
@@ -1154,7 +1218,9 @@ internal sealed unsafe class ModelPass : IDisposable
         if (actor.HasInstances)
         {
             instances = instanceBuffers.Get(actor.InstanceBufferId);
-            if (instances?.Buffer == null || instances.Type != MyRenderInstanceBufferType.Cube)
+            if (instances?.Buffer == null ||
+                (instances.Type != MyRenderInstanceBufferType.Cube &&
+                 instances.Type != MyRenderInstanceBufferType.Generic))
             {
                 visible = false;
             }
@@ -1169,6 +1235,24 @@ internal sealed unsafe class ModelPass : IDisposable
             }
         }
 
+        cached.InstanceRevision = instances?.Revision ?? -1;
+        cached.SourceInstanceStart = instanceStart;
+        cached.SourceInstanceCount = instanceCount;
+
+        // Environment sectors: derive the bounds from the actual instance matrices. The bounds in
+        // SetInstanceBuffer are not updated for every tree model, and the fallback model bounds sit
+        // at the sector origin, so the whole sector would vanish when that origin is off-screen.
+        if (instances?.Type == MyRenderInstanceBufferType.Generic && instanceCount > 0 &&
+            instanceBuffers.TryGetGenericBounds(actor.InstanceBufferId, instanceStart, instanceCount,
+                model.Bounds, out var instanceBounds))
+        {
+            localBounds = instanceBounds;
+        }
+
+        var worldBounds = localBounds.Transform(world);
+        var center = (worldBounds.Min + worldBounds.Max) * 0.5f;
+        var radius = (worldBounds.Max - worldBounds.Min).Length() * 0.5f;
+
         var lodCount = Math.Min(model.LodCount, 8);
         Vector4 lodDistances0 = default;
         Vector4 lodDistances1 = default;
@@ -1182,12 +1266,23 @@ internal sealed unsafe class ModelPass : IDisposable
         }
 
         var flags = (actor.Flags & RenderFlags.NoBackFaceCulling) != 0 ? GpuSceneActor.NoBackFaceCulling : 0u;
+        if (instances?.Type == MyRenderInstanceBufferType.Generic)
+            flags |= GpuSceneActor.GenericInstances;
         if ((actor.Flags & RenderFlags.DrawOutsideViewDistance) != 0)
             flags |= GpuSceneActor.DrawOutsideViewDistance;
         if (visible)
             flags |= GpuSceneActor.Visible;
         if (cached.Skinned)
             flags |= GpuSceneActor.Skinned;
+
+        if (debugInstances && loggedTreeStates < 30 && IsEnvironmentModel(actor.Model))
+        {
+            loggedTreeStates++;
+            RenderLog.Info($"Tree state {actor.Model} ({actor.Id}): visible {visible}, flags 0x{flags:X}, " +
+                           $"instances {instanceAddress:X} {instanceStart}+{instanceCount}, " +
+                           $"buffer {instances?.Id}/{instances?.Type}/{instances?.Count}, " +
+                           $"world {world.Translation}, bounds {center} r {radius}");
+        }
 
         actorStates[index] = new GpuSceneActor
         {
@@ -1229,8 +1324,16 @@ internal sealed unsafe class ModelPass : IDisposable
             instanceRevisionSeen = instanceBuffers.Revision;
             for (var i = 0; i < cachedActors.Count; i++)
             {
-                if (!cachedActors[i].Dead && cachedActors[i].Actor.HasInstances)
-                    BuildActorState(actors, cachedActors[i], i);
+                var cached = cachedActors[i];
+                if (cached.Dead || !cached.Actor.HasInstances)
+                    continue;
+                // Rebuilding every instanced actor for any instance buffer upload is expensive:
+                // tree sectors alone hold tens of thousands of instances. Only rebuild actors
+                // whose own buffer changed.
+                var buffer = instanceBuffers.Get(cached.Actor.InstanceBufferId);
+                if (buffer?.Revision == cached.InstanceRevision)
+                    continue;
+                BuildActorState(actors, cached, i);
             }
         }
 
@@ -1293,7 +1396,135 @@ internal sealed unsafe class ModelPass : IDisposable
         }
     }
 
+    // Per-instance frustum culling for generic environment instances. The game submits a whole tree
+    // sector as one object; culling it by the sector AABB draws every tree in that sector even when
+    // most are behind the camera, and cannot drop the individual ones that are outside the view.
+    // Compact the instances that intersect the camera frustum into this frame's transient buffer and
+    // point each generic actor's range at the compacted list.
+    private void CullGenericInstances(CameraState camera)
+    {
+        GenericInstancesVisible = 0;
+        GenericInstancesCulled = 0;
+        if (cachedActors.Count == 0)
+            return;
+
+        var total = 0;
+        for (var i = 0; i < cachedActors.Count; i++)
+        {
+            var cached = cachedActors[i];
+            if (cached.Dead || !cached.Actor.HasInstances)
+                continue;
+            var instances = instanceBuffers.Get(cached.Actor.InstanceBufferId);
+            if (instances?.Type == MyRenderInstanceBufferType.Generic && instances.GenericData != null)
+                total += cached.SourceInstanceCount;
+        }
+        if (total == 0)
+            return;
+
+        var allocation = context.Transient.Allocate<GenericInstanceGpu>(total);
+        var compacted = allocation.AsSpan<GenericInstanceGpu>(total);
+        // The infinite reverse-Z projection has no far plane; BoundingFrustum's sixth plane is
+        // degenerate and would let every instance through. Use the five-plane stock frustum.
+        var frustum = new Frustum(camera.CullingViewProjection);
+        var cameraPosition = (Vector3)camera.Position;
+        var write = 0;
+
+        for (var i = 0; i < cachedActors.Count; i++)
+        {
+            var cached = cachedActors[i];
+            var actor = cached.Actor;
+            if (cached.Dead || !actor.HasInstances)
+                continue;
+            var instances = instanceBuffers.Get(actor.InstanceBufferId);
+            if (instances?.Type != MyRenderInstanceBufferType.Generic || instances.GenericData == null)
+                continue;
+
+            var state = actorStates[i];
+            var gameVisible = actor.Visible &&
+                              (actor.Flags & (RenderFlags.SkipInMainView | RenderFlags.SkipInForward)) == 0;
+            if (!gameVisible)
+            {
+                state.Flags &= ~GpuSceneActor.Visible;
+                actorStates[i] = state;
+                continue;
+            }
+
+            var start = cached.SourceInstanceStart;
+            var count = cached.SourceInstanceCount;
+            if (start < 0 || count <= 0 || start + count > instances.GenericData.Length)
+                continue;
+
+            // Cheap actor-level reject first: most sectors are behind the camera. The sector bounds
+            // contain every instance, so this is conservative.
+            var sectorCenter = new Vector3(state.Bounds.X, state.Bounds.Y, state.Bounds.Z) - cameraPosition;
+            if (!frustum.Intersects(new BoundingSphere(sectorCenter, state.Bounds.W)))
+            {
+                GenericInstancesCulled += count;
+                state.Flags &= ~GpuSceneActor.Visible;
+                actorStates[i] = state;
+                continue;
+            }
+
+            var world = actorWorlds[i];
+            var bounds = cached.Model.Bounds;
+            var modelRadius = (bounds.Max - bounds.Min).Length() * 0.5f *
+                              MathF.Max(actor.Scale, 1e-3f);
+            var first = write;
+            var visible = 0;
+            for (var j = 0; j < count; j++)
+            {
+                var instance = instances.GenericData[start + j];
+                // MyInstanceData stores local-matrix columns; reconstruct the row-vector matrix.
+                var localMatrix = new Matrix(
+                    instance.Row0.X, instance.Row1.X, instance.Row2.X, 0f,
+                    instance.Row0.Y, instance.Row1.Y, instance.Row2.Y, 0f,
+                    instance.Row0.Z, instance.Row1.Z, instance.Row2.Z, 0f,
+                    instance.Row0.W, instance.Row1.W, instance.Row2.W, 1f);
+                // Center the sphere on the model bounds, not the instance origin: trees pivot at
+                // their base, so a base-centered sphere can leave the canopy outside the frustum
+                // while it is still on screen (tree disappears when approached).
+                var localCenter = Vector3.Transform(bounds.Center, localMatrix);
+                var center = Vector3.Transform(localCenter, world) - cameraPosition;
+                var scale = MathF.Max(
+                    new Vector3(instance.Row0.X, instance.Row0.Y, instance.Row0.Z).Length(),
+                    MathF.Max(
+                        new Vector3(instance.Row1.X, instance.Row1.Y, instance.Row1.Z).Length(),
+                        new Vector3(instance.Row2.X, instance.Row2.Y, instance.Row2.Z).Length()));
+                if (!frustum.Intersects(new BoundingSphere(center, modelRadius * scale)))
+                {
+                    GenericInstancesCulled++;
+                    continue;
+                }
+
+                compacted[write++] = instance;
+                visible++;
+            }
+
+            if (visible == 0)
+            {
+                state.Flags &= ~GpuSceneActor.Visible;
+                actorStates[i] = state;
+                continue;
+            }
+
+            GenericInstancesVisible += visible;
+            state.Flags |= GpuSceneActor.Visible;
+            state.Instances = allocation.Address;
+            state.InstanceStart = (uint)first;
+            state.InstanceCount = (uint)visible;
+            actorStates[i] = state;
+        }
+
+    }
+
     // Builds per-frame actor state and dispatches the GPU culling/LOD compute. Parts/materials are persistent.
+    // Frame light list for the per-draw light masks (set before RecordPrepare).
+    public void SetFrameLights(ulong address, uint count)
+    {
+        gpuDraws.FrameLights = address;
+        gpuDraws.FrameLightCount = count;
+    }
+
     public void RecordPrepare(VkCommandBuffer commands, int frameSlot, CameraState camera,
         MyNewLoddingSettings lodding, SceneActors actors, Vector3D sunDirection,
         bool publishVisibility = true)
@@ -1318,6 +1549,18 @@ internal sealed unsafe class ModelPass : IDisposable
                 shadowViewProjections[cascade] =
                     ShadowMap.BuildViewProjection(sunDirection, center, ShadowMap.Extents[cascade]);
             }
+
+            shadowFrameCounter++;
+            shadowCameraNow = camera.Position;
+            var sun = sunDirection.LengthSquared() > 1e-12 ? Vector3D.Normalize(sunDirection) : Vector3D.Down;
+            var sunMoved = Vector3D.Dot(sun, lastShadowSun) < 0.99999;
+            lastShadowSun = sun;
+            for (var cascade = 0; cascade < ShadowMap.Count; cascade++)
+            {
+                shadowRenderThisFrame[cascade] = cascade < 2 || !shadowInterleave || sunMoved ||
+                                                 !shadowHasContent[cascade] ||
+                                                 shadowFrameCounter % 2 == cascade - 2;
+            }
         }
         var loopStart = profile.Elapsed;
         UpdateDirtyActorStates(actors);
@@ -1328,6 +1571,7 @@ internal sealed unsafe class ModelPass : IDisposable
             UpdateDirtyActorStates(actors);
         }
         UpdateSkinnedActorStates();
+        CullGenericInstances(camera);
 
         var settings = MyGlobalLoddingSettings.Default;
         var frustum = new Frustum(camera.CullingViewProjection);
@@ -1417,7 +1661,7 @@ internal sealed unsafe class ModelPass : IDisposable
             camera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f),
             allocation.Address, (uint)actorCount, partBuffers[frameSlot].DeviceAddress,
             rangeBuffers[frameSlot].DeviceAddress, lodStateBuffers[frameSlot].DeviceAddress, lodding,
-            context.Bindless.WrittenTextureSlotCount);
+            context.Bindless.WrittenTextureSlotCount, shadowsEnabled ? shadowViewProjections : null);
         gpuSubmitted = true;
     }
 
@@ -1499,18 +1743,68 @@ internal sealed unsafe class ModelPass : IDisposable
             };
             api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
                 0, (uint)sizeof(ModelPushConstants), &push);
-            api.vkCmdDrawIndirectCount(commands, gpuDraws.BucketBuffer(bucket),
+            api.vkCmdBindIndexBuffer(commands, models.IndexPool.Buffer.Handle, 0, VkIndexType.Uint32);
+            api.vkCmdDrawIndexedIndirectCount(commands, gpuDraws.BucketBuffer(bucket),
                 (ulong)GpuSceneDraws.CommandOffset, gpuDraws.BucketBuffer(bucket), 0,
-                gpuDraws.MaxParts, 16);
+                gpuDraws.MaxParts, (uint)GpuSceneDraws.CommandStride);
             draws++;
         }
 
         return draws;
     }
 
+    // Culls the cached opaque actors (trees excluded, as for the probe) for the sky-occlusion map view
+    // into the probe buckets. Must be recorded outside a rendering pass; the probe re-culls later.
+    public bool DispatchSkyOcclusion(VkCommandBuffer commands, int frameSlot, CameraState camera,
+        MyNewLoddingSettings lodding)
+    {
+        if (!gpuSubmitted)
+            return false;
+        var actors = PrepareProbeActorStates(frameSlot, out var actorCount);
+        if (actorCount == 0)
+            return false;
+        gpuDraws.DispatchProbe(commands, camera.CullingViewProjection, camera.Position,
+            camera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f),
+            actors, actorCount, partBuffers[frameSlot].DeviceAddress,
+            rangeBuffers[frameSlot].DeviceAddress, lodStateBuffers[frameSlot].DeviceAddress, lodding,
+            Vector3.Zero, context.Bindless.WrittenTextureSlotCount);
+        return true;
+    }
+
+    // Draws the culled models depth-only into the sky-occlusion map (inside SkyOcclusionMap.Begin/End).
+    public unsafe void DrawSkyOcclusion(VkCommandBuffer commands, Matrix viewProjectionAt0, uint size)
+    {
+        var api = context.Device.Api;
+        var viewport = new VkViewport(0, 0, size, size, 0, 1);
+        var scissor = new VkRect2D(0, 0, size, size);
+        api.vkCmdSetViewport(commands, 0, 1, &viewport);
+        api.vkCmdSetScissor(commands, 0, 1, &scissor);
+        api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics, skyOcclusionPipeline);
+        context.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
+        var vp = Matrix.Transpose(viewProjectionAt0);
+        for (var bucket = 4; bucket < 6; bucket++)
+        {
+            var push = new ModelPushConstants
+            {
+                World0 = new Vector4(vp.M11, vp.M12, vp.M13, vp.M14),
+                World1 = new Vector4(vp.M21, vp.M22, vp.M23, vp.M24),
+                World2 = new Vector4(vp.M31, vp.M32, vp.M33, vp.M34),
+                World3 = new Vector4(vp.M41, vp.M42, vp.M43, vp.M44),
+                Frame = currentFrameConstants,
+                DrawData = gpuDraws.DrawDataAddress(bucket),
+            };
+            api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
+                0, (uint)sizeof(ModelPushConstants), &push);
+            api.vkCmdBindIndexBuffer(commands, models.IndexPool.Buffer.Handle, 0, VkIndexType.Uint32);
+            api.vkCmdDrawIndexedIndirectCount(commands, gpuDraws.BucketBuffer(bucket),
+                (ulong)GpuSceneDraws.CommandOffset, gpuDraws.BucketBuffer(bucket), 0,
+                gpuDraws.MaxParts, (uint)GpuSceneDraws.CommandStride);
+        }
+    }
+
     // Records the sun depth map. Reuses the opaque pass draw data (same culled set, LOD0 caster
     // bucket), so it costs one extra vertex-only pass per cascade and no CPU-side draw loop.
-    public unsafe void RecordShadow(VkCommandBuffer commands, CameraState camera)
+    public unsafe void RecordShadow(VkCommandBuffer commands, CameraState camera, Action<string> mark = null)
     {
         if (!shadowsEnabled || !gpuSubmitted || !ShadowsReady)
             return;
@@ -1521,6 +1815,15 @@ internal sealed unsafe class ModelPass : IDisposable
 
         for (var cascade = 0; cascade < shadowMaps.Length; cascade++)
         {
+            if (!shadowRenderThisFrame[cascade])
+            {
+                mark?.Invoke($"shadow{cascade}");
+                continue;
+            }
+            renderedShadowViewProjections[cascade] = shadowViewProjections[cascade];
+            renderedShadowCamera[cascade] = camera.Position;
+            renderedShadowExtents[cascade] = ShadowMap.Extents[cascade];
+            shadowHasContent[cascade] = true;
             var map = shadowMaps[cascade];
             var image = map.Image;
             var firstUse = map.Layout == VkImageLayout.Undefined;
@@ -1560,8 +1863,10 @@ internal sealed unsafe class ModelPass : IDisposable
             api.vkCmdSetScissor(commands, 0, 1, &scissor);
 
             var vp = Matrix.Transpose(shadowViewProjections[cascade]);
+            var cascadeLists = gpuDraws.CascadeListsEnabled;
             for (var bucket = 2; bucket < 4; bucket++)
             {
+                var kind = bucket - 2; // 0: back-face culled casters, 1: no culling
                 api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics,
                     bucket == 2 ? shadowPipeline : shadowPipelineNoCull);
                 context.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
@@ -1571,13 +1876,29 @@ internal sealed unsafe class ModelPass : IDisposable
                     World1 = new Vector4(vp.M21, vp.M22, vp.M23, vp.M24),
                     World2 = new Vector4(vp.M31, vp.M32, vp.M33, vp.M34),
                     World3 = new Vector4(vp.M41, vp.M42, vp.M43, vp.M44),
+                    // x = 1: the draw-data slot comes from firstInstance (per-cascade lists)
+                    ColorMaskHsv = new Vector4(cascadeLists ? 1f : 0f, 0f, 0f, 0f),
+                    Frame = currentFrameConstants,
                     DrawData = gpuDraws.DrawDataAddress(bucket),
+                    InstanceStart = (uint)cascade, // cascade index for the caster mask in shadowMain
                 };
                 api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
                     0, (uint)sizeof(ModelPushConstants), &push);
-                api.vkCmdDrawIndirectCount(commands, gpuDraws.BucketBuffer(bucket),
-                    (ulong)GpuSceneDraws.CommandOffset, gpuDraws.BucketBuffer(bucket), 0,
-                    gpuDraws.MaxParts, 16);
+                api.vkCmdBindIndexBuffer(commands, models.IndexPool.Buffer.Handle, 0, VkIndexType.Uint32);
+                if (cascadeLists)
+                {
+                    // Only this cascade's casters are launched.
+                    api.vkCmdDrawIndexedIndirectCount(commands, gpuDraws.CascadeListBuffer,
+                        gpuDraws.CascadeListCommandOffset(kind, cascade), gpuDraws.CascadeListBuffer,
+                        GpuSceneDraws.CascadeListCountOffset(kind, cascade), gpuDraws.MaxParts,
+                        (uint)GpuSceneDraws.CommandStride);
+                }
+                else
+                {
+                    api.vkCmdDrawIndexedIndirectCount(commands, gpuDraws.BucketBuffer(bucket),
+                        (ulong)GpuSceneDraws.CommandOffset, gpuDraws.BucketBuffer(bucket), 0,
+                        gpuDraws.MaxParts, (uint)GpuSceneDraws.CommandStride);
+                }
             }
 
             api.vkCmdEndRendering(commands);
@@ -1598,6 +1919,7 @@ internal sealed unsafe class ModelPass : IDisposable
             var toSampledInfo = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &toSampled };
             api.vkCmdPipelineBarrier2(commands, &toSampledInfo);
             map.Layout = VkImageLayout.ShaderReadOnlyOptimal;
+            mark?.Invoke($"shadow{cascade}");
         }
 
         ShadowPassRecorded = true;
@@ -1623,6 +1945,7 @@ internal sealed unsafe class ModelPass : IDisposable
         MyNewLoddingSettings lodding, SceneActors actors, ulong frameConstants, out int culled,
         bool publishVisibility = true)
     {
+        currentFrameConstants = frameConstants;
         var profile = Stopwatch.StartNew();
         var frustum = new Frustum(camera.CullingViewProjection);
         var loddingSettings = MyGlobalLoddingSettings.Default;
@@ -1656,9 +1979,10 @@ internal sealed unsafe class ModelPass : IDisposable
                 };
                 api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
                     0, (uint)sizeof(ModelPushConstants), &push);
-                api.vkCmdDrawIndirectCount(commands, gpuDraws.BucketBuffer(bucket),
+                api.vkCmdBindIndexBuffer(commands, models.IndexPool.Buffer.Handle, 0, VkIndexType.Uint32);
+                api.vkCmdDrawIndexedIndirectCount(commands, gpuDraws.BucketBuffer(bucket),
                     (ulong)GpuSceneDraws.CommandOffset, gpuDraws.BucketBuffer(bucket), 0,
-                    gpuDraws.MaxParts, 16);
+                    gpuDraws.MaxParts, (uint)GpuSceneDraws.CommandStride);
                 draws++;
             }
 
@@ -1680,7 +2004,9 @@ internal sealed unsafe class ModelPass : IDisposable
             if (actor.HasInstances)
             {
                 instances = instanceBuffers.Get(actor.InstanceBufferId);
-                if (instances?.Buffer == null || instances.Type != MyRenderInstanceBufferType.Cube)
+                if (instances?.Buffer == null ||
+                    (instances.Type != MyRenderInstanceBufferType.Cube &&
+                     instances.Type != MyRenderInstanceBufferType.Generic))
                     continue;
 
                 instanceStart = actor.InstanceStart;
@@ -1793,6 +2119,8 @@ internal sealed unsafe class ModelPass : IDisposable
                     ResolveTextures(actor, part, out var cm, out var ng, out var ext, out var alpha);
                     var material = BuildMaterial(actor, part, lodModel, instances != null, cm, ng, ext, alpha,
                         (materialFlags & RenderFlags.MetalnessColorable) != 0);
+                    if (instances?.Type == MyRenderInstanceBufferType.Generic)
+                        material.Flags |= DrawMaterial.GenericInstanced;
                     var materialAllocation = context.Transient.Allocate<DrawMaterial>();
                     materialAllocation.As<DrawMaterial>() = material;
 
@@ -1856,7 +2184,9 @@ internal sealed unsafe class ModelPass : IDisposable
             if (actor.HasInstances)
             {
                 instances = instanceBuffers.Get(actor.InstanceBufferId);
-                if (instances?.Buffer == null || instances.Type != MyRenderInstanceBufferType.Cube)
+                if (instances?.Buffer == null ||
+                    (instances.Type != MyRenderInstanceBufferType.Cube &&
+                     instances.Type != MyRenderInstanceBufferType.Generic))
                     continue;
 
                 instanceStart = actor.InstanceStart;
@@ -1938,6 +2268,8 @@ internal sealed unsafe class ModelPass : IDisposable
                     ResolveTextures(actor, part, out var cm, out var ng, out var ext, out var alpha);
                     var material = BuildMaterial(actor, part, lodModel, instances != null, cm, ng, ext, alpha,
                         (materialFlags & RenderFlags.MetalnessColorable) != 0);
+                    if (instances?.Type == MyRenderInstanceBufferType.Generic)
+                        material.Flags |= DrawMaterial.GenericInstanced;
                     var materialAllocation = context.Transient.Allocate<DrawMaterial>();
                     materialAllocation.As<DrawMaterial>() = material;
 
@@ -2243,6 +2575,8 @@ internal sealed unsafe class ModelPass : IDisposable
             context.Release(() => context.Device.Api.vkDestroyPipeline(shadowPipeline, null));
         if (shadowPipelineNoCull != VkPipeline.Null)
             context.Release(() => context.Device.Api.vkDestroyPipeline(shadowPipelineNoCull, null));
+        var skyOcclusionHandle = skyOcclusionPipeline;
+        context.Release(() => context.Device.Api.vkDestroyPipeline(skyOcclusionHandle, null));
         var cullHandle = pipeline;
         var noCullHandle = pipelineNoCull;
         var probeHandle = probePipeline;

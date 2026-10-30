@@ -1,9 +1,11 @@
 using ClientPlugin.Render;
 using ClientPlugin.Settings;
 using ClientPlugin.Settings.Elements;
+using ClientPlugin.Settings.Tools;
 using System.Collections.Generic;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using VRage.Input;
 
 
 namespace ClientPlugin;
@@ -21,6 +23,14 @@ public enum FrameLimitKind
     Fps60,
     Fps120,
     Fps240
+}
+
+public enum WeatherRenderingKind
+{
+    // Unmodified stock rain/snow/hail is drawn by the plugin's own shader weather; everything else
+    // (modded or altered effects, sandstorms, spores, ...) uses the stock particle data.
+    Shader,
+    StockParticles
 }
 
 public class Config : INotifyPropertyChanged
@@ -42,6 +52,9 @@ public class Config : INotifyPropertyChanged
     private float screenScale = 4f;
     private float lightScale = 1f;
     private float bloomScale = 0.6f;
+    private float weatherFog = 0f;
+    private WeatherRenderingKind weatherRendering = WeatherRenderingKind.Shader;
+    private float weatherDensity = 1f;
     private float effectsDistance = 150f;
     private float shadowDistance = 250f;
     private float renderScale = 1f;
@@ -58,6 +71,8 @@ public class Config : INotifyPropertyChanged
     private float reflectionProbeBlendSeconds = 0.25f;
     private bool shadows = false;
     private int msaaLevel = 2;
+    private Binding adminMenuKey = new(MyKeys.F11, alt: true);
+    private Binding spawnMenuKey = new(MyKeys.F11, ctrl: true, alt: true);
 
     #endregion
 
@@ -317,6 +332,43 @@ public class Config : INotifyPropertyChanged
     {
         get => bloomScale;
         set => SetField(ref bloomScale, value);
+    }
+
+    [Dropdown(label: "Weather rendering", description: "Shader: unmodified stock rain, snow and hail are drawn by the plugin's own weather shader (dense, sky-occluded). Stock particles: always use the game's particle effects. Modded weather always uses its own particle effects.")]
+    public WeatherRenderingKind WeatherRendering
+    {
+        get => weatherRendering;
+        set => SetField(ref weatherRendering, value);
+    }
+
+    [Slider(0.25f, 3f, 0.05f, label: "Weather density", description: "Drop/flake count of the shader weather relative to the plugin default for each weather type. Higher is denser and costs more GPU time.")]
+    public float WeatherDensity
+    {
+        get => weatherDensity;
+        set => SetField(ref weatherDensity, value);
+    }
+
+    [Slider(0f, 1f, 0.05f, label: "Weather fog", description: "Strength of the game's distance fog. 0 turns it off so rain and snow stay visible; 1 is the stock fog. The planet's sky haze is not affected.")]
+    public float WeatherFog
+    {
+        get => weatherFog;
+        set => SetField(ref weatherFog, value);
+    }
+
+    [Separator("Testing / admin (offline)")]
+
+    [Keybind(label: "Admin menu", description: "Opens the game's admin menu directly. Works in offline single-player even when Steam is not connected.")]
+    public Binding AdminMenuKey
+    {
+        get => adminMenuKey;
+        set => SetField(ref adminMenuKey, value);
+    }
+
+    [Keybind(label: "Spawn menu", description: "Opens the debug spawn menu (voxel map editing / planet and asteroid spawning). Works in offline single-player even when Steam is not connected.")]
+    public Binding SpawnMenuKey
+    {
+        get => spawnMenuKey;
+        set => SetField(ref spawnMenuKey, value);
     }
 
     #endregion

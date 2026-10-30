@@ -98,15 +98,6 @@ internal sealed class GuiRenderer : IDisposable
             {
                 var text = (MyRenderMessageDrawString)message;
                 if (text.TargetTexture == null || text.TargetTexture == DefaultTarget)
-                {
-                    var font = GetFont(text.FontIndex);
-                    if (font != null && gpuText.AddString(text.FontIndex, font, text.Text, text.ScreenCoord,
-                            text.ScreenScale, text.ColorMask, text.IgnoreBounds, text.ScreenMaxWidth,
-                            MyRenderTextAlignmentEnum.Align_Left, 0))
-                        return true;
-                }
-
-                if (text.TargetTexture == null || text.TargetTexture == DefaultTarget)
                     AddSprite(mainBatcher, text);
                 else
                     KeepOffscreenMessage(text);
@@ -116,15 +107,6 @@ internal sealed class GuiRenderer : IDisposable
             case MyRenderMessageEnum.DrawStringAligned:
             {
                 var text = (MyRenderMessageDrawStringAligned)message;
-                if (text.TargetTexture == null || text.TargetTexture == DefaultTarget)
-                {
-                    var font = GetFont(text.FontIndex);
-                    if (font != null && gpuText.AddString(text.FontIndex, font, text.Text, text.ScreenCoord,
-                            text.ScreenScale, text.ColorMask, text.IgnoreBounds, text.ScreenMaxWidth,
-                            text.Alignment, text.TextureWidthInPx))
-                        return true;
-                }
-
                 if (text.TargetTexture == null || text.TargetTexture == DefaultTarget)
                     AddSprite(mainBatcher, text);
                 else
@@ -520,7 +502,8 @@ internal sealed class GuiRenderer : IDisposable
 
         spriteRenderer.Record(commands, mainBatcher, targetFormat, SpriteBlend.Premultiplied,
             new Vector2(resolution.X, resolution.Y), framebuffer, bound, full);
-        // Draw GPU-laid-out text after the CPU sprite batch.
+        // The diagnostics overlay uses the GPU text path; the game GUI text is batched with the
+        // sprites so popup backgrounds mask the controls underneath (stock draw order).
         gpuText.RecordDraw(commands, targetFormat, SpriteBlend.Premultiplied,
             new Vector2(resolution.X, resolution.Y), framebuffer, bound, full);
     }

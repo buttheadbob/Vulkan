@@ -26,6 +26,17 @@ internal struct DiagnosticsStats
     public int TextGlyphs;
     public ulong GpuMemoryBytes;
     public ulong GpuMemoryTotalBytes;
+    public int GenericBuffers;
+    public int GenericInstances;
+    public uint GenericInstancesDrawn;
+    public int GenericInstancesCulled;
+    public float GrassDrawDistance;
+    public int VoxelActors;
+    public int VoxelCells;
+    public int VoxelDrawnParts;
+    public int VoxelPeakParts;
+    public int VoxelCapHits;
+    public ulong VoxelBytes;
 }
 
 internal sealed class DiagnosticsOverlay
@@ -34,8 +45,8 @@ internal sealed class DiagnosticsOverlay
     private const double SampleSeconds = 0.5;
     private const float X = 10f;
     private const float Y = 10f;
-    private const float Width = 440f;
-    private const float Height = 248f;
+    private const float Width = 620f;
+    private const float Height = 300f;
     private const float GraphHeight = 42f;
     private const float TextScale = 0.62f;
 
@@ -69,19 +80,52 @@ internal sealed class DiagnosticsOverlay
             return;
 
         var line = 0;
-        DrawLine(font, addText, ref line,
-            $"Vulkan  {stats.Fps:0.0} fps   frame {stats.FrameMilliseconds:0.00} ms   probe {stats.ProbeCpuMs:0.00} ms");
-        DrawLine(font, addText, ref line, $"GPU tris {stats.Triangles:N0}  parts {stats.Parts:N0}  inst {stats.Instances:N0}");
-        DrawLine(font, addText, ref line, $"Direct draws {stats.DrawnActors}  culled {stats.CulledActors}  GPU parts {stats.GpuParts:N0}");
-        DrawLine(font, addText, ref line, $"GPU culled {stats.Culled:N0}  visible {stats.GpuVisible:N0}  direct tris {stats.DirectTriangles:N0}");
-        DrawLine(font, addText, ref line, $"GPU text {stats.TextRuns} runs  {stats.TextGlyphs} glyphs");
+        DrawCells(font, addText, ref line,
+            ("Vulkan", 8f), ($"{F(stats.Fps, 5, 1)} fps", 90f),
+            ($"frame {F(stats.FrameMilliseconds, 5, 2)} ms", 210f),
+            ($"probe {F(stats.ProbeCpuMs, 5, 2)} ms", 390f));
+        DrawCells(font, addText, ref line,
+            ("GPU tris", 8f), ($"{N(stats.Triangles, 9)}", 110f),
+            ("parts", 250f), ($"{N(stats.Parts, 6)}", 320f),
+            ("inst", 410f), ($"{N(stats.Instances, 7)}", 470f));
+        DrawCells(font, addText, ref line,
+            ("Direct", 8f), ($"{N((uint)stats.DrawnActors, 4)}", 90f),
+            ("culled", 190f), ($"{N((uint)stats.CulledActors, 4)}", 260f),
+            ("GPU parts", 350f), ($"{N((uint)stats.GpuParts, 7)}", 460f));
+        DrawCells(font, addText, ref line,
+            ("GPU culled", 8f), ($"{N(stats.Culled, 5)}", 120f),
+            ("visible", 230f), ($"{N(stats.GpuVisible, 5)}", 300f),
+            ("direct tris", 400f), ($"{N(stats.DirectTriangles, 7)}", 500f));
+        DrawCells(font, addText, ref line,
+            ("Trees", 8f), ($"{N((uint)stats.GenericBuffers, 4)} bufs", 90f),
+            ($"{N((uint)stats.GenericInstances, 6)} inst", 220f),
+            ($"drawn {N(stats.GenericInstancesDrawn, 6)}", 380f),
+            ($"cull {N((uint)stats.GenericInstancesCulled, 6)}", 510f));
+        DrawCells(font, addText, ref line,
+            ("Grass", 8f), ($"{N(0, 6)} inst", 90f),
+            ($"drawn {N(0, 6)}", 220f),
+            ($"dist {F(stats.GrassDrawDistance, 5, 0)} m", 380f));
+        DrawCells(font, addText, ref line,
+            ("Voxels", 8f), ($"{N((uint)stats.VoxelActors, 2)} act", 90f),
+            ($"{N((uint)stats.VoxelCells, 5)} cells", 190f),
+            ($"{N((uint)stats.VoxelDrawnParts, 5)} draws", 310f),
+            ($"peak {N((uint)stats.VoxelPeakParts, 5)}", 440f),
+            ($"cap {N((uint)stats.VoxelCapHits, 2)}", 550f));
+        DrawCells(font, addText, ref line,
+            ("Voxel mem", 8f), (FormatBytes(stats.VoxelBytes), 110f));
+        DrawCells(font, addText, ref line,
+            ("GPU text", 8f), ($"{N((uint)stats.TextRuns, 4)} runs", 90f),
+            ($"{N((uint)stats.TextGlyphs, 5)} glyphs", 220f));
         var memoryPercent = stats.GpuMemoryTotalBytes > 0
             ? stats.GpuMemoryBytes * 100.0 / stats.GpuMemoryTotalBytes
             : 0;
-        DrawLine(font, addText, ref line,
-            $"GPU mem {FormatBytes(stats.GpuMemoryBytes)} / {FormatBytes(stats.GpuMemoryTotalBytes)}  {memoryPercent:0}%");
-        DrawLine(font, addText, ref line,
-            $"60s avg {AverageWindow():0.00} ms  60s max {MaxWindow():0.00} ms");
+        DrawCells(font, addText, ref line,
+            ("GPU mem", 8f),
+            ($"{FormatBytes(stats.GpuMemoryBytes)} / {FormatBytes(stats.GpuMemoryTotalBytes)}", 100f),
+            ($"{N((uint)memoryPercent, 3)}%", 420f));
+        DrawCells(font, addText, ref line,
+            ("60s avg", 8f), ($"{F(AverageWindow(), 5, 2)} ms", 100f),
+            ("max", 260f), ($"{F(MaxWindow(), 5, 2)} ms", 320f));
 
         var graphX = X + 8f;
         var graphY = Y + Height - GraphHeight - 8f;
@@ -176,14 +220,25 @@ internal sealed class DiagnosticsOverlay
         Array.Clear(historyTime);
     }
 
+    // Fixed-width fields keep the laid-out text stable as values change; otherwise every digit
+    // count change shifts the rest of the line and reads as stutter.
+    private static string N(uint value, int width) => value.ToString("N0").PadLeft(width);
+
+    private static string F(double value, int width, int decimals) =>
+        value.ToString("F" + decimals).PadLeft(width);
+
     private static string FormatBytes(ulong bytes) => bytes >= 1ul << 30
         ? $"{bytes / (double)(1ul << 30):0.0} GB"
         : $"{bytes / (double)(1ul << 20):0} MB";
 
-    private static void DrawLine(RenderFont font, Action<string, Vector2D, float> addText, ref int line, string text)
+    // Each cell is a separate hard-placed text run at a fixed X. Changing a value's string length
+    // cannot move the following cells, so the table no longer jitters while counters change.
+    private static void DrawCells(RenderFont font, Action<string, Vector2D, float> addText,
+        ref int line, params (string Text, float X)[] cells)
     {
         var y = Y + 10f + line * (font.GameFont.LineHeight * TextScale * 0.7783783674240112f + 2f);
-        addText(text, new Vector2D(X + 8f, y), TextScale);
+        foreach (var (text, x) in cells)
+            addText(text, new Vector2D(X + x, y), TextScale);
         line++;
     }
 

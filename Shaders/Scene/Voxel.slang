@@ -89,7 +89,10 @@ VertexOutput vertexMain(VoxelVertex vertex)
                          dot(worldPosition, push.frame.viewProj1),
                          dot(worldPosition, push.frame.viewProj2),
                          dot(worldPosition, push.frame.viewProj3));
-    float3x3 worldRotation = float3x3(push.world0.xyz, push.world1.xyz, push.world2.xyz);
+    // world0..2 are the columns of the row-vector world matrix (positions use dot(p, worldN)), so the
+    // matching direction transform is mul(v, transpose(rows)); without the transpose, normals and
+    // tangents got the inverse rotation on every non-axis-aligned grid.
+    float3x3 worldRotation = transpose(float3x3(push.world0.xyz, push.world1.xyz, push.world2.xyz));
 
     VertexOutput output;
     output.position = clip;
@@ -156,6 +159,14 @@ FragmentOutput fragmentScene(VertexOutput input)
     float gloss = (material.flags & 2u) != 0 ? saturate(ng.a) : 0.15;
     float ao = (material.flags & 4u) != 0 ? saturate(ext.r) : 1.0;
     float metalness = saturate(cm.a);
+
+    // Rain wetness: exposed terrain darkens and its gloss rises (the deferred reflections use it).
+    float wet = surfaceWetness(frame, input.worldPosition, n);
+    if (wet > 0.0)
+    {
+        base *= lerp(1.0, 0.55, wet);
+        gloss = lerp(gloss, max(gloss, 0.85), wet);
+    }
 
     float3 toSun = -normalize(frame.sunDirection.xyz);
     float nol = saturate(dot(n, toSun));

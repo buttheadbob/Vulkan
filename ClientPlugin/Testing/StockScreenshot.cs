@@ -15,6 +15,9 @@ internal static class StockScreenshot
 
     private static readonly double DelaySeconds = ParseDelay();
 
+    // Held in a field: a timer only referenced by a local is collected before it fires.
+    private static Timer timer;
+
     private static double ParseDelay()
     {
         var value = Environment.GetEnvironmentVariable("VULKAN_STOCK_SCREENSHOT_DELAY");
@@ -27,7 +30,7 @@ internal static class StockScreenshot
             return;
 
         RenderLog.Info($"Stock screenshot scheduled in {DelaySeconds:0.#} s: {Path}");
-        var timer = new Timer(_ =>
+        timer = new Timer(_ =>
         {
             try
             {
@@ -39,6 +42,5 @@ internal static class StockScreenshot
                 RenderLog.Error($"Stock screenshot failed: {exception}");
             }
         }, null, TimeSpan.FromSeconds(DelaySeconds), Timeout.InfiniteTimeSpan);
-        GC.KeepAlive(timer);
     }
 }

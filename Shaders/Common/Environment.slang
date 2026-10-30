@@ -107,8 +107,76 @@ public struct FrameConstants
     // w: minimum probe mip (0 = sharpest, 2+ = soft blobs)
     public float4 reflectionParams;
 
+    // xyz: main camera/character up (local gravity). Used to re-level environment instances whose
+    // authored item rotation is tilted; w unused.
+    public float4 cameraUp;
+
+    // rgb: linear weather fog color.
+    public float4 fogColor;
+
+    // x: density, y: multiplier, z: skybox intensity, w: atmosphere intensity.
+    public float4 fogParams;
+
+    // Rain wetness: xyz planet up, w amount (0 = dry; ramps up in stock rain, dries slowly afterwards).
+    public float4 wetness;
+    // Sky-occlusion map (camera-relative orthographic view-projection, transposed rows): sheltered
+    // surfaces stay dry. skyOcclusionTexture == 0: no map this frame (exposure from facing only).
+    public float4 skyOcclusion0;
+    public float4 skyOcclusion1;
+    public float4 skyOcclusion2;
+    public float4 skyOcclusion3;
+    public uint skyOcclusionTexture;
+    public float skyOcclusionBias;
+    public float2 skyOcclusionPad;
+
+    // rgb: linear SunSpecularColorRaw (stock directionalLightSpecularColor), w unused.
+    public float4 sunSpecularColor;
+
     // User tuning lives in the persistent GPU settings buffer (Bindless.renderSettings).
 };
+
+// 0..1 rain wetness of a camera-relative surface point. Up-facing surfaces get fully wet, walls partly,
+// undersides stay dry; the sky-occlusion lookup is pushed 0.6 m out along the normal so roof tops and walls
+// count as exposed while floors under a roof stay dry.
+public float surfaceWetness(FrameConstants frame, float3 position, float3 normal)
+{
+    if (frame.wetness.w <= 0.0)
+        return 0.0;
+    float3 up = frame.wetness.xyz;
+    float facing = dot(normal, up);
+    float exposure = lerp(0.35, 1.0, saturate(facing)) * saturate(1.0 + facing * 1.5);
+    if (exposure <= 0.0)
+        return 0.0;
+    if (frame.skyOcclusionTexture != 0)
+    {
+        float4 p = float4(position + normal * 0.6 + up * 0.2, 1.0);
+        float3 clip = float3(dot(p, frame.skyOcclusion0), dot(p, frame.skyOcclusion1), dot(p, frame.skyOcclusion2));
+        if (all(abs(clip.xy) < 1.0) && clip.z <= 1.0)
+        {
+            float occluder = sampleTextureLevel(frame.skyOcclusionTexture, SamplerSlot.PointClamp,
+                                                clip.xy * 0.5 + 0.5, 0.0).r;
+            if (occluder > clip.z + frame.skyOcclusionBias)
+                return 0.0;
+        }
+    }
+    return frame.wetness.w * exposure;
+}
+
+public float fogAmount(FrameConstants frame, float distance, float multiplier)
+{
+    float d = clamp(distance, 0.0, 1000.0);
+    return saturate(multiplier * (1.0 - exp(-d * max(frame.fogParams.x, 0.0))));
+}
+
+public float3 applyFog(FrameConstants frame, float3 color, float distance, float multiplier)
+{
+    return lerp(color, frame.fogColor.rgb, fogAmount(frame, distance, multiplier));
+}
+
+public float3 applySkyFog(FrameConstants frame, float3 color)
+{
+    return lerp(color, frame.fogColor.rgb, saturate(frame.fogParams.z));
+}
 
 // Lighting/EnvAmbient.hlsli ApplySkyboxOrientation (row-vector, transposed rows here)
 public float3 applySkyboxOrientation(FrameConstants frame, float3 v)
@@ -150,13 +218,13 @@ public float3 iblColor(FrameConstants frame, float3 direction, float level)
                       applySkyboxOrientation(frame, direction), level).rgb;
 }
 
-// Roughness-to-mip mapping for both the static skybox and the dynamic probe. The probe used a
-// sharper exponent, but its box-filtered mips made the starfield sparkle on block edges; matching
-// the static curve and adding specular AA at normal discontinuities is more stable.
+// Roughness-to-mip mapping for both the static skybox and the dynamic probe: stock EnvAmbient.hlsli
+// AmbientSpecular uses level = (1 - gloss) * levels (linear). The earlier (1 - gloss)^2 curve sampled
+// far sharper mips than stock, so mid-gloss painted armor showed noisy, mirror-like reflections.
 public float reflectionMipLevel(FrameConstants frame, float gloss)
 {
     float maxMip = max(frame.skyboxParams.y - 1.0, 0.0);
-    float mip = pow(saturate(1.0 - gloss), 2.0) * maxMip;
+    float mip = saturate(1.0 - gloss) * maxMip;
     // The probe's mip 0 contains an unfiltered starfield/geometry edge; sampling it on a glossy
     // panel reads as glitter. The minimum is user-tunable and evaluated every frame.
     if (frame.iblProbe != 0)

@@ -25,6 +25,17 @@ internal sealed class Frustum
         planes[4] = Normalize(c3 - c2); // near:   z <= w (reverse-Z, near plane at depth 1)
     }
 
+    public bool Intersects(BoundingSphere sphere)
+    {
+        foreach (var plane in planes)
+        {
+            if (plane.DotCoordinate(sphere.Center) < -sphere.Radius)
+                return false;
+        }
+
+        return true;
+    }
+
     public bool Intersects(BoundingBox box)
     {
         var center = (box.Min + box.Max) * 0.5f;

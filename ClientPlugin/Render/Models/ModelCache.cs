@@ -51,6 +51,10 @@ internal sealed class GpuLod : IDisposable
     public GpuBuffer Vertices;         // static 32 B stream (always present)
     public GpuBuffer SkinnedVertices;  // 64 B skinning input stream, null when the model has no blend data
     public GpuBuffer Indices;
+    // Copy of the indices in the shared ModelIndexPool (GPU-driven indexed draws); -1 when the pool was full.
+    public long IndexPoolFirst = -1;
+    public uint IndexPoolCount;
+    public ModelIndexPool IndexPool;
     public ModelPart[] Parts;
     public BoundingBox Bounds;
     public bool HasTangents;
@@ -64,6 +68,9 @@ internal sealed class GpuLod : IDisposable
         Vertices?.Dispose();
         SkinnedVertices?.Dispose();
         Indices?.Dispose();
+        if (IndexPoolFirst >= 0)
+            IndexPool?.Release((uint)IndexPoolFirst, IndexPoolCount);
+        IndexPoolFirst = -1;
     }
 }
 
@@ -190,7 +197,10 @@ internal sealed class ModelCache : IDisposable
     {
         this.context = context;
         this.textures = textures;
+        IndexPool = new ModelIndexPool(context);
     }
+
+    public ModelIndexPool IndexPool { get; }
 
     // Render thread. Starts the background load on first use; returns null until the model is on the GPU.
     public GpuModel Get(string model)
@@ -350,12 +360,13 @@ internal sealed class ModelCache : IDisposable
         uploads.Clear();
     }
 
-    private void Upload(List<TransferSystem.PendingBufferUpload> uploads, GpuBuffer buffer, byte[] bytes)
+    private void Upload(List<TransferSystem.PendingBufferUpload> uploads, GpuBuffer buffer, byte[] bytes,
+        ulong destinationOffset = 0)
     {
         if (uploads == null)
-            context.Transfer.UploadBuffer(buffer, bytes);
+            context.Transfer.UploadBuffer(buffer, bytes, destinationOffset);
         else
-            uploads.Add(context.Transfer.PrepareBufferUpload(buffer, bytes));
+            uploads.Add(context.Transfer.PrepareBufferUpload(buffer, bytes, destinationOffset));
     }
 
     private GpuLod CreateLod(string model, MwmMeshData data, List<TransferSystem.PendingBufferUpload> uploads = null)
@@ -430,6 +441,14 @@ internal sealed class ModelCache : IDisposable
         indexBuffer.DebugName = $"{model} indices";
         Upload(uploads, indexBuffer, indexBytes);
 
+        var indexCount = (uint)data.Indices.Length;
+        long poolFirst = -1;
+        if (IndexPool.TryAllocate(indexCount, out var first))
+        {
+            poolFirst = first;
+            Upload(uploads, IndexPool.Buffer, indexBytes, (ulong)first * sizeof(uint));
+        }
+
         var parts = new ModelPart[data.Parts.Count];
         for (var i = 0; i < parts.Length; i++)
         {
@@ -478,6 +497,9 @@ internal sealed class ModelCache : IDisposable
             Vertices = vertexBuffer,
             SkinnedVertices = skinnedBuffer,
             Indices = indexBuffer,
+            IndexPoolFirst = poolFirst,
+            IndexPoolCount = indexCount,
+            IndexPool = IndexPool,
             Parts = parts,
             Bounds = data.Bounds,
             HasTangents = data.HasTangents,
@@ -652,5 +674,6 @@ internal sealed class ModelCache : IDisposable
 
         decoded.Clear();
         prepared.Clear();
+        IndexPool.Dispose();
     }
 }

@@ -17,6 +17,7 @@ internal sealed class DeviceCapabilities
 
     // Required (the device is rejected without them)
     public bool Vulkan13;
+    public bool DrawIndirectFirstInstance; // optional: per-cascade shadow draw lists
     public bool DynamicRendering;
     public bool Synchronization2;
     public bool TimelineSemaphore;

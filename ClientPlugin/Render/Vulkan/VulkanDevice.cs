@@ -81,6 +81,8 @@ internal sealed unsafe class VulkanDevice : IDisposable
         var features2 = new VkPhysicalDeviceFeatures2 { pNext = &features11 };
         features2.features.textureCompressionBC = true;
         features2.features.samplerAnisotropy = true;
+        // Optional: per-cascade shadow lists carry the draw-data index in firstInstance.
+        features2.features.drawIndirectFirstInstance = selected.DrawIndirectFirstInstance;
 
         var priority = 1f;
         var queueInfos = new VkDeviceQueueCreateInfo[transferFamily.HasValue ? 2 : 1];

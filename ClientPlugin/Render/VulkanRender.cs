@@ -45,14 +45,17 @@ public sealed class VulkanRender : IMyRender
     private TextureCache textures;
     private GuiRenderer gui;
     private FrameCapture capture;
+    private GpuProfiler gpuProfiler;
     private SceneTargets sceneTargets;
     private ExposurePass exposurePass;
     private BloomPass bloomPass;
     private SkyboxPass skyboxPass;
     private ulong lastFrameConstants;
+    private bool loggedCameraUp;
     private BillboardPass billboards;
     private readonly ThrusterEffects thrusterEffects = new();
     private CompositePass composite;
+    private SsaoPass ssaoPass;
     private FxaaPass fxaa;
     private VkFormat compositeFormat;
     private GpuBuffer renderSettingsBuffer;
@@ -61,6 +64,11 @@ public sealed class VulkanRender : IMyRender
     private InstanceBuffers instanceBuffers;
     private ModelPass modelPass;
     private VoxelPass voxelPass;
+    private DebugDrawPass debugDraw;
+    private AtmospherePass atmospherePass;
+    private CloudPass cloudPass;
+    private ParticlePass particlePass;
+    private SkyOcclusionMap skyOcclusion;
 
     private readonly CameraState camera = new();
     private readonly SceneActors actors = new();
@@ -74,6 +82,19 @@ public sealed class VulkanRender : IMyRender
     private readonly bool debugVoxel = Environment.GetEnvironmentVariable("VULKAN_DEBUG_VOXEL") == "1";
     private readonly bool debugLookAtDark = Environment.GetEnvironmentVariable("VULKAN_DEBUG_DARK") == "1";
     private readonly bool debugLookAtTop = Environment.GetEnvironmentVariable("VULKAN_DEBUG_TOP") == "1";
+    private readonly string debugTurn = Environment.GetEnvironmentVariable("VULKAN_DEBUG_TURN");
+    private readonly bool noSkyOcclusion = Environment.GetEnvironmentVariable("VULKAN_NO_SKY_OCCLUSION") == "1";
+    // Test aid: VULKAN_DEBUG_WETNESS=<0..1> forces the rain wetness amount.
+    private readonly float debugWetness =
+        float.TryParse(Environment.GetEnvironmentVariable("VULKAN_DEBUG_WETNESS"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var wet) ? Math.Clamp(wet, 0f, 1f) : -1f;
+    private float rainWetness;
+    private double lastWetnessTime;
+    private bool skyOcclusionPrepared;
+    private (ulong Address, uint Count) frameLights;
+    private bool skyOcclusionRender;
+    private int skyOcclusionAge;
+    private readonly System.Diagnostics.Stopwatch debugTurnClock = System.Diagnostics.Stopwatch.StartNew();
     private readonly float debugLookAtDistance = ParseDebugFloat("VULKAN_DEBUG_DISTANCE", 9f);
     private readonly bool debugShadowMap = Environment.GetEnvironmentVariable("VULKAN_DEBUG_VIEW") == "9";
     private readonly bool debugSsr = Environment.GetEnvironmentVariable("VULKAN_DEBUG_VIEW") == "10";
@@ -88,10 +109,15 @@ public sealed class VulkanRender : IMyRender
     private float debugVoxelRadius;
     private MyEnvironmentData environment;
     private bool hasEnvironment;
+    private MyRenderFogSettings fogSettings;
+    private MyRenderPlanetSettings planetSettings;
+    private float weatherFogScale = Config.Current.WeatherFog;
+    private bool cloudLayerFog;
     private int lastDrawnActors;
     private int reportedModelChanges;
     private int lastCulledActors;
     private long lastInvalidMaterialLog;
+    private long lastGenericInstanceLog;
 
     private double lastMessagesMs;
     private double lastUploadsMs;
@@ -192,8 +218,19 @@ public sealed class VulkanRender : IMyRender
             instanceBuffers = new InstanceBuffers(gpu);
             modelPass = new ModelPass(gpu, models, instanceBuffers, textures, sceneSamples);
             voxelPass = new VoxelPass(gpu, textures, sceneSamples);
+            debugDraw = new DebugDrawPass(gpu, sceneSamples);
+            atmospherePass = new AtmospherePass(gpu, sceneSamples);
+            atmospherePass.IntensityMultiplier = planetSettings.AtmosphereIntensityMultiplier;
+            if (planetSettings.AtmosphereIntensityAmbientMultiplier > 0f)
+                atmospherePass.AmbientIntensityMultiplier = planetSettings.AtmosphereIntensityAmbientMultiplier;
+            atmospherePass.ProbeDesaturation = planetSettings.AtmosphereDesaturationFactorForward;
+            cloudPass = new CloudPass(gpu, textures, models, sceneSamples);
+            particlePass = new ParticlePass(gpu, textures, sceneSamples);
+            skyOcclusion = new SkyOcclusionMap(gpu);
+            particlePass.Aerial = atmospherePass;
             gui = new GuiRenderer(gpu, textures, () => messages.FrameId);
             capture = FrameCapture.FromEnvironment(gpu);
+            gpuProfiler = GpuProfiler.CreateIfEnabled(gpu);
             sceneTargets = new SceneTargets(gpu);
             exposurePass = new ExposurePass(gpu);
             bloomPass = new BloomPass(gpu);
@@ -203,6 +240,9 @@ public sealed class VulkanRender : IMyRender
             {
                 probePass = new ProbePass(gpu, modelPass, skyboxPass, billboards, voxelPass,
                     ProbeResolution(Config.Current.ReflectionProbeQuality));
+                // Stock renders the atmosphere into the environment probe, so reflections (water, glossy
+                // hulls) see the sky colour instead of black space.
+                probePass.Atmosphere = atmospherePass;
                 // A cubemap capture is sampled through blurred mips; MSAA would multiply the probe's
                 // memory and bandwidth six times for no visible gain.
                 probePass.SetSamples(VkSampleCountFlags.Count1);
@@ -253,9 +293,13 @@ public sealed class VulkanRender : IMyRender
 
         capture?.Dispose();
         capture = null;
+        gpuProfiler?.Dispose();
+        gpuProfiler = null;
 
         composite?.Dispose();
         composite = null;
+        ssaoPass?.Dispose();
+        ssaoPass = null;
 
         fxaa?.Dispose();
         fxaa = null;
@@ -277,6 +321,20 @@ public sealed class VulkanRender : IMyRender
 
         voxelPass?.Dispose();
         voxelPass = null;
+
+        debugDraw?.Dispose();
+        debugDraw = null;
+
+        atmospherePass?.Dispose();
+        atmospherePass = null;
+
+        cloudPass?.Dispose();
+        cloudPass = null;
+
+        particlePass?.Dispose();
+        particlePass = null;
+        skyOcclusion?.Dispose();
+        skyOcclusion = null;
 
         modelPass?.Dispose();
         modelPass = null;
@@ -387,6 +445,40 @@ public sealed class VulkanRender : IMyRender
         if (!hasEnvironment)
             return;
 
+        // VULKAN_DEBUG_TURN="<yaw deg/s>,<pitch amplitude deg>[,<eye height m>[,<east offset m>]]": keeps
+        // the game's camera position (optionally raised along planet up and moved along the local "east"
+        // tangent, which is also the sky-occlusion map's +X axis) but turns the view around planet up
+        // (pitch oscillates), for weather orientation and occlusion checks.
+        if (debugTurn is { Length: > 0 })
+        {
+            var parts = debugTurn.Split(',');
+            var culture = System.Globalization.CultureInfo.InvariantCulture;
+            double.TryParse(parts[0], System.Globalization.NumberStyles.Float, culture, out var yawRate);
+            var pitchAmplitude = 0.0;
+            if (parts.Length > 1)
+                double.TryParse(parts[1], System.Globalization.NumberStyles.Float, culture, out pitchAmplitude);
+            var eyeHeight = 0.0;
+            if (parts.Length > 2)
+                double.TryParse(parts[2], System.Globalization.NumberStyles.Float, culture, out eyeHeight);
+            var eastOffset = 0.0;
+            if (parts.Length > 3)
+                double.TryParse(parts[3], System.Globalization.NumberStyles.Float, culture, out eastOffset);
+            var gravity = (Vector3D)Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(camera.Position);
+            if (gravity.LengthSquared() < 1e-8)
+                return;
+            var planetUp = -Vector3D.Normalize(gravity);
+            var east = Vector3D.Normalize(Vector3D.CalculatePerpendicularVector(planetUp));
+            var north = Vector3D.Cross(planetUp, east);
+            var t = debugTurnClock.Elapsed.TotalSeconds;
+            var yaw = MathHelper.ToRadians(yawRate * t);
+            var pitch = MathHelper.ToRadians(pitchAmplitude * Math.Sin(t * 0.7));
+            var horizontal = east * Math.Cos(yaw) + north * Math.Sin(yaw);
+            var turnDirection = horizontal * Math.Cos(pitch) + planetUp * Math.Sin(pitch);
+            var turnEye = camera.Position + planetUp * eyeHeight + east * eastOffset;
+            camera.SetDebugLookAt(turnEye, turnEye + turnDirection, planetUp, BackBufferResolution);
+            return;
+        }
+
         if (debugVoxel)
         {
             if (!hasDebugVoxel)
@@ -437,7 +529,14 @@ public sealed class VulkanRender : IMyRender
                     continue;
 
                 var world = actors.GetWorldMatrix(actor);
-                var localCenter = (model.Bounds.Min + model.Bounds.Max) * 0.5f;
+                var localBounds = actor.LocalAabb ?? model.Bounds;
+                var localCenter = (localBounds.Min + localBounds.Max) * 0.5f;
+                // Generic sectors hold many trees; frame the first instance (a real tree) instead
+                // of the center of the whole sector.
+                if (actor.HasInstances && actor.InstanceBufferId != 0 &&
+                    instanceBuffers.TryGetGenericInstanceMatrix(actor.InstanceBufferId,
+                        actor.InstanceStart, out var instanceMatrix))
+                    localCenter = Vector3.Transform(localCenter, instanceMatrix);
                 var center = (Vector3D)Vector3.Transform(localCenter, (Matrix)world);
                 var distance = (center - camera.Position).LengthSquared();
                 if (distance >= bestDistance)
@@ -470,6 +569,26 @@ public sealed class VulkanRender : IMyRender
             RenderLog.Info($"Debug camera: model '{target.Model}' actor {target.Id}, eye {eye}, target {targetCenter}, " +
                            $"{(debugLookAtTop ? "top" : debugLookAtDark ? "dark" : "sun")} side, distance {debugLookAtDistance}");
         }
+    }
+
+    // Sum of the instance ranges the environment sectors actually reference (Generic buffers hold
+    // trees/vegetation). Buffer capacity can exceed the used range, so summing buffer counts
+    // over-reports what should be on screen.
+    private int CountGenericInstances()
+    {
+        var total = 0;
+        foreach (var actor in actors.All)
+        {
+            if (!actor.HasInstances)
+                continue;
+            var buffer = instanceBuffers.Get(actor.InstanceBufferId);
+            if (buffer?.Type != MyRenderInstanceBufferType.Generic || buffer.Count <= 0)
+                continue;
+            var count = Math.Min(actor.InstanceCount, buffer.Count - actor.InstanceStart);
+            if (count > 0)
+                total += count;
+        }
+        return total;
     }
 
     #region Frame
@@ -543,10 +662,13 @@ public sealed class VulkanRender : IMyRender
             modelPass?.DumpDrawBuckets(frameLoop.FrameSlot);
             throw;
         }
+        gpuProfiler?.Begin(commands, frameLoop.FrameSlot);
         gpu.Uploads.Record(commands);
+        gpuProfiler?.Mark("uploads");
         lastUploadsMs = Ms(stageStart);
         stageStart = Stopwatch.GetTimestamp();
         gui.RecordOffscreen(commands);
+        gpuProfiler?.Mark("offscreen");
         if (drawScene)
             RecordScene(commands);
         if (drawScene)
@@ -554,8 +676,15 @@ public sealed class VulkanRender : IMyRender
             exposurePass.Record(commands, sceneTargets.ColorSlot, MyPostprocessSettings.Default);
             bloomPass.Record(commands, sceneTargets.ColorSlot, sceneTargets.OitAccumSlot,
                 sceneTargets.OitRevealSlot, sceneTargets.Extent);
+            gpuProfiler?.Mark("exposure+bloom");
         }
         var counters = modelPass?.Diagnostics ?? default;
+        if (counters.GenericInstancesDrawn != 0 &&
+            Environment.TickCount64 - lastGenericInstanceLog > 5000)
+        {
+            lastGenericInstanceLog = Environment.TickCount64;
+            RenderLog.Info($"GPU generic instances drawn: {counters.GenericInstancesDrawn}");
+        }
         if ((counters.InvalidMaterials != 0 || counters.InvalidDrawData != 0) &&
             Environment.TickCount64 - lastInvalidMaterialLog > 1000)
         {
@@ -586,10 +715,22 @@ public sealed class VulkanRender : IMyRender
             TextGlyphs = gui.GpuTextGlyphs,
             GpuMemoryBytes = gpu.Memory.DeviceLocalAllocatedBytes,
             GpuMemoryTotalBytes = gpu.Memory.DeviceLocalTotalBytes,
+            GenericBuffers = instanceBuffers.GenericBufferCount,
+            GenericInstances = Config.Current.Diagnostics ? CountGenericInstances() : 0,
+            GenericInstancesDrawn = counters.GenericInstancesDrawn,
+            GenericInstancesCulled = modelPass?.GenericInstancesCulled ?? 0,
+            GrassDrawDistance = renderSettings.User.GrassDrawDistance,
+            VoxelActors = voxelPass?.ActorCount ?? 0,
+            VoxelCells = voxelPass?.Cells ?? 0,
+            VoxelDrawnParts = voxelPass?.DrawnParts ?? 0,
+            VoxelPeakParts = voxelPass?.PeakDraws ?? 0,
+            VoxelCapHits = voxelPass?.CapHits ?? 0,
+            VoxelBytes = voxelPass?.AllocatedBytes ?? 0,
         });
         // GPU text layout must run outside the backbuffer rendering pass, after all runs are queued.
         gui.RecordTextLayout(commands);
         RecordFrame(commands);
+        gpuProfiler?.Mark("composite+gui+probe");
         lastGuiMs = Ms(stageStart);
         try
         {
@@ -772,12 +913,21 @@ public sealed class VulkanRender : IMyRender
         if (sceneReady)
         {
             // Compute skinning, GPU culling and the shadow depth pass must run outside dynamic rendering.
+            BuildFrameLights();
+            modelPass.SetFrameLights(frameLights.Address, frameLights.Count);
             modelPass.RecordSkinning(commands, camera, loddingSettings, actors);
+            gpuProfiler?.Mark("skinning");
             modelPass.RecordPrepare(commands, frameLoop.FrameSlot, camera, loddingSettings, actors,
                 environment.EnvironmentLight.SunLightDirection);
-            modelPass.RecordShadow(commands, camera);
+            gpuProfiler?.Mark("cull");
+            modelPass.RecordShadow(commands, camera, gpuProfiler != null ? gpuProfiler.Mark : null);
+            PrepareSkyOcclusion();
             frameConstants = PrepareFrameConstants(environment);
             lastFrameConstants = frameConstants;
+            RecordSkyOcclusion(commands);
+            gpuProfiler?.Mark("sky-occlusion");
+            particlePass?.RecordCompute(commands, camera, sceneTargets, frameConstants);
+            gpuProfiler?.Mark("particle-sim");
         }
 
         api.vkCmdBeginRendering(commands, &renderingInfo);
@@ -786,10 +936,16 @@ public sealed class VulkanRender : IMyRender
             skyboxPass.Record(commands, sceneTargets, frameConstants);
             lastDrawnActors = modelPass.Record(commands, sceneTargets, camera, loddingSettings, actors,
                 frameConstants, out lastCulledActors);
+            gpuProfiler?.Mark("opaque-models");
             voxelPass?.Record(commands, sceneTargets, camera, frameConstants);
+            gpuProfiler?.Mark("voxels");
+            atmospherePass?.Record(commands, camera, frameConstants);
+            cloudPass?.Record(commands, camera, frameConstants);
+            debugDraw?.Record(commands, camera);
         }
 
         api.vkCmdEndRendering(commands);
+        debugDraw?.Clear();
 
         // The opaque scene is the source for screen-space reflections in transparent materials and
         // in the composite pass; move it to a sampled layout before the OIT pass.
@@ -886,6 +1042,11 @@ public sealed class VulkanRender : IMyRender
             }
             api.vkCmdEndRendering(commands);
 
+            gpuProfiler?.Mark("transparent+billboards");
+            if (sceneReady)
+                particlePass?.RecordDraw(commands, camera, sceneTargets);
+            gpuProfiler?.Mark("particles+weather");
+
             frameLoop.Barrier(sceneTargets.OitAccum.Handle, sceneTargets.OitAccum.FullRange,
                 VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
                 VkImageLayout.ColorAttachmentOptimal,
@@ -902,6 +1063,91 @@ public sealed class VulkanRender : IMyRender
 
     }
 
+    // Top-down voxel and grid depth around the camera, so weather particles need open sky (no rain in
+    // caves, under overhangs or under grid roofs). Only rendered while particle effects exist; VULKAN_NO_SKY_OCCLUSION=1 disables.
+    // The nearest point/spot/thruster lights of the frame (transient, camera-relative). Built before the
+    // GPU culling, which writes per-draw light masks from it.
+    private void BuildFrameLights()
+    {
+        var thrusterLights = thrusterEffects.BuildLights(camera.Position, actors);
+        if (Environment.GetEnvironmentVariable("VULKAN_DEBUG_LIGHTS") == "1" && thrusterLights.Count > 0)
+        {
+            var l = thrusterLights[0];
+            RenderLog.Info($"Thruster lights: {thrusterLights.Count}, first pos={l.PositionRange.X:F1},{l.PositionRange.Y:F1},{l.PositionRange.Z:F1} range={l.PositionRange.W:F2} color={l.ColorFalloff.X:F2},{l.ColorFalloff.Y:F2},{l.ColorFalloff.Z:F2} falloff={l.ColorFalloff.W:F2}");
+        }
+        frameLights = sceneLights.Build(gpu, camera.Position, actors, Config.Current.EffectsDistance, thrusterLights);
+    }
+
+    // CPU part, before the frame constants are built (they carry the map matrix and the rain wetness).
+    // The map is needed while weather particles exist or surfaces are still wet.
+    private void PrepareSkyOcclusion()
+    {
+        UpdateRainWetness();
+        skyOcclusionPrepared = false;
+        if (particlePass == null)
+            return;
+        particlePass.SkyOcclusion = null;
+        if (!particlePass.Enabled || (!particlePass.HasEffects && rainWetness <= 0f) || voxelPass == null ||
+            skyOcclusion == null || noSkyOcclusion)
+            return;
+
+        // The map is world-anchored, so it is re-rendered only every 8 frames or when the camera moved more
+        // than 2 m (inside a moving ship the roof moves with the camera); otherwise the stored map is
+        // re-anchored to the current camera.
+        var moved = (camera.Position - skyOcclusion.MapCameraPosition).LengthSquared() > 4.0;
+        if (skyOcclusion.Valid && !moved && ++skyOcclusionAge < 8)
+        {
+            skyOcclusion.Reanchor(camera.Position);
+            skyOcclusionPrepared = true;
+            skyOcclusionRender = false;
+            return;
+        }
+
+        var gravity = (Vector3D)Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(camera.Position);
+        skyOcclusionPrepared = skyOcclusion.Prepare(camera.Position, gravity);
+        skyOcclusionRender = skyOcclusionPrepared;
+        skyOcclusionAge = 0;
+    }
+
+    // Wetness ramps up while unmodified stock rain/hail falls (faster in heavy rain) and dries slowly.
+    private void UpdateRainWetness()
+    {
+        var now = Environment.TickCount64 / 1000.0;
+        var delta = lastWetnessTime > 0 ? (float)Math.Clamp(now - lastWetnessTime, 0.0, 0.5) : 0f;
+        lastWetnessTime = now;
+        var weather = Scene.WeatherSnapshot.Current;
+        var raining = weather.Kind is Scene.ProceduralWeatherKind.Rain or Scene.ProceduralWeatherKind.Hail;
+        if (raining && weather.Intensity > 0.01f)
+            rainWetness = Math.Min(1f, rainWetness + delta * weather.Intensity / (weather.Heavy ? 25f : 60f));
+        else
+            rainWetness = Math.Max(0f, rainWetness - delta / 180f);
+        if (debugWetness >= 0f)
+            rainWetness = debugWetness;
+    }
+
+    private void RecordSkyOcclusion(VkCommandBuffer commands)
+    {
+        if (!skyOcclusionPrepared)
+            return;
+        if (!skyOcclusionRender)
+        {
+            particlePass.SkyOcclusion = skyOcclusion;
+            return;
+        }
+
+        var allocation = gpu.Transient.Allocate<FrameConstants>();
+        allocation.As<FrameConstants>() = CameraState.WithViewProjection(lastFrameConstantsData, skyOcclusion.MapViewProjection);
+        // Grids/models (roofs, hangars) are culled for the map view before the depth pass begins.
+        var models = modelPass != null &&
+                     modelPass.DispatchSkyOcclusion(commands, frameLoop.FrameSlot, skyOcclusion.Camera, loddingSettings);
+        skyOcclusion.Begin(commands);
+        voxelPass.RecordSkyOcclusion(commands, skyOcclusion, allocation.Address);
+        if (models)
+            modelPass.DrawSkyOcclusion(commands, skyOcclusion.MapViewProjection, SkyOcclusionMap.Size);
+        skyOcclusion.End(commands);
+        particlePass.SkyOcclusion = skyOcclusion;
+    }
+
     private void OnConfigChanged(object sender, PropertyChangedEventArgs e)
     {
         if (renderSettingsBuffer != null)
@@ -913,6 +1159,7 @@ public sealed class VulkanRender : IMyRender
         if (renderSettingsBuffer == null)
             return;
 
+        weatherFogScale = Math.Clamp(Config.Current.WeatherFog, 0f, 1f);
         var noReflections = Environment.GetEnvironmentVariable("VULKAN_NO_REFLECTIONS") == "1";
         var noSsr = Environment.GetEnvironmentVariable("VULKAN_NO_SSR") == "1" ||
                     !Config.Current.ScreenSpaceReflections;
@@ -957,7 +1204,30 @@ public sealed class VulkanRender : IMyRender
         lastStaticIblSlot = iblSlot;
         lastStaticIblMips = iblMips;
 
-        var constants = camera.BuildFrameConstants(environment, skyboxSlot, iblSlot, brdfSlot, iblMips);
+        // The plugin's Weather fog slider scales the game's distance fog (0 = off; it hides rain and snow).
+        // FogSkybox/FogAtmo are left alone: they are the planet's sky haze (they hide the stars in daylight
+        // and tint the atmosphere), not fog over the scene.
+        var fog = fogSettings;
+        fog.FogMultiplier *= weatherFogScale;
+        var constants = camera.BuildFrameConstants(environment, fog, skyboxSlot, iblSlot, brdfSlot, iblMips);
+        if (rainWetness > 0f)
+        {
+            var gravity = (Vector3D)Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(camera.Position);
+            if (gravity.LengthSquared() > 1e-8)
+            {
+                constants.Wetness = new Vector4(-(Vector3)Vector3D.Normalize(gravity), rainWetness);
+                if (skyOcclusionPrepared)
+                {
+                    var vp = Matrix.Transpose(skyOcclusion.ViewProjection);
+                    constants.SkyOcclusion0 = new Vector4(vp.M11, vp.M12, vp.M13, vp.M14);
+                    constants.SkyOcclusion1 = new Vector4(vp.M21, vp.M22, vp.M23, vp.M24);
+                    constants.SkyOcclusion2 = new Vector4(vp.M31, vp.M32, vp.M33, vp.M34);
+                    constants.SkyOcclusion3 = new Vector4(vp.M41, vp.M42, vp.M43, vp.M44);
+                    constants.SkyOcclusionTexture = skyOcclusion.Slot;
+                    constants.SkyOcclusionBias = 1f / (2f * SkyOcclusionMap.Height);
+                }
+            }
+        }
         // Live reflection quality blend. The probe stores a full close cube; distant receivers
         // sample progressively blurrier mips instead of switching to a separate sky-only cube.
         var blendStart = Math.Max(1f, Config.Current.ReflectionBlendStart);
@@ -966,16 +1236,8 @@ public sealed class VulkanRender : IMyRender
             Math.Clamp(Config.Current.ReflectionFarMipBias, 0f, 4f),
             Math.Clamp(Config.Current.ReflectionMinMip, 0f, 4f));
         constants.EmissiveScale = MyPostprocessSettings.Default.Data.BloomEmissiveness;
-        var thrusterLights = thrusterEffects.BuildLights(camera.Position, actors);
-        if (Environment.GetEnvironmentVariable("VULKAN_DEBUG_LIGHTS") == "1" && thrusterLights.Count > 0)
-        {
-            var l = thrusterLights[0];
-            RenderLog.Info($"Thruster lights: {thrusterLights.Count}, first pos={l.PositionRange.X:F1},{l.PositionRange.Y:F1},{l.PositionRange.Z:F1} range={l.PositionRange.W:F2} color={l.ColorFalloff.X:F2},{l.ColorFalloff.Y:F2},{l.ColorFalloff.Z:F2} falloff={l.ColorFalloff.W:F2}");
-        }
-        var lightData = sceneLights.Build(gpu, camera.Position, actors, Config.Current.EffectsDistance,
-            thrusterLights);
-        constants.Lights = lightData.Address;
-        constants.LightCount = lightData.Count;
+        constants.Lights = frameLights.Address;
+        constants.LightCount = frameLights.Count;
         constants.ShadowParams = new Vector4(1f, 0.00005f, 1f, 4f);
         constants.SceneColor = sceneTargets.ColorSlot;
         constants.SceneDepth = sceneTargets.DepthSlot;
@@ -1030,6 +1292,11 @@ public sealed class VulkanRender : IMyRender
         }
 
         lastFrameConstantsData = constants;
+        if (!loggedCameraUp)
+        {
+            loggedCameraUp = true;
+            RenderLog.Info($"Frame camera up: {constants.CameraUp}");
+        }
         var allocation = gpu.Transient.Allocate<FrameConstants>();
         allocation.As<FrameConstants>() = constants;
 
@@ -1099,6 +1366,10 @@ public sealed class VulkanRender : IMyRender
         if (drawScene)
         {
             composite ??= new CompositePass(gpu);
+            ssaoPass ??= new SsaoPass(gpu);
+            ssaoPass.Record(commands, sceneTargets, camera, lastFrameConstants);
+            composite.AoTexture = ssaoPass.Enabled ? ssaoPass.Slot : 0u;
+            gpuProfiler?.Mark("ssao");
             composite.Record(commands, sceneTargets, extent, lastFrameConstants, exposurePass.Slot, bloomPass.Slot,
                 modelPass.ShadowSlot, debugShadowMap ? 1u : (debugSsr ? 2u : (debugSsrColor ? 3u : 0u)),
                 MyPostprocessSettings.Default.Data.WhitePoint);
@@ -1127,12 +1398,32 @@ public sealed class VulkanRender : IMyRender
             // Whole-cube updates every frame keep reflections live (moving ships, thrusters, lights)
             // without the old 2/4/8 Hz stepping. The lower default resolution and single-sample,
             // shadow-less capture keep the per-frame cost bounded.
+            gpuProfiler?.Mark("composite+gui");
             probePass?.RecordCube(commands, frameLoop.FrameSlot, camera, loddingSettings, actors,
                 lastFrameConstantsData, sharedData, thrusterEffects, lastStaticIblSlot, lastStaticIblMips);
         }
 
         if (capture != null && capture.ShouldCapture)
+        {
+            if (Environment.GetEnvironmentVariable("VULKAN_DEBUG_WEATHER") == "1")
+            {
+                // Orientation record for each capture: lets weather captures be compared against the
+                // planet-down direction projected into the same view.
+                var v = camera.ViewAt0;
+                var forward = new Vector3(-v.M13, -v.M23, -v.M33);
+                var up = new Vector3(v.M12, v.M22, v.M32);
+                var gravity = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(camera.Position);
+                var down = gravity.LengthSquared() > 1e-8f ? Vector3.Normalize(gravity) : Vector3.Zero;
+                RenderLog.Info($"Capture camera: forward={forward} up={up} down={down} " +
+                               $"pitch={MathHelper.ToDegrees(Math.Asin(Math.Clamp(-Vector3.Dot(forward, down), -1f, 1f))):F1} deg");
+                // Direction to the sun in camera space (x right, y up, z forward) for lighting checks.
+                var right = new Vector3(v.M11, v.M21, v.M31);
+                var toSun = -Vector3.Normalize((Vector3)environment.EnvironmentLight.SunLightDirection);
+                RenderLog.Info($"Capture sun: toSun camera-space right={Vector3.Dot(toSun, right):F2} " +
+                               $"up={Vector3.Dot(toSun, up):F2} forward={Vector3.Dot(toSun, forward):F2}");
+            }
             capture.Record(commands, frameLoop, swapchain.Format);
+        }
 
         frameLoop.Barrier(image, range,
             VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite, VkImageLayout.ColorAttachmentOptimal,
@@ -1320,6 +1611,27 @@ public sealed class VulkanRender : IMyRender
                 hasEnvironment = true;
                 break;
 
+            case MyRenderMessageEnum.UpdateFogSettings:
+                fogSettings = ((MyRenderMessageUpdateFogSettings)message).Settings;
+                break;
+
+            case MyRenderMessageEnum.UpdatePlanetSettings:
+                // MyRender11: Environment.Planet. AtmosphereIntensityMultiplier (17 in the shipped
+                // Environment.sbc) scales every atmosphere's in-scattering.
+                planetSettings = ((MyRenderMessageUpdatePlanetSettings)message).Settings;
+                if (atmospherePass != null)
+                {
+                    atmospherePass.IntensityMultiplier = planetSettings.AtmosphereIntensityMultiplier;
+                    if (planetSettings.AtmosphereIntensityAmbientMultiplier > 0f)
+                        atmospherePass.AmbientIntensityMultiplier = planetSettings.AtmosphereIntensityAmbientMultiplier;
+                    atmospherePass.ProbeDesaturation = planetSettings.AtmosphereDesaturationFactorForward;
+                }
+                break;
+
+            case MyRenderMessageEnum.UpdateCloudLayerFogFlag:
+                cloudLayerFog = ((MyRenderMessageUpdateCloudLayerFogFlag)message).ShouldDrawFog;
+                break;
+
             case MyRenderMessageEnum.CreateRenderEntity:
             {
                 var m = (MyRenderMessageCreateRenderEntity)message;
@@ -1390,6 +1702,43 @@ public sealed class VulkanRender : IMyRender
                 break;
             }
 
+            case MyRenderMessageEnum.DebugDrawSphere:
+                debugDraw?.Add((MyRenderMessageDebugDrawSphere)message);
+                break;
+
+            case MyRenderMessageEnum.CreateRenderEntityAtmosphere:
+                atmospherePass?.Create((MyRenderMessageCreateRenderEntityAtmosphere)message);
+                break;
+
+            case MyRenderMessageEnum.UpdateAtmosphereSettings:
+                atmospherePass?.UpdateSettings((MyRenderMessageUpdateAtmosphereSettings)message);
+                break;
+
+            case MyRenderMessageEnum.EnableAtmosphere:
+                if (atmospherePass != null)
+                    atmospherePass.Enabled = ((MyRenderMessageEnableAtmosphere)message).Enabled;
+                break;
+
+            case MyRenderMessageEnum.CreateRenderEntityClouds:
+                cloudPass?.Create((MyRenderMessageCreateRenderEntityClouds)message);
+                break;
+
+            case MyRenderMessageEnum.CreateParticleEffect:
+                particlePass?.Create((MyRenderMessageCreateParticleEffect)message);
+                break;
+
+            case MyRenderMessageEnum.UpdateParticleEffect:
+                particlePass?.Update((MyRenderMessageUpdateParticleEffect)message);
+                break;
+
+            case MyRenderMessageEnum.ParticleEffectRemoved:
+                particlePass?.Remove((MyRenderMessageParticleEffectRemoved)message);
+                break;
+
+            case MyRenderMessageEnum.AddToParticleTextureArray:
+                particlePass?.AddTextures(((MyRenderMessageAddToParticleTextureArray)message).Files);
+                break;
+
             case MyRenderMessageEnum.UpdateRenderEntity:
             {
                 var m = (MyRenderMessageUpdateRenderEntity)message;
@@ -1454,6 +1803,8 @@ public sealed class VulkanRender : IMyRender
                 var id = ((MyRenderMessageRemoveRenderObject)message).ID;
                 actors.Remove(id);
                 voxelPass?.Remove(id);
+                atmospherePass?.Remove(id);
+                cloudPass?.Remove(id);
                 instanceBuffers.Remove(id);
                 sceneLights.Remove(id);
                 thrusterEffects.Remove(id);

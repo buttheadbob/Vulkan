@@ -16,9 +16,38 @@ struct PushConstants
     uint gbufferTexture;    // Bindless slot of the normal/gloss buffer
     uint gbuffer2Texture;   // Bindless slot of the F0/AO buffer
     float whitePoint;       // Hable tonemapping white point
-    uint pad;
+    uint aoTexture;         // Bindless slot of the half-resolution SSAO (0 = none)
     FrameConstants* frame;  // Camera matrices for screen-space reflection
+    // Stock post filters (Postprocess/Tonemapping/Filters.hlsli), from MyPostprocessSettings.Data:
+    float4 grading0;        // x: contrast, y: brightness, z: saturation, w: vibrance
+    float4 grading1;        // xyz: brightness factor RGB, w: sepia strength
+    float4 sepiaDark;       // xyz: DarkColor
+    float4 sepiaLight;      // xyz: LightColor
 };
+
+// Stock ApplyBasicFilters (brightness, contrast around 0.5, saturation matrix), VibranceFilter and
+// SepiaFilter, applied after Hable to the display-referred colour as in Tonemapping/Main.hlsl.
+float3 applyGrading(float3 color)
+{
+    color *= push.grading0.y * push.grading1.xyz;
+    color = (color - 0.5) * push.grading0.x + 0.5;
+    float saturationLuma = dot(color, float3(0.3086, 0.6094, 0.0820));
+    color = lerp(float3(saturationLuma, saturationLuma, saturationLuma), color, push.grading0.z);
+
+    float luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
+    float saturation = max(max(color.r, color.g), color.b) - min(min(color.r, color.g), color.b);
+    float vibrance = push.grading0.w;
+    float s = 1.0 + vibrance * (1.0 - sign(vibrance) * saturation);
+    color = lerp(float3(luminance, luminance, luminance), color, s);
+
+    if (push.grading1.w > 0.0)
+    {
+        float gray = dot(color, float3(0.2126, 0.7152, 0.0722));
+        float3 sepia = lerp(push.sepiaDark.xyz, push.sepiaLight.xyz, gray);
+        color = lerp(color, sepia, push.grading1.w);
+    }
+    return color;
+}
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
 
@@ -220,6 +249,46 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
         color += lerp(ibl, ssr, hit);
     }
 
+    // Screen-space ambient occlusion (stock HBAO equivalent): a depth-aware 3x3 blur of the half-resolution
+    // AO, applied fully where the sun is shadowed (ambient-lit) and only partly on sunlit pixels, since in a
+    // forward renderer ambient and direct light are already combined here.
+    if (push.aoTexture != 0 && depth > 0.00001)
+    {
+        uint aoWidth, aoHeight;
+        textures[NonUniformResourceIndex(push.aoTexture)].GetDimensions(aoWidth, aoHeight);
+        float2 aoTexel = 1.0 / float2(max(aoWidth, 1u), max(aoHeight, 1u));
+        float centerLinear = 1.0 / max(depth, 1e-8);
+        float aoSum = 0.0;
+        float weightSum = 0.0;
+        for (int y = -1; y <= 1; y++)
+        {
+            for (int x = -1; x <= 1; x++)
+            {
+                float2 sampleUv = input.uv + float2(x, y) * aoTexel;
+                float sampleDepth = sampleTexture(push.depthTexture, SamplerSlot.PointClamp, sampleUv).r;
+                float sampleLinear = 1.0 / max(sampleDepth, 1e-8);
+                float weight = sampleDepth > 0.0
+                    ? exp(-abs(sampleLinear - centerLinear) / (centerLinear * 0.03))
+                    : 0.0;
+                aoSum += sampleTexture(push.aoTexture, SamplerSlot.LinearClamp, sampleUv).r * weight;
+                weightSum += weight;
+            }
+        }
+        float ao = weightSum > 1e-4 ? aoSum / weightSum : 1.0;
+        float aoWeight = lerp(1.0, 0.35, saturate(sceneSample.a));
+        color *= lerp(1.0, ao, aoWeight);
+    }
+
+    if (depth > 0.00001)
+    {
+        float3 fogPosition = reconstructPosition(input.uv, depth, *push.frame);
+        color = applyFog(*push.frame, color, length(fogPosition), push.frame->fogParams.y);
+    }
+    else
+    {
+        color = applySkyFog(*push.frame, color);
+    }
+
     // Order-independent transparency: accum holds premultiplied color/alpha sums, reveal is the
     // remaining visibility of the opaque scene.
     float4 accum = sampleTexture(push.oitAccum, SamplerSlot.LinearClamp, input.uv);
@@ -232,5 +301,5 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
     color += bloom * renderSettings[0].post.y;
 
     float exposure = sampleTexture(push.exposureTexture, SamplerSlot.PointClamp, float2(0.5, 0.5)).r;
-    return float4(saturate(hable(color * exposure, push.whitePoint)), 1);
+    return float4(saturate(applyGrading(hable(color * exposure, push.whitePoint))), 1);
 }

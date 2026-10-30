@@ -7,7 +7,21 @@
 
 ## Start here
 
-**Current state (through 2026-10-24):** Phase 0 and Phase 1 done (menus, HUD, text, Vulkan settings dialog all
+**Session handoff (2026-10-29):** Weather particles: the root cause of “looking around changes the
+direction of the particles” was found and fixed; **the user confirmed the fix while watching the test run**. `ParticlePass.Row()` built the
+shader's projection rows from the *untransposed* `camera.ViewProjectionAt0`, while `ParticleRender.slang` computes
+`clip = (dot(p,row0), dot(p,row1), ...)` like every other pass (CameraState/DebugDrawPass transpose first). Every
+particle was therefore projected through VP^T (`clip.w = near * world z`), so particle positions and quad/streak
+directions warped as the camera rotated. All earlier orientation experiments (2026-10-24/25) were judged through that
+broken projection; the current model matches stock: world-fixed particles (camera-delta subtraction, as stock
+`cameraPositionDelta`), emitter rotation from local planet gravity (same as stock `CreateFromDir(m_gravityVector)`),
+and stock camera-up billboards. Verified by captures with the new renderer-side turning camera
+(`VULKAN_DEBUG_TURN=<yaw deg/s>,<pitch amplitude deg>[,<eye height m>]`): snow is evenly distributed at pitch
+-41..+43° and rain streaks over dark geometry follow planet-down plus the RainHeavy wind lean. Remaining weather work: soft-depth/OIT compositing (`VULKAN_SOFT_PARTICLES=1`,
+unverified), particle lights, weather fog (`UpdateFogSettings` / `UpdateCloudLayerFogFlag`), lightning verification,
+and the alive-list growth noted in the session log.
+
+**Current state (through 2026-10-25):** Phase 0 and Phase 1 done (menus, HUD, text, Vulkan settings dialog all
 verified by the user; world load/save/reload works). Phase 2 first slice is implemented, builds clean and is
 **verified in game by frame capture**: camera + environment state, actor registry, background MWM loader (LOD0),
 texture kinds (model CM/Extensions sRGB, normal maps and alphamasks linear), forward opaque model pass with sun +
@@ -17,10 +31,24 @@ below). The renderer now has IBL/eye adaptation, transparency/OIT, skinning, cul
 the dynamic reflection probe now updates **one face per frame** with a current/target blend and a distance-based
 close/far mip tier (see the newest 2026-10-24 entry); **voxel planets/asteroids are always enabled** and now use
 stock ColorMetal/NormalGloss/Extensions textures through a triplanar material buffer, with GPU budget,
-device-fault reporting and a crash-loop marker; **the tree-camera GPUVM page fault is fixed** (a skinned-actor
+device-fault reporting and a crash-loop marker; the voxel draw cap is now **65,536** (the old 8,192 cap truncated
+distant cells and made terrain disappear/flicker while moving); **the tree-camera GPUVM page fault is fixed** (a skinned-actor
 visibility refresh re-enabled actors with a missing instance buffer, so instanced draws fetched the instance buffer
 at address 0; GPU culling now validates draw pointers/material slots and the vertex shaders reject null draw data);
-foliage billboards/grass, atmosphere and voxel shadows remain; sun shadows are opt-in
+**environment trees now render through the generic-instance path** (the old tree pipeline) with per-instance
+matrices decoded in the model and shadow shaders, and the sector culling bounds are rebuilt from those instance
+matrices instead of the unreliable message AABB (see the newest 2026-10-24 entry); generic instances are now
+frustum-culled per instance and compacted each frame, and the instance rotation is decoded with the correct
+column/row convention (untilted lake views previously masked the transpose; trees no longer lie flat on tilted
+terrain) — see the newest 2026-10-24 entry; voxel cell swaps are batched like stock so LOD changes no longer leave
+gaps, and voxel culling now uses the five-plane infinite-projection frustum and a closest-point distance test;
+the diagnostics overlay now reports fixed-column tree/grass/voxel counts; offline testing helpers
+(admin/menu hotkeys and the offline-owner patch) and a debug-draw sphere pass for planet placement previews are in;
+**planet atmospheres and cloud layers are implemented** (stock scattering constants and cloud-layer shader ported;
+verified by capture), and **GPU weather particles** are now rendered from the game's own particle-effect data
+(`WM_Rain`, `WM_SnowSlow`, `WM_Hailstorm`, ...) with stock billboard/streak rendering and atlas textures; weather fog
+(`UpdateFogSettings`), soft/OIT particles and particle lights, foliage billboards/grass and voxel shadows remain;
+sun shadows are opt-in
 and validated below. **Monitor selection fixed and verified by the user across restarts** (2026-10-17): the adapter (game
 "Video Adapter", an adapter+output pair) is now forwarded on adapter changes too, and the SDL window targets the
 matching display so fullscreen lands on the selected monitor. The world correctness pass is also in: all MWM LODs
@@ -173,14 +201,25 @@ rims and dark visible faces. Frame ~2.9 ms CPU / 4.7 ms GPU during capture; buil
 Temporary lighting diagnostics and the flip env flags were removed. No shadow work and no git operations.
 
 **Immediate next steps:**
-1. Calibrate exposure/specular/reflection against the stock reference with a lit camera (ideally on the
+0. **Next (2026-10-30 handoff):** SSAO is in; next calibrate grazing-angle reflection strength (dark deck 89 vs
+   stock 48), water reflection and paint saturation against
+   `stock_clear`-style captures (`VULKAN_TEST_WEATHER=Clear` + `VULKAN_STOCK_SCREENSHOT` with the config switched
+   to DirectX11 for one run). Performance: 47-50 fps vs stock ~76 in the large-grid view; opaque pass 9.5 ms
+   (~5 ms geometry for ~40 M triangles, ~4.5 ms fragment) is the largest item; see the 2026-10-30 log entries.
+1. **Weather follow-up** (orientation fixed and user-verified; dead list/ping-pong pool, depth-tested soft particles,
+   Weather fog slider and voxel + grid sky occlusion are in and verified in a cave and under a grid roof,
+   2026-10-29): next the agreed **hybrid** (including a deliberate distant rain/snow veil, see the log): our own procedural shader rain/snow for unmodified stock
+   weather (with realism work: soft/crystalline snow, rain splashes from the occlusion-map surface, wet surfaces,
+   better lightning), stock-data particles for modded effects, plus a Shader/Stock setting. Particle lights and OIT
+   for the stock-data path remain.
+2. Calibrate exposure/specular/reflection against the stock reference with a lit camera (ideally on the
    respawn pod front), then set the defaults.
-2. **Shadow quality follow-up**: verify the new LOD0 caster bucket at LOD1+ on the user's ship; tune near-cascade
+3. **Shadow quality follow-up**: verify the new LOD0 caster bucket at LOD1+ on the user's ship; tune near-cascade
    resolution/filter width; add contact shadows/SSAO for vertical junctions; then skinned/transparent casters and
    a quality slider. The cascaded pass is opt-in and documented above.
-3. **Dynamic reflection probe follow-up**: validate one-face current/target blending and close/far mip quality at
+4. **Dynamic reflection probe follow-up**: validate one-face current/target blending and close/far mip quality at
    the user's 4K viewpoint; add GGX prefiltering if box mips are too soft.
-4. Resume the larger roadmap items below.
+5. Resume the larger roadmap items below.
 
 **Next tasks, in order:**
 1. **Lighting calibration** (above) against the stock reference, then validate the dynamic probe's contribution.
@@ -276,7 +315,7 @@ Pulsar client plugin, that:
 | Monitor selection | The game's "Video Adapter" is an adapter+output pair (`MyAdapterInfo.OutputName`/`DesktopBounds`); SE stores its index (`VideoAdapter`). We forward `AdapterOrdinal` changes (not only window-mode changes) and select the SDL display whose bounds/name matches, via `SDL_SetWindowPosition(SDL_WINDOWPOS_CENTERED_DISPLAY(id), …)`: SDL records it as the pending fullscreen display even on Wayland, where moving a toplevel is refused. Done on LinuxCompat's SDL thread through reflection on `SdlRenderThread.Dispatch`. |
 | Winding / culling | D3D's default front face is **clockwise** (`FrontCounterClockwise=false`). Our projection negates `M22` for Vulkan, which cancels Vulkan's opposite framebuffer Y direction, so final screen-space winding stays clockwise: model pipelines use `FrontFace.Clockwise` + `CullMode.Back` (or `None` for `NoBackFaceCulling`). Pipelines that do not follow this will show holes/inside-out geometry. |
 | Image-based lighting | Static pass: `BackgroundCube.dds` is the depth-less background; `BackgroundCubeIndirect.dds` (10 prefiltered mips) gives diffuse irradiance (last mip) and roughness-based reflections; `ambient_brdf.dds` (R16G16F, linear) gives the split-sum BRDF. A camera-centred `ProbePass` captures the scene into a configurable 128²/256²/512² cubemap (restart required) and replaces the static cube for reflections. Cubemaps use their own bindless array (set 0, binding 2); sampling follows stock `ApplySkyboxOrientation`. The probe now renders **one face per frame** into a target cube; the target is copied from the completed cube at the start of each cycle, and `Environment.slang` blends current/target over a live-configurable time window (default 0.25 s), so reflections do not step. The completed cube is used directly between cycles. `Reflection close/far distance`, `far blur` and `minimum blur` select a smooth receiver-distance mip tier from the same live scene cube (no second scene pass and no sky-only far cube). The probe renders single-sample (no MSAA), with `ShadowEnabled = 0`; faces use the **plain stock projection** (no D3D→Vulkan flips). Captures use the **static skybox IBL** to avoid feedback. Thruster/glow billboards are included; voxels are **not** drawn into the probe by default (`VULKAN_VOXEL_PROBE=1` enables the old 3 km experiment). SSR is now **off by default** (optional metal/high-gloss sharpening); GGX prefiltering remains later work. A simple 1x1 exposure pass and Hable tonemapping are in place. |
-| Voxels / planets | Clipmap renderer in `VoxelPass`/`Voxel.slang`, **always enabled** (no user option): the game's `IMyLodController` supplies cells and the stock `MyMeshes` render-data provider; cell meshes are interleaved into a 24 B position+material/normal stream, uploaded to **device-local** buffers through `UploadQueue`, and drawn with standard vertex input + `DrawIndexed`. A persistent 256-entry material buffer holds stock ColorMetal/NormalGloss/Extensions bindless slots plus tiling and Far3Color; the fragment shader does stock-style triplanar sampling and uses gloss/AO. Safety: 256 MB device-local budget, per-cell validity/index/size checks, 8192 draw cap, 20 km main / 3 km probe cell distance, no probe voxels by default, `VULKAN_NO_VOXEL` diagnostic safe mode, `VK_EXT_device_fault` fault-address logging, and a crash-loop marker (written when drawing starts, cleared after 30 s stable; only logs now, does not disable voxels). Planet surface is verified with textures; the former tree-camera GPUVM page fault is fixed (see the newest session entry). Atmosphere, foliage billboards/grass, voxel shadows and full tree/foliage material support remain. |
+| Voxels / planets | Clipmap renderer in `VoxelPass`/`Voxel.slang`, **always enabled** (no user option): the game's `IMyLodController` supplies cells and the stock `MyMeshes` render-data provider; cell meshes are interleaved into a 24 B position+material/normal stream, uploaded to **device-local** buffers through `UploadQueue`, and drawn with standard vertex input + `DrawIndexed`. A persistent 256-entry material buffer holds stock ColorMetal/NormalGloss/Extensions bindless slots plus tiling and Far3Color; the fragment shader does stock-style triplanar sampling and uses gloss/AO. Safety: 256 MB device-local budget, per-cell validity/index/size checks, 65,536 draw cap (raised from 8,192 after it truncated distant cells and made terrain disappear/flicker while moving), **unbounded main-view draw distance** (the old 20 km cutoff hid planets; the probe keeps 3 km), no probe voxels by default, `VULKAN_NO_VOXEL` diagnostic safe mode, `VK_EXT_device_fault` fault-address logging, and a crash-loop marker (written when drawing starts, cleared after 30 s stable; only logs now, does not disable voxels). Planet surface is verified with textures; the former tree-camera GPUVM page fault is fixed (see the newest session entry). Atmosphere/clouds are implemented; foliage billboards/grass, voxel shadows and full tree/foliage material support remain. |
 | Transparent models | Glass/holo/shield parts look up `VRageRender.MyTransparentMaterials` by material name (fallback `GlassCCW`), use the stock material color (linear), color add, light multiplier, reflectivity/fresnel/gloss and texture/gloss texture. **Weighted-blended OIT**: a second pass writes RGBA16F accumulation (`color * alpha * weight`, additive) and R16F revealage (`dst *= 1 - alpha` via `OneMinusSrcColor`) with depth test read-only/no depth write, per-material `TriangleFaceCulling`; composite resolves `accum.rgb/accum.a` over the scene with `1 - reveal`. No CPU sort. |
 | Skinning | **All GPU**: the skinned MWM buffer (64 B/vertex with bone indices/weights) is deformed by a compute pass; a second compute pass (`BonePalette.slang`) assembles the model-bone palette (bind-inverse × absolute) on the GPU. The CPU only uploads the skeleton skin transforms, the per-frame absolute transforms and the model→skeleton index map. Output is the normal 32 B static vertex layout, so the forward pass is unchanged. The game calls `Render.Draw` only for IDs reported in `MyRenderProxy.VisibleObjectsWrite`, so visible IDs of actors with `SetVisibilityUpdates` are published each frame; without this the game never sends `SetCharacterTransforms`. |
 | Material coloring | `ColorMaskHSV` is a **delta from the grey/magenta paint base**, not a final colour. Stock `ColorizeGray` adds `TextureDebugMultipliers.ColorizeHSV` (default `(0, 0.8, -0.1)`) after zeroing the texture's HSV; we do the same. `RemoveMetalnessFromColoring` is applied unless the effective material flags include `RenderFlags.MetalnessColorable` (asset-modifier skins). Pre-create colour/skin messages are kept on a pending actor and applied at creation. |
@@ -294,6 +333,7 @@ Pulsar client plugin, that:
 | Exposure / emissive | `UpdatePostprocessSettings` is cached. `Post/Exposure.slang` samples the HDR scene on a sparse grid, averages log-luminance, applies the shipped `CalculateExposure` (`LuminanceKeyValueCendos`) and writes a 1x1 R32F exposure texture; the composite samples it and applies Hable with the world's `WhitePoint`. The 0.025 calibration was removed (it made the world ~40x too dark); a user `ExposureScale` multiplier is applied and clamped to [0.02, 4]. Current default is 0.5, which is still too bright on the cockpit capture. Emissive radiance is `albedo * extras.y * Emissivity * BloomEmissiveness` (albedo already includes `1-metalness`); the test world uses `BloomEmissiveness=120`, which is what makes battery LEDs read in shadow. Full histogram eye adaptation, temporal smoothing and stock multi-scale bloom are still missing. |
 | LCD budget | Linux's platform renderer reports no generated-texture memory budget. `LcdMemoryBudgetPatch` sets `MySessionComponentPanels.m_memoryBudget` to 1 GiB after init; otherwise the panel manager's visible counter never reaches its threshold, `IsInRange` stays false, and every powered LCD keeps the default "Online" texture. |
 | Dynamic lights | `CreateRenderLight`/`UpdateRenderLight` are cached per ID. Light positions, point offsets and spot directions are **block-local**, so `SetParentCullObject` supplies the parent cull object and the parent world matrix is applied before upload; this is the stock owner-world transform. Each frame the 64 nearest point/spot lights (by camera distance) are uploaded camera-relative (`GpuLight`, 64 B) through the transient allocator; `FrameConstants` carries the pointer/count. Per-light color (intensity already multiplied), range, falloff, gloss factor, diffuse factor and spot aperture are honored; the stock hard/diffuse attenuation and hard spot clip are applied, with the gloss factor feeding roughness and material AO. Never populated/zero-intensity lights contribute nothing. Shadows, glare/flares and stock tiled light culling are not implemented. |
+| Weather particles | Stock `WM_*` effects only. The game's `CreateParticleEffect` / `UpdateParticleEffect` state and `FillDataComplete`/`FillData` feed stable emitter slots; a compute ring pool (409,600) emits/simulates and a forward post pass samples the stock particle atlas through bindless textures. Current model: world-fixed positions (camera-relative storage with stock camera-delta subtraction), emitter rotation and gravity rebuilt from local planet gravity (`MyGravityProviderSystem.CalculateTotalGravityInPoint` + `MatrixD.CreateFromDir`), the sprite basis is the stock camera up (planet-up made the texture spin on pitch). The view-projection rows uploaded to the particle shaders must be the **transposed** row-vector matrix (fixed 2026-10-29; the untransposed rows warped particles with camera rotation). Orientation fix verified by the user (2026-10-29). Pool: stock-style GPU dead list + ping-ponged alive lists; state/emitter/texture tables live in per-frame transient memory (no CPU overwrite of in-flight data). Particles are depth-tested soft particles by default (stock `CalcSoftParticle` + camera fade against the resolved depth; `VULKAN_SOFT_PARTICLES=0` disables). Weather fog is scaled by the **Weather fog** slider (default 0 = off, user request). **Sky occlusion:** `SkyOcclusionMap` renders voxels depth-only into a 1024² camera-relative reverse-Z orthographic map along planet up (256 m square, ±300 m, texel-snapped, only while effects exist); `simulateMain` kills particles with an occluder more than 1 m above them (`IsSkyOccluded`). Grids are in the map too (probe-bucket cull via `DispatchProbe` with the orthographic camera, trees excluded, drawn with the always-built cull-none `sky-occlusion-models` shadow-style pipeline). The particle compute must bind the bindless set for the compute bind point. Planned: stock weather (base-game weather definition + unmodified stock `WM_*` effect, fingerprinted against `Particles_Weather.sbc`) renders with our own procedural shader rain/snow; modded or altered effects keep this stock-data path. Particle lights and OIT are not done. |
 | Text / UI | **GPU text is implemented for the main target**: font atlas pages stay in the bindless array; a GPU font buffer holds codepoint→glyph metrics (cmap, advances, page/rect, kerning) uploaded once at font creation. `TextLayout.slang` shapes/lays out text from strings + style parameters into glyph `SpriteInstance` records (newlines, alignment, kerning; wrapping is not yet in the shader) and the sprite pipeline draws them. The CPU uploads run descriptions and strings each frame (per-frame caching is not implemented yet). HUD, chat, notifications and the diagnostics overlay all use this path; the diagnostics panel/graph rectangles and 60 s history sampling are CPU-side, its text is GPU. Offscreen LCD text keeps the CPU `RenderFont.DrawString` fallback; complex-script shaping is out of scope. |
 | Git | The user does all git operations. Sessions never run git commands. |
 
@@ -332,6 +372,7 @@ Pulsar client plugin, that:
 | `Render/Vulkan/TransientAllocator.cs` | `GpuContext.Transient`: per-frame linear host-visible scratch with device addresses (frame constants, per-draw data, instances). Reset in `GpuContext.BeginFrame`. |
 | `Render/Scene/SceneTargets.cs` | HDR color (R16G16B16A16_SFLOAT) + depth (D32_SFLOAT, reverse Z, cleared to 0) at the game resolution, bindless slots; recreated on resize. |
 | `Render/Scene/SkyboxPass.cs` | Depth-less fullscreen background sampling the environment cubemap along the view ray. |
+| `Render/Scene/SkyOcclusionMap.cs` | Top-down voxel depth map along planet up around the camera (weather sky occlusion: no rain/snow in caves or under overhangs); `VULKAN_DEBUG_SKY_OCCLUSION=<png>` dumps one map. |
 | `Render/Scene/ShadowMap.cs` | Four 4096² reverse-Z sun cascades, quality-distance split schedule, per-frame frustum-fitted extents, texel-snapped light matrices and bindless slots. |
 | `Render/Scene/CameraState.cs` | Camera matrices incl. the stock unflipped culling matrix, `FrameConstants` (view-projection, inverse for rays, skybox orientation, sun, ambient, IBL slots/params, paint conversion `ColorizeHsv`), LOD coefficient. |
 | `Render/Scene/GpuRenderSettings.cs` | Persistent one-element setting block: sun/ambient/specular/metalness, emissive/lights/reflection/screen, exposure/bloom. Uploaded only when `Config` changes. |
@@ -770,7 +811,7 @@ Known gaps from Phase 0:
 - [x] Skinned characters: GPU compute deformation, GPU bone palette, skeleton/transforms, visibility output;
       character appears correctly posed and animates (third-person capture). First-person head hiding uses the
       game's per-material visibility flags.
-- [ ] Voxel cells (consume game-meshed clipmap data), voxel materials; `ClipmapsReady` output
+- [x] Voxel cells (consume game-meshed clipmap data), voxel materials with stock triplanar textures (always on); voxel shadows open
 - [ ] G-buffer **including motion vectors** (needed later for TAA/FSR/GI); forward sun lighting is done
 - [x] Persistent opaque part/material ranges + GPU LOD selection incl. static groups (first GPU-scene slice)
 - [ ] Frame graph + pipeline cache
@@ -788,8 +829,8 @@ Known gaps from Phase 0:
 
 ### Phase 4 — Transparency and effects
 - [x] Weighted OIT and transparent models (glass); [~] billboards/particles (thruster flames and standard billboards done; additive glares, screen-space decals and foliage remain)
-- [ ] GPU particles (CPU billboards and the thruster flame animator are done)
-- [ ] Atmosphere scattering, clouds, fog
+- [~] GPU particles: stock `WM_*` weather effects on a GPU ring pool (orientation fixed and user-verified 2026-10-29; soft/OIT, particle lights and weather fog open)
+- [~] Atmosphere scattering and cloud layers done (capture-verified); weather fog open
 - [ ] Screen-space decals, foliage, highlights/outlines
 - **Milestone:** visually feature-complete vs. stock.
 
@@ -862,6 +903,438 @@ CometWorks/linux-compat) into a scratch dir such as `/tmp/vk-research/`; never v
 
 ## Session log
 
+- **2026-10-30 (visual quality vs stock, clear-weather comparison)** — New tools: `VULKAN_TEST_WEATHER=Clear`
+  (stock `RemoveWeather` at the camera) and a fixed `VULKAN_STOCK_SCREENSHOT` (its `Timer` was a local and was
+  garbage-collected before firing; now a static field). Stock DX11 vs Vulkan in the same clear-day view, measured by
+  region (sky / distant terrain / water / dark hull / white block). Fixes: (1) **Weather fog slider** scaled
+  `FogSkybox`/`FogAtmo` too, which removed the planet's sky haze; it now scales only `FogMultiplier` (distance
+  fog). (2) **Atmosphere intensity**: stock multiplies `Settings.Intensity` by
+  `Environment.Planet.AtmosphereIntensityMultiplier` (17 in `Environment.sbc`) from `UpdatePlanetSettings`, which
+  we never handled — the sky was ~17x too dim and stars showed in daylight. Now handled (sky (167,165,155) ->
+  (191,193,181), stock (202,222,237)). (3) **Atmosphere in the reflection probe**: stock renders it into the env
+  probe with `AtmosphereIntensityAmbientMultiplier` (3) and `AtmosphereDesaturationFactorForward`; `AtmospherePass`
+  got a single-sample probe pipeline and `ProbePass.Atmosphere` draws it after models/voxels: water (37,54,67) ->
+  (50,67,85), dark hull now blue-tinted (25,28,34) vs stock (35,39,46). (4) **Reflection mip curve** was
+  `(1-gloss)^2 * maxMip`; stock `AmbientSpecular` uses `(1-gloss) * levels` — the old curve sampled far sharper
+  probe mips and gave mid-gloss armor a noisy mirror look; now linear (noise largely gone). (5) **Sun specular**:
+  stock `MaterialRadiance` = lightColor * (diffuse * diffuseFactor + specular * specularFactor *
+  specularColor); we multiplied specular by the diffuse factor (2.9) and ignored `SunSpecularColorRaw` (now
+  appended to `FrameConstants`). (6) **Off-screen shadow casters**: casters were only appended for camera-visible
+  actors; now the main dispatch keeps evaluating cascade overlap for off-screen actors (except generic-instance
+  trees), as stock culls casters per cascade (+~0.3 ms on the near cascades). (7) **Normals were transformed
+  with the transposed world rotation** in `Model`, `Voxel`, `Skinning`, `Transparent` and `Clouds`: positions use
+  `dot(p, worldN)` (worldN = columns of the row-vector world matrix) but normals/tangents used
+  `mul(n, float3x3(world0, world1, world2))`, i.e. the inverse rotation. Invisible on axis-aligned grids (earlier
+  tests), wrong on every arbitrarily oriented grid (a ship on a planet): lighting, highlights, reflections,
+  shadow bias and wetness facing all read wrong surface directions. Found by working the sun/half-vector geometry
+  through from the logged camera-space sun direction (a horizontal top face could not have a 131 highlight) and
+  the normals debug view (parallel faces had different colours). Fixed with `transpose(...)`; horizontal faces now
+  share one normal colour and the lit image matches stock's structure (top face 134 -> 85 vs stock 58; side
+  (73) vs (62); bright highlight gone). Remaining calibration: some surfaces now brighter than stock (dark deck
+  89 vs 48, blue paint (77,131,207) vs (28,92,172)). (8) **Aerial perspective**: `Atmosphere.slang` now has a
+  shared `computeInscatter` (stock `ComputeAtmosphere`) used by the sky proxy and a new full-screen
+  `aerialFragment` that reconstructs geometry from the resolved depth (`FrameConstants.sceneDepth`/`invViewProj`)
+  and adds the Rayleigh in-scatter up to the surface beyond 1 km, `t = saturate((d-1000)/1000) * FogIntensity`
+  (Mie dropped, as stock). Drawn first in the particle pass's post-opaque scope (`ParticlePass.Aerial`), ~0.1 ms:
+  distant terrain (148,133,107) -> (178,197,231) vs stock (221,216,224), sky (204,222,240) vs (202,222,237).
+  (9) **Character shadows**: skinned actors now cast from the LOD their skinning pass deformed (all overlapping
+  cascades); the astronaut's shadow appears on the deck where stock draws it. (10) **Stock post filters**
+  (`ApplyBasicFilters` brightness/contrast/saturation, `VibranceFilter`, `SepiaFilter`) are applied after Hable in
+  `Composite.slang` from `MyPostprocessSettings.Data` (neutral in this world at runtime — no visible change; kept
+  for worlds/mods that set them). **Wetness verified** with `VULKAN_DEBUG_WETNESS=1` in ThunderstormHeavy: exposed
+  panels darken and pick up sky reflections, white paint greys; no artefacts. Remaining calibration gaps vs stock
+  in the clear-day view: shadowed/ambient surfaces brighter (dark deck 89 vs 48 — stock runs **HBAO** by default,
+  `Environment.sbc` `HBAOSettings Enabled=true`; we have no AO yet), water darker (50,67,85 vs 73,113,140), blue
+  paint less saturated (77,131,207 vs 28,92,172). (11) **SSAO** (`Shaders/Post/Ssao.slang`, `SsaoPass`): half-res
+  horizon-style AO (8 directions x 4 steps, stock HBAO radius 2 m / bias 0.2, intensity 1.6) from the resolved
+  depth + G-buffer normals, recorded before the composite; the composite applies a depth-aware 3x3 blur and
+  weights it fully on sun-shadowed pixels and 35% on sunlit ones (scene alpha = sun shadow factor), after the
+  reflections; `VULKAN_NO_SSAO=1` disables; 0.43 ms. Creases/contacts darken without artefacts; flat-surface
+  averages unchanged, so the remaining "dark deck 89 vs 48" gap is not AO — grazing-angle sky reflection strength
+  (stock `AmbientSpecular` with `SkipIBLevels`/env-probe draw distance 130 m) is the next suspect. Earlier note —
+  distant terrain lacks stock's aerial perspective (stock applies the atmosphere to geometry
+  beyond 1 km, `t = saturate((depth-1000)/1000) * FogIntensity`); sky still less blue than stock (tonemap /
+  exposure calibration). No git operations.
+
+- **2026-10-30 (performance pass 1: 16 -> 44 fps in the user's large-grid world)** — The user reported 15 fps
+  over a large grid (stock DX11 in the same view: ~76 fps / 13 ms, measured with the new `VULKAN_LOG_FPS=1`, which
+  logs the game's own `MyFpsManager` under either renderer; the config was switched to DirectX11 for one run and
+  restored). New **GPU profiler** (`Render/Vulkan/GpuProfiler.cs`, `VULKAN_GPU_PROFILE=1`): per-frame-slot timestamp
+  queries between named marks (uploads, skinning, cull, shadow0-3, sky-occlusion, particle-sim, opaque-models,
+  voxels, transparent, particles+weather, exposure+bloom, composite+gui, probe), averaged and logged every 5 s.
+  Baseline: 62 ms GPU, of which **sun shadows 36 ms**, opaque 14.8, sky occlusion 4.9; 73 M triangles/frame.
+  Fixes, each measured: (1) **cascade masks** — the cull shader tests each caster's sphere against each cascade's
+  light-space box (`CullParams.cascadeX/Y`) and `shadowMain` rejects draws outside the current cascade (reads only
+  the mask first): shadows 36 -> 26 ms; (2) **far cascades use the forward LOD** (cascades 0-1 keep LOD0 casters for
+  stable close silhouettes, 2-3 use the selected LOD): 26 -> 19 ms; (3) **indexed GPU-driven draws** — new
+  `Render/Models/ModelIndexPool.cs` (256 MB shared device-local index buffer, thread-safe first-fit ranges,
+  deferred frees; LODs that do not fit are left out of the GPU path and logged); buckets now hold 20-byte
+  `VkDrawIndexedIndirectCommand`s (`firstIndex` = pool offset) drawn with `vkCmdDrawIndexedIndirectCount`, and
+  `Model.slang` uses `SV_VertexID` directly (no per-vertex index fetch, hardware vertex cache works): total 44 -> 32 ms;
+  the per-model index buffers are still kept for the direct paths (memory follow-up); (4) **sky-occlusion map
+  re-rendered every 8 frames** (or when the camera moved > 2 m), re-anchored by a camera-delta translation in
+  between (`SkyOcclusionMap.Reanchor`; consumers use `ViewProjection`, the map render `MapViewProjection`): 2.8 ->
+  0.36 ms; (5) **per-draw light masks** — lights are built before the cull (`BuildFrameLights`), the cull writes a
+  64-bit mask of lights overlapping each actor into `DrawData.lightMaskLow/High` and the fragment loop skips the
+  others (debug views 20/21/22 measure flat fragments / no lights / no shadow sampling): opaque 11.2 -> 9.9 ms;
+  (6) **per-cascade shadow command lists** (requires `drawIndirectFirstInstance`, now enabled when supported): the
+  cull appends each caster command to the lists of the cascades it overlaps with `firstInstance` = draw-data slot,
+  `shadowMain` reads it via `SV_StartInstanceLocation` when `push.colorMaskHsv.x = 1`: shadows 11.9 -> 7.9 ms.
+  Result: GPU 62 -> 22.8 ms, **16 -> 44 fps**; images compared before/after each step (only falling snow differs).
+  **Tried and removed:** per-instance frustum culling of cube instance buffers (main-view cull copied visible
+  instances into a per-frame buffer): in the large-grid view almost every instance of a visible cell is on screen
+  (instances 263k -> 269k, no reduction), and the copy made the opaque pass 3.6 ms slower (A/B with a switch:
+  9.44 vs 13.05 ms) — removed entirely. (7) **Far-cascade interleaving**: cascades 0-1 render every frame,
+  2 and 3 on alternate frames; a reused cascade is sampled with the matrix/extent it was rendered with, shifted by
+  the camera movement since (`ShadowViewProjectionAt`/`ShadowExtentAt`); first use or a moving sun re-renders all;
+  `VULKAN_SHADOW_INTERLEAVE=0` disables: shadow2/3 2.9 -> 1.4 ms each. **Result: GPU 62 -> 20.2 ms, 16 -> 50 fps**
+  (stock DX11 ~76 fps in the same view). Remaining: opaque 9.7 ms (~5 ms geometry for ~40 M triangles, ~4.5 ms
+  fragment at 4K + MSAA), cull 1.5 ms. No git operations.
+
+- **2026-10-30 (rain wetness on blocks and terrain — implemented, not yet tested)** — User: surfaces should look
+  wet in rain (and block/voxel material quality — metalness, reflections — is still unfinished work). `FrameConstants`
+  gained (appended, offsets 856-944 checked against slangc) `wetness` (xyz planet up, w amount) and the sky-occlusion
+  map rows/slot/bias. `VulkanRender.UpdateRainWetness` ramps the amount while unmodified stock rain/hail falls
+  (25 s heavy / 60 s light to full, scaled by intensity) and dries over 180 s; `VULKAN_DEBUG_WETNESS=<0..1>` forces
+  it. `PrepareSkyOcclusion` (CPU matrix) now runs before `PrepareFrameConstants`; the map is rendered while effects
+  exist **or surfaces are still wet**. `surfaceWetness()` in `Environment.slang`: full on up-facing surfaces, 35% on
+  walls, none on undersides, zero where the sky-occlusion lookup (pushed 0.6 m out along the normal) is covered.
+  `Model.slang`: albedo x0.6, normal-map detail flattened by half, gloss -> max(gloss, 0.9); `Voxel.slang`: base x0.55,
+  gloss -> 0.85 (feeds the deferred reflections; voxels have no direct specular yet). The user asked to approve
+  test runs from now on (loading a grid into the test world first). No git operations.
+
+- **2026-10-29 (shader weather stage 3: snow)** — Snow in `WeatherRender.slang`: camera-facing flakes (3-9 mm,
+  min 0.6 px with area-based alpha compensation), per-flake flutter (sinusoidal sway) and spin on top of the fall and
+  wind; `snowShape` gives a soft round falloff (no hard edges) far away and blends into a six-fold dendrite crystal
+  (folded 60-degree sector, arm + three randomized side branches + core) once a flake covers more than ~4 px.
+  Snow scatters more sunlight (0.35 sun share). Verified by capture: soft distant dots and a crisp rotated dendrite
+  close up. The distant snow veil (isotropic speckle sheets) looked wrong to the user and was removed: snow is
+  flakes only (`veil = 0`); the veil pass stays rain/hail only. Hail uses the rain path with short, bright, fast
+  streaks (not yet visually checked). No git operations.
+
+- **2026-10-29 (shader weather stage 2: rain drops + distant veil)** — `Render/Scene/ProceduralWeather.cs` +
+  `Shaders/Scene/WeatherRender.slang`, drawn inside `ParticlePass.RecordDraw`'s rendering scope (quad index buffer
+  reused; the replaced stock effect's emitters are skipped in `UpdateEffects`). **Drops:** hash-seeded points in
+  three camera-centred, world-anchored boxes (16/64/256 m; camera position in the planet tangent frame modulo
+  4096 m), falling along planet down with a wind drift, drawn as soft analytic streaks along the world velocity;
+  thin drops are widened to 0.6 px half-width with alpha compensation; sky-occlusion and scene-depth tests as in
+  the particle path; `WeatherState` offsets checked against slangc (layers at 264, stride 32, veil fields at 360).
+  Heavy rain: 40k/120k/220k drops (cap 400k = quad buffer), light rain ~1/3; new **Weather density** slider
+  (0.25-3). **Veil:** a full-screen pass marches each view ray (24-600 m, 20 jittered steps) through the
+  sky-occlusion map; the open length gives `1 - exp(-L * density)` modulated by three streak sheets (thresholded
+  value noise in azimuth/elevation angles, elevation scrolled by fallSpeed/distance so sheets visibly fall, wind
+  lean as shear). Iterations driven by the user: first heavy rain was too light (densities raised), the drop
+  layers vanished entirely under the 174 m roof ("whole system turns off when covered"), the first veil read as fog,
+  the second had a coordinate bug (`dot(direction*d, cross(direction, fall))` is always 0) and looked like static.
+  Final: user confirmed heavy rain "looks much better" — dense near streaks outside, none under the roof, falling
+  rain sheets beyond the roof edge. Remaining: splashes (stage 4), fine grain in the veil (needs temporal
+  filtering/TAA), light rain tuning; snow is stage 3 (next entry). `VULKAN_NO_SHADER_WEATHER=1` disables the pass.
+  No git operations.
+
+- **2026-10-29 (shader weather stage 1: stock detection + setting)** — `Render/Scene/WeatherSnapshot.cs`: the game
+  thread (`Plugin.Update`, every 10 updates) publishes the weather at the camera (`MySectorWeatherComponent.GetWeather`
+  / `GetWeatherIntensity`, definition `EffectName`, `Context.IsBaseGame`, `FoliageWindModifier`,
+  `ParticleAlphaMultiplier`) as an immutable `WeatherSnapshot.Current` for the render thread. `StockWeatherCatalog`
+  detects mods that replace a stock effect under its stock name: runtime `MyParticleEffectsLibrary` data and the
+  shipped `Content/Data/Particles_Weather.sbc` entry are both round-tripped through
+  `MyParticleEffectDataSerializer` and compared as XML (`MyObjectBuilderSerializerKeen.SerializeXML` to memory).
+  Mapping: `WM_Rain`/`WM_RainHeavy` -> rain, `WM_SnowSlow`/`WM_Blizzard` -> snow, `WM_Hailstorm` -> hail; sandstorms,
+  spores, dust, winds and Mars storms stay on the stock-data path. New **Weather rendering** setting (Shader / Stock
+  particles, default Shader). Verified: SnowLight logs `WM_SnowSlow: unmodified (20252 chars each)` and
+  `kind=Snow heavy=False intensity=1.00`. The renderer does not consume the snapshot yet (stage 2). No git operations.
+
+- **2026-10-29 (distant rain: pixel clamp tried and reverted)** — User observation: distant rain is invisible
+  instead of reading as a faint veil, which is unrealistic. Cause: 5 cm streaks are sub-pixel beyond a few tens of
+  metres and the rasterizer drops them. Tried a coverage-preserving clamp in `ParticleRender` (min ~1.5 px width,
+  alpha divided by the widening). With stock ThunderstormHeavy from the open spot beyond the roof edge the user saw
+  **no veil**, only the usual near streaks: the stock rain cell is a 4x4 grid of tiny droplets with transparent gaps
+  (filtered to almost nothing when thin), the compensated alpha is very low, and 30 emitters over 500 m never add
+  up. Reverted (shader back to its previous size). **Requirement for the shader weather:** distant rain/snow must be
+  drawn deliberately (far layers / screen-space veil whose density and brightness follow the weather intensity and
+  sky light, independent of the fog slider), not left to sub-pixel particles. No git operations.
+
+- **2026-10-29 (grid roofs in the sky-occlusion map)** — `ModelPass.DispatchSkyOcclusion` reuses the probe actor
+  upload (`PrepareProbeActorStates`, trees excluded) and `GpuSceneDraws.DispatchProbe` (GPU-reset buckets 4/5 with
+  barriers, LOD state read-only) with the orthographic map camera; `DrawSkyOcclusion` draws the buckets with a new
+  always-built `sky-occlusion-models` pipeline (`shadowMain`/alpha-tested `shadowFragment`, cull none, D32 reverse-Z)
+  inside the map pass after the voxels. The probe re-culls into the same buckets later in the frame. Verified at the
+  user's spawn under the large grid roof ("GridRoof Battery"): the map dump shows the roof rectangle over the
+  terrain, no device faults, and no rain under the roof. **Stock rain density:** the user saw no weather outside the
+  roof either; the A/B with `VULKAN_NO_SKY_OCCLUSION=1` shows the same (two small streak clumps in four captures, both
+  under the roof), so the stock-data rain is simply sparse here: `WM_RainHeavy` scatters 30 emitters up to 500 m from
+  the camera (`ParticleRadius` 500). This is the main argument for the procedural shader weather (all drops near the
+  camera). **The user correctly rejected that as a pass** (no rain anywhere proves nothing). Added test aids
+  `VULKAN_DEBUG_WEATHER_RADIUS=<m>` (shrinks the game's emitter scatter toward the camera, assuming the stock 500 m)
+  and `VULKAN_DEBUG_WEATHER_DENSITY=<x>` (emission multiplier), and a 4th `VULKAN_DEBUG_TURN` value (eye offset along
+  the local east tangent = the map's +X). The roof is ~174 m wide (map dump) with the spawn near its middle, so the
+  40 m scatter fell entirely under it. Test matrix (radius 40, density 5, ThunderstormHeavy): under the roof +
+  occlusion on = no rain; under the roof + `VULKAN_NO_SKY_OCCLUSION=1` = dense rain in all four captures; 90 m east
+  (just outside the roof edge) + occlusion on = dense rain (user confirmed watching). Grid-roof occlusion passes.
+  No git operations.
+
+- **2026-10-29 (voxel sky occlusion for weather)** — User asked whether rain/snow appears in caves: it could (only
+  the game's emitter placement guarded it). Added `SkyOcclusionMap` (see code map): voxels drawn depth-only through a
+  new `voxel-sky-occlusion` pipeline (cull none: the ortho map has no Y flip) via `VoxelPass.RecordSkyOcclusion`
+  (`RecordInternal` now takes an extent and skips diagnostics stats for this pass), `CameraState.CreateOrthographic`
+  / `WithViewProjection`, recorded in `VulkanRender.RecordSkyOcclusion` before the particle compute while effects
+  exist (`VULKAN_NO_SKY_OCCLUSION=1` disables). `ParticleState` gained the occlusion rows/slot/bias (offsets checked
+  against slangc SPIR-V member decorations: 224/288/292, size 304), and `simulateMain` kills occluded particles.
+  **Device loss found and fixed:** the first run lost the device (GPUVM fault, SQC data); `RADV_DEBUG=hang` named the
+  `simulateMain` pipeline; the particle compute never bound the bindless set for the compute bind point, which was
+  harmless until it sampled a texture. Verified after the fix: no fault, map dump fully covered with only planet
+  curvature (the test player stands on a grid ~211 m above flat ground; grids are not in the map yet), snow over open
+  ground unchanged. **Cave verified (A/B):** the user's save has grids "Cave Test Battery" (in a cave) and "GridRoof
+  Battery" (under a large grid roof, the spawn). New hook `VULKAN_TEST_TELEPORT=<grid display name>` uses the stock
+  admin teleport (`MyMultiplayer.TeleportControlledEntity`) to put the character 1 m above the grid's top (planet
+  up), then starts `VULKAN_TEST_WEATHER` there. ThunderstormHeavy in the cave: no rain inside with occlusion on;
+  with `VULKAN_NO_SKY_OCCLUSION=1` rain streaks fall inside the cave (the user also saw rain in that "off" run), so
+  the game's emitter placement alone does not keep rain out and the map is doing the work. User direction for the hybrid: our shader weather should
+  also be more realistic (soft-edged snow, crystalline close-up flakes, rain splashes on nearby surfaces, etc.). Build
+  clean, shader check current. No git operations.
+
+- **2026-10-29 (weather pool, soft particles, fog slider)** — Continued after the user verified the orientation fix.
+  **Pool:** replaced the ever-growing alive list with the stock layout: GPU dead list (`deadList`/`deadCount`,
+  consumed by `emitMain`, refilled by `simulateMain`) and two alive lists ping-ponged by the CPU each frame, so only
+  live particles are simulated; the state block, emitter table (sized to the highest used slot) and texture table
+  now come from `context.Transient` per frame, fixing a CPU-overwrites-in-flight-data race; `RecordDraw` skips if
+  no compute ran this frame. **Depth:** the default draw had no depth test (rain/snow showed through hulls and
+  terrain). The soft path matches stock (`CalcSoftParticle`, `linearize_depth`, camera fade) and is now the
+  default (`VULKAN_SOFT_PARTICLES=0` disables); its depth barrier now also waits on the MSAA depth resolve
+  (color-attachment-output stage / color-attachment-write access). Verified: rain no longer draws over the helmet
+  right in front of the camera, snow density over terrain/sky unchanged. **Fog:** the fog is the game's weather fog
+  (`MySectorWeatherComponent.ApplyCurrentWeather` -> `UpdateFogSettings`); new **Weather fog** slider (0-1, default
+  0 per the user) scales multiplier/skybox/atmo fog on the CPU (cached on config changes). Verified: storm view is
+  clear at fog 0. **Rain look:** the user asked why close rain looks like 3-4 lines. Stock `WM_RainHeavy`/Rain uses
+  `Atlas_E_01` array 4x4 offset 8 (`Particles_Weather.sbc`), and that cell of `Atlas_E_01_ca.dds` is a 4x4 grid of
+  droplet sprites; streak quads (radius 0.05, streak 0.35) therefore show parallel lines. Our `UnpackUV` equals
+  stock, so stock looks the same; replacing the texture is a user decision. Generation data is logged with
+  `VULKAN_DEBUG_WEATHER=1`. **Caves:** stock prevents weather emitters with voxel (inside voxel) or grid blocks
+  within 30 m overhead (`IsPositionSafe`) and kills particles by depth-buffer collision; we have the first only, so
+  particles can drift into cave mouths/under roofs. Planned fix: a top-down sky-occlusion depth map. Test timing:
+  the world and weather are ready ~36 s after launch, so captures use `VULKAN_SCREENSHOT_DELAY=45` and a 100 s
+  `timeout`. Build clean, shader check current, logs clean. No git operations.
+
+- **2026-10-29 (review + weather particle projection fix)** — Reviewed docs and the uncommitted tree (build clean,
+  shader bytecode current). Corrected stale roadmap notes (the particle sim *does* subtract the camera delta, so
+  particles are world-fixed like stock; phase checkboxes for voxels, atmosphere/clouds and GPU particles).
+
+  **Root cause of the weather orientation report.** Compared our particle path line by line with stock
+  (`MySectorWeatherComponent.ApplyParticle`, `MyParticleGPUGeneration.FillData`, `MyGPUEmitter.Update`,
+  `GPUParticles/Emit.hlsl`, `Simulation.hlsli`, `Render.hlsl`): emitter rotation/transpose, gravity, emission cone,
+  simulation and camera-up billboarding all match stock, and a probe compile confirmed Slang's
+  `-matrix-layout-column-major` + scalar layout reads the emitter `float3x3` exactly like HLSL. The bug was in
+  `ParticlePass.Row()`: the shader rows came from the untransposed `ViewProjectionAt0`, but `ParticleRender.slang`
+  uses `dot(float4(p,1), row)` like `DebugDraw.slang`, whose pass transposes. Particles were projected through VP^T
+  (`clip.w = near * world z`, camera rotation mixed into screen x/y), so their placement and quad/streak directions
+  changed as the camera turned. Fixed by transposing in `Row()`. The 2026-10-24/25 orientation experiments were all
+  judged through the broken projection; the current stock-equivalent model is kept.
+
+  **Test tooling.** `FrameCapture` now supports `VULKAN_SCREENSHOT_COUNT` / `VULKAN_SCREENSHOT_INTERVAL` (files
+  `<name>_N.png`); `VULKAN_DEBUG_TURN=<yaw deg/s>,<pitch amplitude deg>[,<eye height m>]` turns the renderer camera
+  around local planet up at the game camera position (a game-side `MoveAndRotate` hook had no effect and was
+  removed); with `VULKAN_DEBUG_WEATHER=1` each capture logs camera forward/up, planet down and pitch. The
+  `VULKAN_DEBUG_WEATHER` identity-matrix log was unreachable and now fires. Captures: ThunderstormHeavy at pitch
+  -25..+52° (rain streaks over the helmet run toward planet-down with the RainHeavy wind lean; light streaks are
+  hard to see against the bright fog) and SnowLight at pitch -41..+43° with the eye raised 3 m (even, unwarped
+  flakes over terrain and sky). Log clean. **The user confirmed the fix while watching the test run.**
+
+  Other findings, not changed: `aliveInputCount` only resets in `resetMain`, so `aliveInput` grows until every pool
+  slot is listed and the simulation then walks all 409,600 slots each frame (correct but wasteful; a ping-pong
+  alive list would fix it); draw order is atomic-append order, so overlapping alpha particles can reorder between
+  frames; stock `CameraBias` and the stock emit-time `PositionDelta`/`simFactor` offsets are not applied. `CODE.zip`
+  (2 MB, untracked) sits in the repo root. Build 0 warnings/0 errors; shader check up to date. No git operations.
+
+- **2026-10-25 (weather particle orientation investigation — active blocker)** — Continued the stock-data
+  weather work. The game-side flow was checked in `MySectorWeatherComponent.ApplyParticle`: each `WM_*`
+  effect is placed at `camera + player velocity + random`, rotated with
+  `MatrixD.CreateFromDir(m_gravityVector)` where `m_gravityVector` is the camera-to-planet-centre direction,
+  and the stock shaders subtract `frame_.Environment.cameraPositionDelta` (world-fixed particles). SnowSlow
+  data from the run: flags `0x202` (random rotation + collide; no local-rotation flag), `Direction=(0,0,-1)`,
+  `Velocity=0`, `Acceleration=(0.05,0,0)`, `MotionInheritance=0`, `GravityFactor=0.05`, atlas
+  `Atlas_D_01_ca.dds` 16x16, frame offset 176, modulo 16. The snow atlas tile is a diagonal motion-blurred
+  streak, not a round dot, so its 2D screen direction is meaningful.
+
+  Experiments: (a) camera-relative positions + zero snow drift removed movement drag but the user rejected
+  it; (b) stock camera delta/world positions restored; user then required planet orientation; (c) emitter
+  rotation rebuilt from local planet gravity and positions kept camera-relative; (d) a planet-up billboard
+  basis kept the snow texture planet-aligned but made the streak spin when the camera pitched, which the
+  user reported as direction changing while looking around. The current build has (c) plus the original
+  stock **camera-up** sprite basis: camera-relative translation, planet-local emitter rotation/gravity,
+  camera-up quads. An identity-matrix guard now skips effects whose `WorldMatrix.Translation` is still zero
+  (the weather creates the effect at identity and assigns the real matrix a few frames later). Debug logging
+  is behind `VULKAN_DEBUG_WEATHER=1`; it logs the emitter planet-forward vs gravity, the flags, and an
+  identity/matrix count every 120 frames.
+
+  The user's latest test still reports “looking around changes the direction of the particles”; **this is
+  not resolved**. The next session must determine whether that is the world-space fall vector (camera
+  pitch changes the projection — physically correct) or the 2D snowflake/streak texture (fixable in the
+  billboard basis/rotation), using two captures at different yaw/pitch and, if needed, a CPU/GPU readback of
+  one particle's camera-relative position over several frames. Compare the result with the stock
+  `Content/Shaders/Transparent/GPUParticles/Render.hlsl` and stock `MyGPUEmitter.Update`. Verified current
+  capture `/tmp/vk_snow_final.png` (WM_SnowSlow, visible flakes, camera-up sprites). Remaining after this:
+  soft-depth/OIT particles (currently opt-in `VULKAN_SOFT_PARTICLES=1` and unverified), particle lights,
+  weather fog (`UpdateFogSettings` / `UpdateCloudLayerFogFlag`), and lightning verification. Verified at
+  handoff: `dotnet build Vulkan.sln -c Debug` clean (0 warnings/0 errors) and
+  `dotnet run --project Tools/ShaderCompiler -- --check` reports generated bytecode up to date. No git
+  operations.
+
+- **2026-10-24 (stock-data GPU weather particles)** — Replaced the interim line overlay with a
+  GPU particle renderer driven by the game's own `CreateParticleEffect` / `UpdateParticleEffect` /
+  `ParticleEffectRemoved` messages. For each `WM_*` effect generation the public
+  `FillDataComplete` / `FillData` methods fill the stock `MyGPUEmitterLayoutData` into stable
+  emitter slots; a host-visible state block points the compute/render shaders at the particle
+  pool, alive lists and particle texture table. The compute passes emit into a 409,600-slot ring
+  pool, simulate the stock gravity/acceleration/velocity/lifetime model (camera-relative), and
+  build indirect draw args; the render pass mirrors the stock billboard/streak vertex shader and
+  samples the stock particle atlas (`Atlas_D_01`, `Atlas_E_01`, ...) through bindless textures,
+  alpha blended over the opaque scene with a read-only depth test. Lightning lines continue to
+  use the existing shared-billboard path from `MySimpleObjectDraw`. Removed `WeatherPass` and
+  `Weather.slang`; weather is no longer a line approximation. Fixes after in-game testing:
+  particle state layout is vector-first (pointers after the matrix block), alive-list/draw counts
+  are clamped to the pool (previous unbounded counts could lose the device), emitter gravity now
+  comes from `MyGravityProviderSystem` instead of zero, and the billboard basis falls back to a
+  world axis when the camera-up hint is parallel to the view, so snow faces the camera when
+  looking up/down. Further user testing showed movement still dragged the field and rotated the
+  sprite direction. The final model separates the two: particle positions stay camera-relative
+  (no camera-delta subtraction), so moving the character does not stream the snow/rain past the
+  view, while all orientation comes from the planet - emitter rotation is rebuilt from
+  `MyGravityProviderSystem.CalculateTotalGravityInPoint` at the effect position and per-particle
+  gravity uses the same source. The sprite basis stays on the stock camera up: using planet up
+  made the streak/flake texture spin as the camera pitched, which the user reported as the
+  particle direction changing while looking around. The stock snow/Blizzard drift is left intact.
+  A debug capture (`VULKAN_DEBUG_WEATHER=1`) confirms the emitter forward matches the planet
+  gravity vector; verified captures `/tmp/vk_snow_camrel.png` and `/tmp/vk_snow_final.png`
+  (WM_SnowSlow, visible flakes, camera-up sprites). The pass ran without device loss for several
+  minutes. *(Orientation was still under investigation at the end of 2026-10-25; see the newest
+  session entry and the session handoff at the top.)*
+  A color-only soft-depth post pass exists behind `VULKAN_SOFT_PARTICLES=1`; it is opt-in until
+  its resolved-depth sampling is verified (the default path is the stable color-only draw).
+  Remaining: fix/verify soft-depth/OIT particle compositing, particle lights, and weather fog
+  (`UpdateFogSettings` / `UpdateCloudLayerFogFlag`). Test hook: `VULKAN_TEST_WEATHER=RainLight|SnowLight|ThunderstormHeavy`;
+  `VULKAN_NO_PARTICLES=1` disables the pass for isolation; `VULKAN_SOFT_PARTICLES=1` enables the
+  post pass. No git operations.
+
+- **2026-10-24 (planet atmosphere and clouds)** — Ported the stock planet atmosphere and cloud-layer
+  rendering. `AtmospherePass` consumes `CreateRenderEntityAtmosphere` / `UpdateAtmosphereSettings` /
+  `EnableAtmosphere`, builds a unit sphere proxy scaled to the planet's atmosphere top, and runs a
+  direct-integration version of `AtmosphereCommon.hlsli` (Earth-scaled constants from the planet's
+  `AtmosphereSettings`: Rayleigh/Mie coefficients, height scales, Mie G, intensity, Rayleigh transition) with
+  the density LUT replaced by an 8×6 view/sun optical-depth march. It writes the HDR color attachment only,
+  uses additive blending, depth-tests read-only against the opaque scene, and discards the hemisphere facing
+  away from the camera (no cull mode needed). `CloudPass` consumes `CreateRenderEntityClouds`, loads the
+  game's `CloudSphere.mwm` through `ModelCache`, derives the stock `_cm`/`_alphamask` textures (including the
+  shipped `_Alphamask` capitalization), and ports `Clouds.hlsl` (uv*2 alpha sample, distance fade, directional
+  shading). Cloud layers are scaled/rotated/faded with the stock altitude and roll formulas and blend
+  alpha-tested over the atmosphere. Both passes draw after the opaque voxels; weather/particles still need
+  their own subsystem. Verified by autoload capture `/tmp/vk_clouds.png` (blue atmospheric limb and cloud bands
+  over the new planet; 39 fps in the test scene). The direct atmosphere integral is heavier than the stock LUT,
+  so an LUT or quality step is the next atmosphere optimization. No git operations.
+
+- **2026-10-24 (offline admin/testing helpers, debug draw and planet spawning)** — The test machine has no
+  Steam connection, so the stock admin/creative checks fail (offline mode only grants Owner to non-zero Steam
+  IDs). Added an offline-only Harmony prefix on `MySession.GetUserPromoteLevel` that returns Owner, which
+  restores the admin menu and creative tools without Steam. Added two configurable plugin keybinds:
+  **Admin menu** (default Alt+F11) and the **debug spawn menu** (default Ctrl+Alt+F11) that open
+  `MyGuiScreenAdminMenu` and `MyPerGameSettings.GUI.VoxelMapEditingScreen` directly. Also fixed a Pulsar-only
+  compile failure (`Environment` without `using System;`).
+
+  **GUI dropdown masking.** The admin screen's combo popup let the page labels show through. Our GUI renderer
+  batched all sprites first and all GPU text afterward, so text drawn before a popup background still appeared
+  on top of it. GUI text now goes through the CPU font/sprite batch in message order; only the diagnostics
+  overlay still uses the GPU text path. Verified with the admin combo open (`/tmp/vk_admin_combo.png`).
+
+  **Debug draw / planet preview.** The voxel clipboard renders its planet placement preview through
+  `MyRenderProxy.DebugDrawSphere` (`MyVoxelClipboard.cs:326`), which the renderer ignored, so planets could not be
+  positioned. Added a `DebugDrawPass`: collected sphere messages, wireframe great circles in camera-relative
+  space, line-list pipeline with color attachment 0 only (GBuffer writes masked), no depth test, and a transient
+  vertex buffer. Planet previews now show. The voxel pass also had a hard **20 km** draw cutoff; since the
+  preview sphere is a separate pass, a planet placed beyond that distance showed its sphere but none of its
+  voxels. Removed the distance cutoff for the main voxel view (the clipmap still bounds loaded cells; the probe
+  keeps its 3 km budget).
+
+  Build clean. The planet now appears in the admin entity list; the user is testing whether the removed cutoff
+  makes its voxels appear. No git operations.
+- **2026-10-24 (generic instance rotation, per-instance culling, voxel edge culling)** — User moved to a different
+  part of the planet and all trees lay flat on the ground (none knocked down), some disappeared when approached,
+  and terrain edges showed space flicker while moving. Three separate causes:
+
+  **Sideways trees.** `MyInstanceData`'s `m_row0..2` are the **columns** of the row-vector local matrix; stock's
+  `construct_matrix_43` transposes them back. Our generic-instance branch used those float4s directly as rotation
+  **rows**, so it applied the transpose of the intended rotation. At the lake (surface normal near world up) that is
+  only a yaw flip and looked correct; on tilted terrain it maps tree-up to a tangent direction, so trees lie flat.
+  Fixed in both `vertexMain` and `shadowMain` of `Shaders/Scene/Model.slang`: build the true rotation rows from the
+  stored components (`(row0.x,row1.x,row2.x)`, ...), translate by `(row0.w,row1.w,row2.w)`, and transform normals
+  and tangents with that rotation. Verified against the stock source (`MyGenericInstanceComponent` builds
+  `construct_matrix_43(row0,row1,row2)`, which transposes exactly as the shader now does) and visually: the flat
+  trees become rising trees (`/tmp/vk_rotation_fix.png`, `/tmp/vk_rotation_final.png`, `/tmp/vk_up.png`). A later
+  user close-up still shows a ~23° lean: logging the nearest instance's matrix up against the camera up gives
+  0.917 (new/stock up) and 0.865 (old transposed up), and the tree is 12 m from the camera. That residual lean is
+  in the game's instance rotation (the item is not gravity-exact) and the camera orientation, not the 90° transpose
+  bug; a full stock-vs-Vulkan comparison at the same camera is still needed if it is to be treated as a defect.
+
+  **Per-instance culling.** `ModelPass.CullGenericInstances` now compacts only frustum-visible instances into a
+  per-frame transient buffer and points each actor's draw at the compacted range; source ranges are kept in
+  `CachedActor.SourceInstanceStart/Count`, actors whose sector sphere is outside are rejected as a whole, and
+  per-instance spheres are centered on the **model bounds center** (trees pivot at their base, so a base-centered
+  sphere could leave the canopy visible but culled when approaching). Verified at the lake: 4,569 of 18,536
+  instances drawn, 13,967 culled, 95 fps, prepare 1.45 ms (`/tmp/vk_rotation_final.png`). This also makes the
+  overlay's `cull` row meaningful.
+
+  **Voxel edge flicker.** `VoxelPass` was still building a `BoundingFrustum` from the infinite reverse-Z projection;
+  its sixth (far) plane is degenerate and can drop cells at screen edges as the camera turns. It now uses the
+  five-plane `Frustum` (same as the opaque path). The distance test also used `worldBounds.Center`/`.Min` lengths
+  (camera-relative) and could cull long far cells that still reached into the 20 km range; it now tests the closest
+  point of the camera-relative AABB to the camera. Both are conservative fixes; the in-motion repro still needs the
+  user's pass.
+
+  Build 0 warnings/errors, shader check clean, `VulkanSmokeTest` 60 fps. Remaining gaps unchanged: grass/foliage
+  billboards, atmosphere/sky, voxel three-material transitions and voxel shadows; the white plant in the ice lake is
+  a game-scattered snow bush, not renderer grass. Pulsar can reuse the previous plugin build (observed locally when
+  a newly added log line did not appear), so a full game restart is required before judging a shader change. No git
+  operations.
+- **2026-10-24 (trees: generic instances, culling bounds and voxel batch swaps)** — User close-ups showed the
+  snow spruce (white needles with speckled alphamask holes are the shipped Snow asset, not a bug), two trees
+  vanishing as the camera approached, and voxel sections popping while moving. Root causes and fixes:
+
+  **Tree culling.** Generic tree sectors are one render entity per model/sector with an instance buffer, but
+  `SetInstanceBuffer`'s `LocalAabb` is only present/updated for some models. When missing, `BuildActorState` fell
+  back to the single-tree `model.Bounds` at the sector origin, so the whole sector was frustum/view-distance culled
+  as soon as that origin left the screen — exactly when standing next to a tree whose sector center is behind the
+  camera. `InstanceBuffers` now keeps the converted generic instance rows and `TryGetGenericBounds` unions the model
+  AABB transformed by every matrix in the actor's range (reconstructing `MyInstanceData.LocalMatrix`: rows are
+  matrix columns, translation in M41/M42/M43); `BuildActorState` uses those bounds for `Generic` actors. Per-buffer
+  revisions avoid rebuilding every instanced actor when any buffer uploads (the previous global revision rebuilt
+  all tree actors and recomputed every instance bound every time any buffer changed). The generic drawn counter
+  now only counts the main cull dispatch (the probe shares the counter). The debug camera frames the first instance
+  of a generic actor instead of the sector center.
+
+  **Voxel popping.** The stock clipmap batches cell swaps (`BeginBatch`/`SetVisible`/`DeleteCell`/`EndBatch`) so the
+  old LOD stays visible until the replacement is ready. `VoxelActor` applied visibility and disposed deleted cells
+  immediately, which left holes for the meshing latency of the replacement. It now queues visibility changes and
+  deletions during a batch and applies them in `EndBatch`, matching stock (the terrain remains complete in the
+  static verification captures; the in-motion pop repro still needs the user's pass).
+
+  **Diagnostics.** The overlay is hard-placed in fixed columns (no jitter as digits change) and reports generic
+  buffer/instance/drawn counts, the game's `GrassDrawDistance` setting, and voxel actor/cell/draw/peak/cap/memory
+  counters.
+
+  Verified: the lake view now keeps its snow spruce close-up and background trees while the sector origin is
+  off-screen (`/tmp/vk_final_count.png`, 79 fps, 2,775 generic instances drawn of the 17,807 streamed ranges; the
+  counter excludes the probe dispatch; earlier `/tmp/vk_normal_bounds.png`). Build 0 warnings/errors, shader check clean, `VulkanSmokeTest` 61 fps. The close-up
+  debug camera can end up below the terrain when the sun is below the horizon (`-sun` points down); use
+  `VULKAN_DEBUG_DARK=1`/`VULKAN_DEBUG_TOP=1` when framing trees. Remaining gaps unchanged: grass/foliage
+  billboards, atmosphere/sky, voxel three-material transitions and voxel shadows. No git operations.
+- **2026-10-24 (voxel draw cap: missing/flickering terrain)** — User-reported whole terrain regions disappeared while
+  moving and stayed missing at the current viewpoint. Root cause: `VoxelPass` stopped recording after **8,192
+  material-part draws per frame** and returned, dropping every remaining cell in iteration order; the planet view
+  needs **8,529** draws (681 cells, 5 voxel actors), so 337 draws (a large tail of cells) were skipped every frame
+  and the skipped set changed as the clipmap/camera moved. Raised the safety cap to **65,536** and kept a
+  rate-limited log that reports the peak draw count and flags frames over the old 8,192 value, plus an explicit
+  warning if the new cap is ever hit. Verified at the user's viewpoint: the same lake/valley view now renders the
+  complete terrain with 8,529 draws, 47 MB cell buffers, no cap-hit frames and no GPU fault
+  (`/tmp/vk_voxcap.png`; the old screenshot is `/tmp/ai-chat-custom-attachment-temp-file-70bc4a01-...png`). The
+  remaining small dark patches are terrain material (rock/ice) variation, not missing geometry. Build clean.
+  No git operations.
 - **2026-10-24 (tree-camera GPUVM fault: root cause and fix)** — Fixed the blocker. The fault was **not** in the
   tree MWM/texture path: it needed the voxel clipmap to be loading cells (`VULKAN_NO_VOXEL=1` was stable for
   90+ s), but it also reproduced with `VULKAN_VOXEL_NO_DRAW=1` (cell uploads only), shadows off and probe capture

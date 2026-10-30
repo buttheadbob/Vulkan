@@ -19,4 +19,5 @@ internal struct GpuDiagnosticsCounters
     public uint InvalidDrawData;
     public uint FirstInvalidDrawPart;
     public uint FirstInvalidDrawKind; // 1: vertices, 2: indices, 3: instances, 4: skinned vertices
+    public uint GenericInstancesDrawn;
 }

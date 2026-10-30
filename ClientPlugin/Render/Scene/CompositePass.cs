@@ -26,8 +26,12 @@ internal sealed unsafe class CompositePass : IDisposable
         public uint GBufferTexture;
         public uint GBuffer2Texture;
         public float WhitePoint;
-        public uint Pad;
+        public uint AoTexture;
         public ulong Frame;
+        public VRageMath.Vector4 Grading0;   // contrast, brightness, saturation, vibrance
+        public VRageMath.Vector4 Grading1;   // brightness factor RGB, sepia strength
+        public VRageMath.Vector4 SepiaDark;
+        public VRageMath.Vector4 SepiaLight;
     }
 
     private readonly GpuContext context;
@@ -51,6 +55,9 @@ internal sealed unsafe class CompositePass : IDisposable
             ColorFormats = [Format],
         }.Build(context, "composite");
     }
+
+    // Half-resolution SSAO slot for this frame (0 = none).
+    public uint AoTexture { get; set; }
 
     public void Record(VkCommandBuffer commands, SceneTargets targets, VkExtent2D backbuffer,
         ulong frameConstants, uint exposureTexture, uint bloomTexture, uint shadowMap, uint shadowDebug,
@@ -100,8 +107,17 @@ internal sealed unsafe class CompositePass : IDisposable
             GBufferTexture = targets.GBufferSlot,
             GBuffer2Texture = targets.GBuffer2Slot,
             WhitePoint = whitePoint,
+            AoTexture = AoTexture,
             Frame = frameConstants,
         };
+        // Stock post filters from the world's postprocess settings (shipped default: neutral except
+        // Vibrance 0.2).
+        var post = VRageRender.MyPostprocessSettings.Default.Data;
+        push.Grading0 = new VRageMath.Vector4(post.Contrast, post.Brightness, post.Saturation, post.Vibrance);
+        push.Grading1 = new VRageMath.Vector4(post.BrightnessFactorR, post.BrightnessFactorG, post.BrightnessFactorB,
+            post.SepiaStrength);
+        push.SepiaDark = new VRageMath.Vector4(post.DarkColor, 0f);
+        push.SepiaLight = new VRageMath.Vector4(post.LightColor, 0f);
         api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0, (uint)sizeof(PushConstants), &push);
         api.vkCmdDraw(commands, 3, 1, 0, 0);
         api.vkCmdEndRendering(commands);

@@ -1,0 +1,191 @@
+// Stock-style billboard/streak rendering for GPU particles. Lighting, shadows, soft depth fade
+// and OIT from the stock Render.hlsl are omitted; weather particle colors/intensities come from
+// the stock emitter data and particle texture atlas. Alpha blending over the opaque scene with a
+// read-only depth test gives the stock rain/snow/cloud look without the D3D-only paths.
+
+import Common.Bindless;
+import Common.Environment;
+import Common.Particles;
+
+struct PushConstants
+{
+    ParticleState* state;
+};
+
+[[vk::push_constant]] ConstantBuffer<PushConstants> push;
+
+struct VertexOutput
+{
+    float4 position : SV_Position;
+    float3 texCoord : TEXCOORD0;
+    float4 color : COLOR0;
+    float2 fades : TEXCOORD1; // x: soft distance scale, y: camera fade radius
+    float fogDistance : TEXCOORD2;
+};
+
+[shader("vertex")]
+VertexOutput vertexMain(uint vertexId : SV_VertexID)
+{
+    ParticleState state = *push.state;
+    uint particleIndex = vertexId / 4;
+    uint cornerIndex = vertexId % 4;
+    uint aliveCount = min(*state.aliveOutputCount, state.maxParticles);
+    if (particleIndex >= aliveCount)
+        return (VertexOutput)0;
+    uint aliveIndex = aliveCount - particleIndex - 1;
+    uint index = state.aliveOutput[aliveIndex];
+    Particle pa = state.particles[index];
+    EmittersStructuredBuffer emitter = state.emitters[GetEmitterIndex(pa.Data)];
+
+    float lifetimeFactor = GetLifetimeFactor(emitter, pa);
+    float variation = DecodePrimary(pa.VariationAndUserFadeMultiplier) * 2.0 - 1.0;
+    float userFade = DecodeSecondary(pa.VariationAndUserFadeMultiplier);
+    float distance = max(length(pa.Position), 1e-4);
+    float3 cameraVector = pa.Position / distance;
+
+    float radius = GetRadius(lifetimeFactor, pa, emitter) * (distance * emitter.DistanceScalingFactor + 1.0);
+
+    const float2 offsets[4] =
+    {
+        float2(-1, 1),
+        float2(1, 1),
+        float2(-1, -1),
+        float2(1, -1),
+    };
+    float2 offset = offsets[cornerIndex];
+    float3 uv = UnpackUV(offset, emitter.TextureIndex1, emitter.TextureIndex2,
+                         GetLifetime(emitter, pa), pa.Age, emitter.AnimationFrameTime);
+
+    float3 worldPosition;
+    if ((emitter.Flags & EMITTERFLAG_STREAKS) != 0)
+    {
+        float3 viewVelocity = pa.VelocityDir * pa.VelocityLen * emitter.StreakMultiplier / 2.0;
+        float velocityLength = max(length(viewVelocity), 1e-4);
+        float3 extrusion = viewVelocity / velocityLength;
+        float3 tangent = normalize(cross(cameraVector, extrusion));
+        float3 corner = pa.Position + velocityLength * radius * (offset.y + 1.0) * extrusion +
+                        radius * offset.x * tangent;
+        worldPosition = corner;
+    }
+    else
+    {
+        int keyIndex;
+        float keyFactor = Interpolate(lifetimeFactor, emitter.ParticleThicknessKeys, keyIndex);
+        float thickness = lerp(emitter.ParticleThickness[keyIndex],
+                               emitter.ParticleThickness[keyIndex + 1], keyFactor);
+        float s, c;
+        float rotationVelocity = GetRotationVelocity(emitter, pa);
+        sincos(lifetimeFactor * rotationVelocity +
+               (((emitter.Flags & EMITTERFLAG_RANDOM_ROTATION_ENABLED) != 0) ? PI * variation : 0.0),
+               s, c);
+        float2x2 rotation = float2x2(float2(c, -s), float2(s, c));
+        offset *= float2(radius, radius * thickness);
+        offset = mul(offset, rotation);
+        float2 localVertex = offset;
+
+        float3x3 billboard;
+        if ((emitter.Flags & (EMITTERFLAG_LOCALROTATION | EMITTERFLAG_LOCALANDCAMERAROTATION)) != 0)
+        {
+            float3 angle = emitter.Angle + emitter.AngleVar * variation;
+            float3x3 rotMat = mul(mul(CreateFromAxisAngle(emitter.RotationMatrix[0], angle.x),
+                                      CreateFromAxisAngle(emitter.RotationMatrix[1], angle.y)),
+                                  CreateFromAxisAngle(-emitter.RotationMatrix[2], angle.z));
+            billboard = mul(emitter.RotationMatrix, rotMat);
+        }
+        else
+        {
+            float3 look = -cameraVector;
+            float3 upHint = state.cameraUp.xyz;
+            if (dot(upHint, upHint) < 1e-6 || abs(dot(upHint, look)) > 0.98)
+                upHint = abs(look.y) < 0.9 ? float3(0, 1, 0) : float3(1, 0, 0);
+            float3 right = normalize(cross(upHint, look));
+            float3 up = cross(look, right);
+            billboard = float3x3(right, up, look);
+        }
+        worldPosition = mul(float3(localVertex, 0.0), billboard) + pa.Position;
+    }
+
+    int colorKeyIndex;
+    float colorKeyFactor = Interpolate(lifetimeFactor, emitter.ColorKeys, colorKeyIndex);
+    float4 color = lerp(emitter.Colors[colorKeyIndex], emitter.Colors[colorKeyIndex + 1], colorKeyFactor);
+
+    int intensityKeyIndex;
+    float intensityKeyFactor = Interpolate(lifetimeFactor, emitter.IntensityKeys, intensityKeyIndex);
+    float intensity = lerp(emitter.Intensity[intensityKeyIndex], emitter.Intensity[intensityKeyIndex + 1],
+                           intensityKeyFactor) * emitter.UserColorIntensityMultiplier * userFade;
+
+    int emissivityKeyIndex;
+    float emissivityKeyFactor = Interpolate(lifetimeFactor, emitter.EmissivityKeys, emissivityKeyIndex);
+    float emissivity = lerp(emitter.Emissivity[emissivityKeyIndex], emitter.Emissivity[emissivityKeyIndex + 1],
+                            emissivityKeyFactor);
+
+    float3 litColor = 0.0;
+    if ((emitter.Flags & (EMITTERFLAG_LIGHT | EMITTERFLAG_VOLUMETRICLIGHT)) != 0)
+    {
+        float shadow = DecodePrimary(pa.ShadowAndUserRadiusMultiplier);
+        float3 dirLight = state.frameConstants->sunColor.rgb * state.frameConstants->sunDirection.w *
+                          renderSettings[0].tuning0.x;
+        if ((emitter.Flags & EMITTERFLAG_VOLUMETRICLIGHT) != 0)
+        {
+            float3 lightAxis = GetNormal(pa);
+            float3 lightDirection = -normalize(state.frameConstants->sunDirection.xyz);
+            float3 axis = normalize(cross(lightAxis, lightDirection));
+            float3 planeNormal = cross(axis, lightAxis) + axis * dot(axis, lightAxis);
+            float4 plane = float4(planeNormal, -dot(planeNormal, pa.Origin));
+            dirLight *= saturate(dot(plane, float4(worldPosition, 1.0)));
+        }
+        float3 ambientLight = state.frameConstants->ambientColor.rgb * state.frameConstants->ambientColor.w *
+                              emitter.AmbientFactor;
+        litColor = shadow * dirLight + ambientLight;
+        color.a *= lerp(emitter.ShadowAlphaMultiplier, 1.0, shadow);
+    }
+    else
+    {
+        litColor = 1.0;
+    }
+
+    VertexOutput output;
+    output.position = float4(dot(float4(worldPosition, 1.0), state.viewProj0),
+                             dot(float4(worldPosition, 1.0), state.viewProj1),
+                             dot(float4(worldPosition, 1.0), state.viewProj2),
+                             dot(float4(worldPosition, 1.0), state.viewProj3));
+    output.texCoord = uv;
+    output.color = float4(color.rgb * (intensity * litColor + emissivity), color.a);
+    output.fades = float2(emitter.SoftParticleDistanceScale, emitter.CameraSoftRadius);
+    output.fogDistance = length(pa.Position);
+    return output;
+}
+
+[shader("fragment")]
+float4 fragmentMain(VertexOutput input) : SV_Target0
+{
+    ParticleState state = *push.state;
+    uint textureIndex = uint(input.texCoord.z) & 0xffu;
+    uint slot = state.textureSlots[textureIndex];
+    float4 sample = sampleTexture(slot, SamplerSlot.LinearClamp, input.texCoord.xy);
+    float4 color = sample * input.color;
+
+    if (state.nearPlane > 0.0)
+    {
+        // Soft particles: compare the particle depth with the resolved opaque scene depth. The
+        // scene depth is reverse-Z (1 near, 0 far), so a larger stored depth means the opaque
+        // surface is in front of the particle. Linearize with the infinite reverse-Z projection
+        // (near / depth).
+        float2 screenUv = input.position.xy / max(state.resolution, float2(1.0, 1.0));
+        float sceneDepth = sampleTexture(state.depthTexture, SamplerSlot.PointClamp, screenUv).r;
+        float particleDepth = input.position.z;
+        if (sceneDepth > particleDepth + 1e-6)
+            discard;
+
+        float sceneEye = state.nearPlane / max(sceneDepth, 1e-8);
+        float particleEye = state.nearPlane / max(particleDepth, 1e-8);
+        float soft = saturate((sceneEye - particleEye) / max(input.fades.x * 0.3, 1e-3));
+        float cameraFade = saturate(particleEye - input.fades.y);
+        color.a *= soft * cameraFade;
+    }
+
+    color.rgb = applyFog(*state.frameConstants, color.rgb, input.fogDistance, state.frameConstants->fogParams.y);
+    if (color.a < 0.003)
+        discard;
+    return color;
+}

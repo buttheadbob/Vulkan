@@ -32,6 +32,7 @@ enum MaterialFlags : uint
     MetalnessColorable = 128,
     Decal = 256, // static decal cutout: nudge the clip-space depth like stock VertexStage
     Screen = 512, // generated LCD target: never take metalness from its alpha channel
+    GenericInstanced = 1024, // instance buffer holds MyInstanceData (32 B) instead of MyCubeInstanceData
 };
 
 // Must match ClientPlugin/Render/Models/ModelCache.cs (32 bytes)
@@ -53,6 +54,16 @@ struct CubeInstance
     float4 colorMaskHsv;
 };
 
+// Generic instance (64 bytes): three float4 local matrix columns (M11,M21,M31,M41 / ...) plus
+// the key color. InstanceBuffers.cs converts MyInstanceData to this layout on upload.
+struct GenericInstance
+{
+    float4 row0;
+    float4 row1;
+    float4 row2;
+    float4 colorMaskHsv;
+};
+
 // Per-draw data written by Scene/Culling.slang (184 bytes, instancing included). The indirect path reads everything from
 // here, so the CPU submits one draw per bucket instead of one per part.
 struct DrawData
@@ -67,12 +78,12 @@ struct DrawData
     uint* indices;
     uint indexStart;
     uint indexCount;
-    uint pad0;
-    uint pad1;
+    uint lightMaskLow;  // lights 0..31 overlapping the actor (culling pass)
+    uint lightMaskHigh; // lights 32..63
     CubeInstance* instances;
     uint instanceStart;
     uint instanceCount;
-    uint pad2;
+    uint cascadeMask; // shadow draws: bit i = overlaps sun cascade i (0 = every cascade)
     uint pad3;
 };
 
@@ -144,6 +155,39 @@ float4 unpackTangentSign(uint packed)
     xy /= 32767.0;
     xy = 2.0 * xy - 1.0;
     return float4(xy, zsign * sqrt(saturate(1.0 - dot(xy, xy))), sign);
+}
+
+// Build the generic-instance local matrix from MyInstanceData's stored columns (row0..2 are
+// (M11,M21,M31,M41), ...), matching stock construct_matrix_43: the true rotation rows are
+// (row0.x,row1.x,row2.x), (row0.y,row1.y,row2.y), (row0.z,row1.z,row2.z).
+// Environment items in this build can carry a tilted item rotation (the logged instance up is
+// ~23 deg off the character up), which makes standing trees look side-on. Re-level the local Y
+// axis to the main camera/character up while keeping the instance's yaw; the model's own lean is
+// still in the mesh vertices.
+float3x3 genericInstanceRotation(float4 row0, float4 row1, float4 row2, float3 cameraUp)
+{
+    float3x3 rotation = float3x3(
+        float3(row0.x, row1.x, row2.x),
+        float3(row0.y, row1.y, row2.y),
+        float3(row0.z, row1.z, row2.z));
+
+    if (dot(cameraUp, cameraUp) < 0.25)
+        return rotation;
+
+    float3 up = normalize(cameraUp);
+    float3 forward = float3(row0.z, row1.z, row2.z); // local Z image = third row
+    float3 right = cross(up, forward);
+    if (dot(right, right) < 1e-6)
+    {
+        forward = float3(row0.x, row1.x, row2.x); // local X fallback
+        right = cross(up, forward);
+        if (dot(right, right) < 1e-6)
+            return rotation;
+    }
+
+    right = normalize(right);
+    forward = normalize(cross(right, up));
+    return float3x3(right, up, forward);
 }
 
 // Math/Color.hlsli
@@ -226,15 +270,14 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
 
     if (push.drawData != nullptr)
     {
-        // GPU-driven path: the draw command is non-indexed; the culling compute supplied the model's
-        // index buffer, so fetch the index from device memory and then the vertex.
+        // GPU-driven path: indexed draws from the shared model index pool, so SV_VertexID is already the
+        // model-local vertex index (the hardware vertex cache reuses shared vertices).
         DrawData draw = push.drawData[drawIndex];
         if (draw.vertices == nullptr || draw.indices == nullptr ||
             (((draw.material.flags & uint(MaterialFlags.Instanced)) != 0) && draw.instances == nullptr))
             return invalidVertexOutput();
-        uint index = draw.indices[draw.indexStart + vertexId];
         material = draw.material;
-        vertex = draw.vertices[index];
+        vertex = draw.vertices[vertexId];
         world0 = draw.world0;
         world1 = draw.world1;
         world2 = draw.world2;
@@ -266,25 +309,48 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
 
     if ((material.flags & uint(MaterialFlags.Instanced)) != 0)
     {
-        // MyCubeInstanceData packed ortho matrix (Vector4.PackOrthoMatrix, VRage.Math)
-        CubeInstance instance = cubeInstances[cubeInstanceStart + instanceId];
-        float4 packed = instance.translationAndRot;
-        int dir = (int)packed.w;
-        float3 forward = PACKED_DIR[dir / 6];
-        float3 up = PACKED_DIR[dir - (dir / 6) * 6];
-        float3 right = cross(up, -forward);
+        if ((material.flags & uint(MaterialFlags.GenericInstanced)) != 0)
+        {
+            // MyInstanceData stores (M11,M21,M31,M41), (M12,M22,M32,M42), (M13,M23,M33,M43):
+            // the columns of the row-vector local matrix (stock's construct_matrix_43 transposes
+            // them back). Build the real rotation rows and translation from those columns; using
+            // the stored float4s directly as rows would rotate by the transpose (upright only when
+            // local up is near world up, sideways everywhere else on a planet).
+            GenericInstance instance =
+                ((GenericInstance*)cubeInstances)[cubeInstanceStart + instanceId];
+            float4 row0 = instance.row0;
+            float4 row1 = instance.row1;
+            float4 row2 = instance.row2;
+            float3 cameraUp = push.frame != nullptr ? push.frame->cameraUp.xyz : float3(0.0);
+            instanceRotation = genericInstanceRotation(row0, row1, row2, cameraUp);
+            float3 instanceTranslation = float3(row0.w, row1.w, row2.w);
+            position = float4(mul(position.xyz, instanceRotation) + instanceTranslation, 1.0);
+            normal = mul(normal, instanceRotation);
+            tangent.xyz = mul(tangent.xyz, instanceRotation);
+            colorMaskHsv = float4(instance.colorMaskHsv.xyz, 0.0);
+        }
+        else
+        {
+            // MyCubeInstanceData packed ortho matrix (Vector4.PackOrthoMatrix, VRage.Math)
+            CubeInstance instance = cubeInstances[cubeInstanceStart + instanceId];
+            float4 packed = instance.translationAndRot;
+            int dir = (int)packed.w;
+            float3 forward = PACKED_DIR[dir / 6];
+            float3 up = PACKED_DIR[dir - (dir / 6) * 6];
+            float3 right = cross(up, -forward);
 
-        // Row-vector cube matrix, as VertexTransformations.hlsli translation_rotation_matrix.
-        // HLSL/Slang mul(rowVector, matrix) uses the matrix columns; using dot(position, row)
-        // here would apply the transpose. The packed matrix has a translation row, added after
-        // the rotation.
-        instanceRotation = float3x3(right, up, -forward);
-        float3 translation = packed.xyz;
-        position = float4(mul(position.xyz, instanceRotation) + translation, 1.0);
+            // Row-vector cube matrix, as VertexTransformations.hlsli translation_rotation_matrix.
+            // HLSL/Slang mul(rowVector, matrix) uses the matrix columns; using dot(position, row)
+            // here would apply the transpose. The packed matrix has a translation row, added after
+            // the rotation.
+            instanceRotation = float3x3(right, up, -forward);
+            float3 translation = packed.xyz;
+            position = float4(mul(position.xyz, instanceRotation) + translation, 1.0);
 
-        normal = mul(normal, instanceRotation);
-        tangent.xyz = mul(tangent.xyz, instanceRotation);
-        colorMaskHsv = float4(instance.colorMaskHsv.xyz, 0.0);
+            normal = mul(normal, instanceRotation);
+            tangent.xyz = mul(tangent.xyz, instanceRotation);
+            colorMaskHsv = float4(instance.colorMaskHsv.xyz, 0.0);
+        }
     }
 
     // Row-vector convention: clip = mul(mul(position, world), viewProjection)
@@ -305,7 +371,10 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     if ((material.flags & uint(MaterialFlags.Decal)) != 0)
         clip.z += 0.0001;
 
-    float3x3 worldRotation = float3x3(world0.xyz, world1.xyz, world2.xyz);
+    // world0..2 are the columns of the row-vector world matrix (positions use dot(p, worldN)), so the
+    // matching direction transform is mul(v, transpose(rows)); without the transpose, normals and
+    // tangents got the inverse rotation on every non-axis-aligned grid.
+    float3x3 worldRotation = transpose(float3x3(world0.xyz, world1.xyz, world2.xyz));
 
     VertexOutput output;
     output.position = clip;
@@ -432,10 +501,20 @@ struct ShadowVertexOutput
 
 [shader("vertex")]
 ShadowVertexOutput shadowMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
-    uint drawIndex : SV_DrawIndex)
+    uint drawIndex : SV_DrawIndex, uint baseInstance : SV_StartInstanceLocation)
 {
-    DrawData draw = push.drawData[drawIndex];
-    if (draw.vertices == nullptr || draw.indices == nullptr)
+    // Per-cascade shadow lists (push.colorMaskHsv.x = 1) carry the draw-data slot in firstInstance;
+    // SV_InstanceID already excludes the base instance.
+    if (push.colorMaskHsv.x > 0.5)
+        drawIndex = baseInstance;
+    // The shadow pass passes the cascade index in push.instanceStart; casters outside it are dropped
+    // before the draw data, index, vertex or instance fetches (only the 4-byte mask is read).
+    uint cascadeMask = push.drawData[drawIndex].cascadeMask;
+    bool otherCascade = cascadeMask != 0 && (cascadeMask & (1u << push.instanceStart)) == 0;
+    DrawData draw = (DrawData)0;
+    if (!otherCascade)
+        draw = push.drawData[drawIndex];
+    if (otherCascade || draw.vertices == nullptr || draw.indices == nullptr)
     {
         ShadowVertexOutput invalid;
         invalid.position = float4(2.0, 2.0, 2.0, 1.0);
@@ -444,20 +523,35 @@ ShadowVertexOutput shadowMain(uint vertexId : SV_VertexID, uint instanceId : SV_
         invalid.flags = 0;
         return invalid;
     }
-    uint index = draw.indices[draw.indexStart + vertexId];
-    ModelVertex vertex = draw.vertices[index];
+    // Indexed draw from the shared model index pool: SV_VertexID is the model-local vertex index.
+    ModelVertex vertex = draw.vertices[vertexId];
     float4 position = vertex.position;
 
     if (draw.instanceCount > 0 && draw.instances != nullptr)
     {
-        CubeInstance instance = draw.instances[draw.instanceStart + instanceId];
-        float4 packed = instance.translationAndRot;
-        int dir = (int)packed.w;
-        float3 forward = PACKED_DIR[dir / 6];
-        float3 up = PACKED_DIR[dir - (dir / 6) * 6];
-        float3 right = cross(up, -forward);
-        float3x3 rotation = float3x3(right, up, -forward);
-        position = float4(mul(position.xyz, rotation) + packed.xyz, 1.0);
+        if ((draw.material.flags & uint(MaterialFlags.GenericInstanced)) != 0)
+        {
+            GenericInstance instance =
+                ((GenericInstance*)draw.instances)[draw.instanceStart + instanceId];
+            float4 row0 = instance.row0;
+            float4 row1 = instance.row1;
+            float4 row2 = instance.row2;
+            float3 cameraUp = push.frame != nullptr ? push.frame->cameraUp.xyz : float3(0.0);
+            float3x3 rotation = genericInstanceRotation(row0, row1, row2, cameraUp);
+            position = float4(mul(position.xyz, rotation) +
+                              float3(row0.w, row1.w, row2.w), 1.0);
+        }
+        else
+        {
+            CubeInstance instance = draw.instances[draw.instanceStart + instanceId];
+            float4 packed = instance.translationAndRot;
+            int dir = (int)packed.w;
+            float3 forward = PACKED_DIR[dir / 6];
+            float3 up = PACKED_DIR[dir - (dir / 6) * 6];
+            float3 right = cross(up, -forward);
+            float3x3 rotation = float3x3(right, up, -forward);
+            position = float4(mul(position.xyz, rotation) + packed.xyz, 1.0);
+        }
     }
 
     float4 world = float4(dot(position, draw.world0), dot(position, draw.world1),
@@ -583,6 +677,10 @@ FragmentOutput makeOutput(float4 color, float3 n, float gloss)
 [shader("fragment")]
 FragmentOutput fragmentMain(VertexOutput input)
 {
+    // Debug view 20 (VULKAN_DEBUG_VIEW=20): flat output before any texture/lighting work, to measure how
+    // much of the opaque pass is fragment shading versus geometry.
+    if ((int)push.frame.colorizeHsv.w == 20)
+        return makeOutput(float4(0.3, 0.3, 0.3, 1.0), float3(0.0, 1.0, 0.0), 0.5);
     DrawMaterial material = push.drawData != nullptr
         ? push.drawData[input.drawIndex].material
         : *push.material;
@@ -675,12 +773,26 @@ FragmentOutput fragmentMain(VertexOutput input)
     float normalVariance = length(ddx(n)) + length(ddy(n));
     gloss = saturate(gloss - normalVariance * 1.5);
 
+    // Rain wetness: exposed surfaces darken (water fills porous albedo), the normal-map detail flattens
+    // under the water film and gloss rises, so reflections strengthen. Metals keep their colour.
+    float wet = surfaceWetness(*push.frame, input.worldPosition, normalize(input.normal));
+    if (wet > 0.0)
+    {
+        albedo *= lerp(1.0, 0.6, wet);
+        n = normalize(lerp(n, normalize(input.normal), wet * 0.5));
+        gloss = lerp(gloss, max(gloss, 0.9), wet);
+    }
+
     float ao = extras.x;
     float emissive = saturate(extras.y - 1.0 / 255.0) * material.colorMulEmissive.w;
 
     float3 toCamera = normalize(-input.worldPosition);
     float3 toSun = -normalize(push.frame.sunDirection.xyz);
-    float3 sunColor = push.frame.sunColor.rgb * push.frame.sunDirection.w * renderSettings[0].tuning0.x;
+    // Stock MaterialRadiance: lightColor * (diffuse * diffuseFactor + specular * specularFactor * specularColor).
+    // The diffuse factor (2.9 by default) applies to the diffuse term only.
+    float3 sunBase = push.frame.sunColor.rgb * renderSettings[0].tuning0.x;
+    float3 sunColor = sunBase * push.frame.sunDirection.w;
+    float3 sunSpecularColor = sunBase * push.frame.sunSpecularColor.rgb * push.frame.sunColor.w;
 
     float3 faceNormal = normalize(cross(ddx(input.worldPosition), ddy(input.worldPosition)));
     if (dot(faceNormal, toCamera) < 0.0)
@@ -695,14 +807,15 @@ FragmentOutput fragmentMain(VertexOutput input)
     float3 specular = specularPhong(nol, noh, nov, voh, f0, gloss);
 
     float3 diffuse = albedo * (nol / 3.14159265);
-    float3 direct = (diffuse + specular * nol * renderSettings[0].tuning0.z) * sunColor;
+    float3 direct = diffuse * sunColor + specular * nol * renderSettings[0].tuning0.z * sunSpecularColor;
 
     // Sun shadow cascades (reverse-Z). Four maps: a tight near cascade for close-up texel density
     // and three progressively wider cascades out to the configured shadow distance. The filter
     // narrows with distance so the far map does not turn into visible dither, and neighbouring
     // cascades overlap across a split to avoid a pop.
     float shadowFactor = 1.0;
-    if (push.frame.shadowEnabled != 0)
+    // Debug view 22: skip shadow sampling (cost measurement).
+    if (push.frame.shadowEnabled != 0 && (int)push.frame.colorizeHsv.w != 22)
     {
         float viewDistance = length(input.worldPosition);
         float split0 = push.frame.shadowSplits.x;
@@ -752,12 +865,20 @@ FragmentOutput fragmentMain(VertexOutput input)
     // Dynamic point/spot lights. The game's light component already multiplies intensity into the
     // linear color; falloff is the converted polynomial from MyLightComponent.
     float3 dynamicLight = 0.0;
-    if (push.frame.lightCount != 0)
+    // Debug view 21: skip the dynamic light loop (cost measurement).
+    if (push.frame.lightCount != 0 && (int)push.frame.colorizeHsv.w != 21)
     {
         GpuLight* lights = push.frame.lights;
         uint lightCount = min(push.frame.lightCount, 64u);
+        // GPU-driven draws carry a mask of the lights overlapping their actor; direct draws test all.
+        uint2 lightMask = uint2(0xffffffffu, 0xffffffffu);
+        if (push.drawData != nullptr)
+            lightMask = uint2(push.drawData[input.drawIndex].lightMaskLow,
+                              push.drawData[input.drawIndex].lightMaskHigh);
         for (uint i = 0; i < lightCount; i++)
         {
+            if (((i < 32u ? lightMask.x : lightMask.y) & (1u << (i & 31u))) == 0)
+                continue;
             GpuLight light = lights[i];
             float3 toLight = light.positionRange.xyz - input.worldPosition;
             float distanceToLight = length(toLight);

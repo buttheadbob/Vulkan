@@ -120,7 +120,10 @@ void main(uint3 threadId : SV_DispatchThreadID)
     float3 worldPosition = float3(dot(skinnedPosition4, push.world0),
                                   dot(skinnedPosition4, push.world1),
                                   dot(skinnedPosition4, push.world2));
-    float3x3 worldRotation = float3x3(push.world0.xyz, push.world1.xyz, push.world2.xyz);
+    // world0..2 are the columns of the row-vector world matrix (positions use dot(p, worldN)), so the
+    // matching direction transform is mul(v, transpose(rows)); without the transpose, normals and
+    // tangents got the inverse rotation on every non-axis-aligned grid.
+    float3x3 worldRotation = transpose(float3x3(push.world0.xyz, push.world1.xyz, push.world2.xyz));
     float3 worldNormal = normalize(mul(skinnedNormal, worldRotation));
     float3 worldTangent = normalize(mul(skinnedTangent, worldRotation));
 

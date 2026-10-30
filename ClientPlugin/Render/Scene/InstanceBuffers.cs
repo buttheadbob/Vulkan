@@ -3,10 +3,24 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using ClientPlugin.Render.Vulkan;
 using VRage;
+using VRageMath;
 using VRageRender.Messages;
 using Vortice.Vulkan;
 
 namespace ClientPlugin.Render.Scene;
+
+// Float32 generic instance for the GPU path: 64 bytes, no half packing ambiguity. The three rows
+// are the local matrix columns (M11,M21,M31,M41 / ...), matching MyInstanceData.
+[StructLayout(LayoutKind.Sequential)]
+internal struct GenericInstanceGpu
+{
+    public Vector4 Row0;
+    public Vector4 Row1;
+    public Vector4 Row2;
+    public Vector4 ColorMaskHsv;
+
+    public const int Size = 64;
+}
 
 internal sealed class InstanceBuffer
 {
@@ -15,6 +29,7 @@ internal sealed class InstanceBuffer
     public GpuBuffer Buffer;
     public int Count;
     public int Stride;
+    public long Revision;
 
     // The game sends many growing updates while a grid loads. Keep only the newest one per
     // buffer and upload it once per frame instead of copying/recreating the whole buffer for
@@ -22,6 +37,11 @@ internal sealed class InstanceBuffer
     public MyRenderMessageUpdateRenderCubeInstanceBuffer PendingCube;
     public MyRenderMessageUpdateRenderInstanceBufferRange PendingGeneric;
     public bool PendingDirty;
+
+    // CPU copy of the converted generic instances, used to rebuild the culling bounds of the
+    // environment sectors. The game's SetInstanceBuffer bounds are not reliably updated for trees,
+    // and a missing/stale local AABB culls the whole sector around its origin.
+    public GenericInstanceGpu[] GenericData;
 }
 
 // GPU instance buffers created with CreateRenderInstanceBuffer. Cube data is MyCubeInstanceData (64 bytes),
@@ -32,6 +52,7 @@ internal sealed class InstanceBuffer
 internal sealed class InstanceBuffers : IDisposable
 {
     public const int CubeStride = 64;
+    private static int debugGenericLogged;
 
     private readonly GpuContext context;
     private readonly Dictionary<uint, InstanceBuffer> buffers = new();
@@ -52,6 +73,35 @@ internal sealed class InstanceBuffers : IDisposable
         }
     }
 
+    // Diagnostics: generic instance buffers back the environment (trees) sectors.
+    public int GenericBufferCount
+    {
+        get
+        {
+            var count = 0;
+            foreach (var buffer in buffers.Values)
+            {
+                if (buffer.Type == MyRenderInstanceBufferType.Generic && buffer.Buffer != null)
+                    count++;
+            }
+            return count;
+        }
+    }
+
+    public int GenericInstanceCount
+    {
+        get
+        {
+            var total = 0;
+            foreach (var buffer in buffers.Values)
+            {
+                if (buffer.Type == MyRenderInstanceBufferType.Generic)
+                    total += buffer.Count;
+            }
+            return total;
+        }
+    }
+
     public InstanceBuffers(GpuContext context)
     {
         this.context = context;
@@ -67,6 +117,54 @@ internal sealed class InstanceBuffers : IDisposable
     }
 
     public InstanceBuffer Get(uint id) => buffers.TryGetValue(id, out var buffer) ? buffer : null;
+
+    // Sector-local bounds of one generic instance range, rebuilt from the uploaded matrices. The
+    // game's SetInstanceBuffer bounds are only sent for some models; when they are missing the
+    // actor falls back to the single-tree model bounds at the sector origin, which culls every
+    // tree in that sector as soon as the origin leaves the frustum.
+    public bool TryGetGenericBounds(uint id, int start, int count, BoundingBox modelBounds,
+        out BoundingBox bounds)
+    {
+        bounds = BoundingBox.CreateInvalid();
+        if (!buffers.TryGetValue(id, out var buffer) ||
+            buffer.Type != MyRenderInstanceBufferType.Generic ||
+            buffer.GenericData == null || start < 0 || count <= 0)
+            return false;
+
+        var data = buffer.GenericData;
+        var end = Math.Min(data.Length, start + count);
+        if (start >= end)
+            return false;
+
+        for (var i = start; i < end; i++)
+        {
+            var box = modelBounds.Transform(GenericMatrix(data[i]));
+            bounds.Include(box);
+        }
+
+        return bounds.Min.X <= bounds.Max.X;
+    }
+
+    // Debug helper: local matrix of one instance, for framing an actual tree.
+    public bool TryGetGenericInstanceMatrix(uint id, int index, out Matrix matrix)
+    {
+        matrix = Matrix.Identity;
+        if (!buffers.TryGetValue(id, out var buffer) ||
+            buffer.Type != MyRenderInstanceBufferType.Generic ||
+            buffer.GenericData == null || index < 0 || index >= buffer.GenericData.Length)
+            return false;
+
+        matrix = GenericMatrix(buffer.GenericData[index]);
+        return true;
+    }
+
+    // MyInstanceData rows are the matrix columns (MyInstanceData.LocalMatrix): the translation is
+    // M41/M42/M43, not the fourth column.
+    private static Matrix GenericMatrix(in GenericInstanceGpu instance) => new(
+        instance.Row0.X, instance.Row1.X, instance.Row2.X, 0f,
+        instance.Row0.Y, instance.Row1.Y, instance.Row2.Y, 0f,
+        instance.Row0.Z, instance.Row1.Z, instance.Row2.Z, 0f,
+        instance.Row0.W, instance.Row1.W, instance.Row2.W, 1f);
 
     public void UpdateCube(MyRenderMessageUpdateRenderCubeInstanceBuffer message)
     {
@@ -136,12 +234,33 @@ internal sealed class InstanceBuffers : IDisposable
                     var data = generic.InstanceData;
                     if (data == null || data.Length == 0)
                     {
+                        buffer.GenericData = null;
                         Replace(buffer, null, 32, 0);
                         continue;
                     }
 
-                    var bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<MyInstanceData>(data)).ToArray();
-                    Replace(buffer, bytes, 32, data.Length);
+                    var converted = new GenericInstanceGpu[data.Length];
+                    for (var i = 0; i < data.Length; i++)
+                    {
+                        converted[i] = new GenericInstanceGpu
+                        {
+                            Row0 = data[i].m_row0.ToVector4(),
+                            Row1 = data[i].m_row1.ToVector4(),
+                            Row2 = data[i].m_row2.ToVector4(),
+                            ColorMaskHsv = data[i].ColorMaskHSV.ToVector4(),
+                        };
+                    }
+
+                    buffer.GenericData = converted;
+                    var bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<GenericInstanceGpu>(converted)).ToArray();
+                    if (Environment.GetEnvironmentVariable("VULKAN_DEBUG_INSTANCES") == "1" && debugGenericLogged < 5)
+                    {
+                        debugGenericLogged++;
+                        var first = converted[0];
+                        RenderLog.Info($"Generic instance buffer {buffer.Id}: {data.Length} instances, " +
+                                       $"first translation {first.Row0.W},{first.Row1.W},{first.Row2.W}");
+                    }
+                    Replace(buffer, bytes, GenericInstanceGpu.Size, data.Length);
                 }
             }
             finally
@@ -169,6 +288,7 @@ internal sealed class InstanceBuffers : IDisposable
         }
 
         old?.Dispose();
+        buffer.Revision++;
         Revision++;
     }
 
@@ -183,6 +303,8 @@ internal sealed class InstanceBuffers : IDisposable
         buffer.PendingGeneric?.Dispose();
         buffer.PendingCube = null;
         buffer.PendingGeneric = null;
+        buffer.Revision++;
+        Revision++;
     }
 
     public void Dispose()

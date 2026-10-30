@@ -16,6 +16,13 @@
     { "name": "Billboard", "file": "Scene/Billboard.slang" },
     { "name": "Skinning", "file": "Scene/Skinning.slang" },
     { "name": "Culling", "file": "Scene/Culling.slang" },
-    { "name": "BonePalette", "file": "Scene/BonePalette.slang" }
+    { "name": "BonePalette", "file": "Scene/BonePalette.slang" },
+    { "name": "DebugDraw", "file": "Scene/DebugDraw.slang" },
+    { "name": "Atmosphere", "file": "Scene/Atmosphere.slang" },
+    { "name": "Clouds", "file": "Scene/Clouds.slang" },
+    { "name": "ParticleSim", "file": "Scene/ParticleSim.slang" },
+    { "name": "ParticleRender", "file": "Scene/ParticleRender.slang" },
+    { "name": "WeatherRender", "file": "Scene/WeatherRender.slang" },
+    { "name": "Ssao", "file": "Post/Ssao.slang" }
   ]
 }

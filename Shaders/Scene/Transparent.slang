@@ -113,7 +113,10 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
                          dot(worldPosition, push.frame.viewProj2),
                          dot(worldPosition, push.frame.viewProj3));
 
-    float3x3 worldRotation = float3x3(push.world0.xyz, push.world1.xyz, push.world2.xyz);
+    // world0..2 are the columns of the row-vector world matrix (positions use dot(p, worldN)), so the
+    // matching direction transform is mul(v, transpose(rows)); without the transpose, normals and
+    // tangents got the inverse rotation on every non-axis-aligned grid.
+    float3x3 worldRotation = transpose(float3x3(push.world0.xyz, push.world1.xyz, push.world2.xyz));
 
     VertexOutput output;
     output.position = clip;

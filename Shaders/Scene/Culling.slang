@@ -41,7 +41,7 @@ struct SceneActor
     uint64_t skinnedVertices; // deformed vertex buffer when flags has Skinned
     uint instanceStart;
     uint instanceCount;
-    uint flags;          // 1: NoBackFaceCulling, 2: DrawOutsideViewDistance, 4: Visible, 8: Skinned
+    uint flags;          // 1: NoBackFaceCulling, 2: DrawOutsideViewDistance, 4: Visible, 8: Skinned, 16: GenericInstances
     uint rangeBase;
     uint lodStateIndex;
     uint lodCount;
@@ -90,6 +90,26 @@ struct CullParams
     float4 skinnedOffset; // main-camera-relative -> probe-camera-relative
     uint drawAll;
     uint shadowCulling;   // 1: append shadow casters, 0: reflection probe
+    // Sun cascades (camera-relative light view-projection, transposed x/y rows): each shadow caster
+    // gets a mask of the cascades its bounding sphere overlaps, so a cascade only rasterizes its own.
+    float4 cascadeX[4];
+    float4 cascadeY[4];
+    // Frame lights (GpuLight, 64 B, camera-relative positionRange first): each draw gets a 64-bit mask of
+    // the lights overlapping its actor, so the fragment shader skips the others.
+    uint64_t lights;
+    uint lightCount;
+    uint lightPad;
+    // Per-cascade shadow command lists ([8 counters, 64 B][8 regions x maxParts], region = kind * 4 +
+    // cascade); firstInstance = the shadow draw-data slot. 0: only the cascade mask is used.
+    uint64_t cascadeLists;
+};
+
+struct LightSphere
+{
+    float4 positionRange;
+    float4 colorFalloff;
+    float4 params;
+    float4 direction;
 };
 
 // Must match GpuDiagnosticsCounters (32 bytes); written with atomics from this pass.
@@ -106,6 +126,7 @@ struct GpuDiagnostics
     uint invalidDrawData;
     uint firstInvalidDrawPart;
     uint firstInvalidDrawKind; // 1: vertices, 2: indices, 3: instances, 4: skinned vertices
+    uint genericInstancesDrawn;
 };
 
 // A material slot is valid when it is one of the fixed slots (0-3) or below the slot count that
@@ -178,22 +199,26 @@ struct DrawData
     uint* indices;
     uint indexStart;
     uint indexCount;
-    uint pad0;
-    uint pad1;
+    uint lightMaskLow;  // lights 0..31 overlapping the actor
+    uint lightMaskHigh; // lights 32..63
     CubeInstance* instances;
     uint instanceStart;
     uint instanceCount;
-    uint pad2;
+    uint cascadeMask; // shadow draws: bit i = overlaps sun cascade i (0 = every cascade)
     uint pad3;
 };
 
+// VkDrawIndexedIndirectCommand (20 bytes): parts are drawn indexed from the shared model index pool,
+// so the hardware vertex cache is used (firstIndex = the part's pool offset).
 struct DrawCommand
 {
-    uint vertexCount;
+    uint indexCount;
     uint instanceCount;
-    uint firstVertex;
+    uint firstIndex;
+    int vertexOffset;
     uint firstInstance;
 };
+static const uint64_t CommandStride = 20;
 
 struct PushConstants
 {
@@ -296,9 +321,9 @@ DrawData makeDrawData(SceneActor actor, ScenePart part, float3 camera, CullParam
         draw.instances = (CubeInstance*)0;
         draw.instanceStart = 0;
         draw.instanceCount = 1;
-        // Skinned draws are never instanced: clear the flag so the vertex shader never dereferences
+        // Skinned draws are never instanced: clear the flags so the vertex shader never dereferences
         // the (deliberately) null instance pointer.
-        draw.material.flags &= ~64u;
+        draw.material.flags &= ~(64u | 1024u);
     }
     else
     {
@@ -314,6 +339,10 @@ DrawData makeDrawData(SceneActor actor, ScenePart part, float3 camera, CullParam
         draw.instances = (CubeInstance*)actor.instances;
         draw.instanceStart = actor.instanceStart;
         draw.instanceCount = actor.instanceCount;
+        // 1024 = MaterialFlags.GenericInstanced: the instance buffer holds MyInstanceData (32 B),
+        // not MyCubeInstanceData (64 B).
+        if ((actor.flags & 16u) != 0)
+            draw.material.flags |= 1024u;
     }
 
     draw.colorMaskHsv = actor.colorMaskHsv;
@@ -321,11 +350,77 @@ DrawData makeDrawData(SceneActor actor, ScenePart part, float3 camera, CullParam
     draw.indices = part.indices;
     draw.indexStart = part.indexStart;
     draw.indexCount = part.indexCount;
-    draw.pad0 = 0;
-    draw.pad1 = 0;
-    draw.pad2 = 0;
+    draw.lightMaskLow = 0xffffffffu;
+    draw.lightMaskHigh = 0xffffffffu;
+    draw.cascadeMask = 0;
     draw.pad3 = 0;
     return draw;
+}
+
+void appendShadowCasters(SceneActor actor, LodRange shadowRange, uint cascadeMask, float3 camera,
+                         CullParams params, GpuDiagnostics* diag)
+{
+    if (shadowRange.count == 0)
+        return;
+    uint64_t shadowBase = (actor.flags & 1u) != 0 ? params.bucket3 : params.bucket2;
+    uint* shadowCounter = (uint*)shadowBase;
+    DrawCommand* shadowCommands = (DrawCommand*)(shadowBase + CommandOffset);
+    DrawData* shadowDraws = (DrawData*)(shadowBase + CommandOffset + (uint64_t)params.maxParts * CommandStride);
+
+    for (uint partIndex = 0; partIndex < shadowRange.count; partIndex++)
+    {
+        ScenePart part = push.parts[shadowRange.start + partIndex];
+        if (part.indexCount == 0 || part.vertices == nullptr || part.indices == nullptr)
+            continue;
+
+        uint absolutePart = shadowRange.start + partIndex;
+        if (rejectPart(part, absolutePart, params.textureSlotBound, diag))
+            continue;
+        uint badKind = invalidDrawDataKind(actor, part);
+        if (badKind != 0)
+        {
+            InterlockedAdd(diag->invalidDrawData, 1u);
+            InterlockedMin(diag->firstInvalidDrawPart, absolutePart);
+            InterlockedMin(diag->firstInvalidDrawKind, badKind);
+            continue;
+        }
+
+        uint slot;
+        InterlockedAdd(shadowCounter[0], 1, slot);
+        if (slot >= params.maxParts)
+            break;
+
+        DrawCommand command;
+        command.indexCount = part.indexCount;
+        command.instanceCount = max(actor.instanceCount, 1u);
+        command.firstIndex = part.indexStart;
+        command.vertexOffset = 0;
+        command.firstInstance = 0;
+        shadowCommands[slot] = command;
+
+        DrawData draw = makeDrawData(actor, part, camera, params);
+        draw.cascadeMask = cascadeMask;
+        shadowDraws[slot] = draw;
+
+        if (params.cascadeLists != 0)
+        {
+            // One command per overlapping cascade, so each cascade pass only launches its own casters.
+            uint kind = (actor.flags & 1u) != 0 ? 1u : 0u;
+            uint* listCounters = (uint*)params.cascadeLists;
+            DrawCommand* lists = (DrawCommand*)(params.cascadeLists + 64);
+            command.firstInstance = slot;
+            for (uint cascade = 0; cascade < 4; cascade++)
+            {
+                if ((cascadeMask & (1u << cascade)) == 0)
+                    continue;
+                uint region = kind * 4u + cascade;
+                uint entry;
+                InterlockedAdd(listCounters[region], 1u, entry);
+                if (entry < params.maxParts)
+                    lists[(uint64_t)region * params.maxParts + entry] = command;
+            }
+        }
+    }
 }
 
 [numthreads(64, 1, 1)]
@@ -365,6 +460,11 @@ void main(uint3 threadId : SV_DispatchThreadID)
         }
     }
 
+    // Outside the camera view an actor is not drawn, but in the main dispatch it can still shadow what is
+    // visible (a superstructure behind the camera, with the sun behind it): it continues to the
+    // shadow-caster code, where the per-cascade light-space test decides. Generic-instance actors
+    // (trees) are excluded off-screen: their instance ranges are compacted to the visible set.
+    bool cameraVisible = true;
     if (params.drawAll == 0)
     {
         // Plane extraction from the transposed view-projection columns (same formula as the old
@@ -387,10 +487,13 @@ void main(uint3 threadId : SV_DispatchThreadID)
         {
             float4 plane = planes[i];
             if (dot(plane.xyz, center) + plane.w < -radius)
-            {
-                InterlockedAdd(diag->culledActors, 1u);
+                cameraVisible = false;
+        }
+        if (!cameraVisible)
+        {
+            InterlockedAdd(diag->culledActors, 1u);
+            if (params.shadowCulling == 0 || (actor.flags & 16u) != 0)
                 return;
-            }
         }
     }
 
@@ -399,13 +502,37 @@ void main(uint3 threadId : SV_DispatchThreadID)
     if (range.count == 0)
         return;
 
-    InterlockedAdd(diag->visibleActors, 1u);
+    if (cameraVisible)
+        InterlockedAdd(diag->visibleActors, 1u);
+
+    uint2 lightMask = uint2(0u, 0u);
+    if (params.lights != 0)
+    {
+        LightSphere* lightSpheres = (LightSphere*)params.lights;
+        uint lightCount = min(params.lightCount, 64u);
+        for (uint li = 0; li < lightCount; li++)
+        {
+            float4 light = lightSpheres[li].positionRange;
+            if (light.w > 0.0 && length(light.xyz - center) <= radius + light.w)
+            {
+                if (li < 32u)
+                    lightMask.x |= 1u << li;
+                else
+                    lightMask.y |= 1u << (li - 32u);
+            }
+        }
+    }
+    // Count generic instanced objects once per actor (part draws multiply the instance count).
+    // The probe dispatch shares the counter, so only the main view contributes.
+    if (cameraVisible && params.shadowCulling != 0 && (actor.flags & 16u) != 0)
+        InterlockedAdd(diag->genericInstancesDrawn, max(actor.instanceCount, 1u));
     uint64_t base = (actor.flags & 1u) != 0 ? params.bucket1 : params.bucket0;
     uint* counter = (uint*)base;
     DrawCommand* commands = (DrawCommand*)(base + CommandOffset);
-    DrawData* draws = (DrawData*)(base + CommandOffset + (uint64_t)params.maxParts * 16);
+    DrawData* draws = (DrawData*)(base + CommandOffset + (uint64_t)params.maxParts * CommandStride);
 
-    for (uint partIndex = 0; partIndex < range.count; partIndex++)
+    uint forwardParts = cameraVisible ? range.count : 0u;
+    for (uint partIndex = 0; partIndex < forwardParts; partIndex++)
     {
         ScenePart part = push.parts[range.start + partIndex];
         if (part.indexCount == 0 || part.vertices == nullptr || part.indices == nullptr)
@@ -434,67 +561,61 @@ void main(uint3 threadId : SV_DispatchThreadID)
         InterlockedAdd(diag->instances, instanceCount);
 
         DrawCommand command;
-        command.vertexCount = part.indexCount;
+        command.indexCount = part.indexCount;
         command.instanceCount = instanceCount;
-        command.firstVertex = 0;
+        command.firstIndex = part.indexStart;
+        command.vertexOffset = 0;
         command.firstInstance = 0;
         commands[slot] = command;
 
-        draws[slot] = makeDrawData(actor, part, camera, params);
+        DrawData draw = makeDrawData(actor, part, camera, params);
+        draw.lightMaskLow = lightMask.x;
+        draw.lightMaskHigh = lightMask.y;
+        draws[slot] = draw;
     }
 
     // The reflection probe captures the full surrounding scene, not a shadow-caster list.
     if (params.shadowCulling == 0)
         return;
 
-    // Skinned actors are not shadow casters yet: the shadow range is LOD0, while the skinned
-    // vertex buffer matches the selected LOD.
-    if ((actor.flags & 8u) != 0)
-        return;
-
-    // Shadow casters are a separate LOD0 draw list: the forward pass may use a higher LOD, but the
-    // shadow map must keep a consistent silhouette at distance or shadows pop when crossing a LOD.
-    LodRange shadowRange = push.ranges[actor.rangeBase];
-    if (shadowRange.count == 0)
-        return;
-
-    uint64_t shadowBase = (actor.flags & 1u) != 0 ? params.bucket3 : params.bucket2;
-    uint* shadowCounter = (uint*)shadowBase;
-    DrawCommand* shadowCommands = (DrawCommand*)(shadowBase + CommandOffset);
-    DrawData* shadowDraws = (DrawData*)(shadowBase + CommandOffset + (uint64_t)params.maxParts * 16);
-
-    for (uint partIndex = 0; partIndex < shadowRange.count; partIndex++)
+    // Shadow casters: the two near cascades use LOD0 (stable close silhouettes); the two far cascades use
+    // the forward-selected LOD, so distant shadows match the drawn models and cost far fewer triangles.
+    // Each caster part gets a cascade mask; shadowMain drops draws outside the cascade being rendered.
+    uint cascadeMask = 0;
+    [unroll]
+    for (uint cascade = 0; cascade < 4; cascade++)
     {
-        ScenePart part = push.parts[shadowRange.start + partIndex];
-        if (part.indexCount == 0 || part.vertices == nullptr || part.indices == nullptr)
-            continue;
+        float4 rowX = params.cascadeX[cascade];
+        float4 rowY = params.cascadeY[cascade];
+        float x = dot(rowX.xyz, center) + rowX.w;
+        float y = dot(rowY.xyz, center) + rowY.w;
+        float rx = radius * length(rowX.xyz);
+        float ry = radius * length(rowY.xyz);
+        if (abs(x) <= 1.0 + rx && abs(y) <= 1.0 + ry)
+            cascadeMask |= 1u << cascade;
+    }
+    if (cascadeMask == 0)
+        return;
 
-        uint absolutePart = shadowRange.start + partIndex;
-        if (rejectPart(part, absolutePart, params.textureSlotBound, diag))
-            continue;
-        uint badKind = invalidDrawDataKind(actor, part);
-        if (badKind != 0)
-        {
-            InterlockedAdd(diag->invalidDrawData, 1u);
-            InterlockedMin(diag->firstInvalidDrawPart, absolutePart);
-            InterlockedMin(diag->firstInvalidDrawKind, badKind);
-            continue;
-        }
+    // Skinned actors (characters) cast from the LOD the skinning pass deformed (their vertex buffer only
+    // holds that LOD), in every cascade they overlap.
+    if ((actor.flags & 8u) != 0)
+    {
+        appendShadowCasters(actor, range, cascadeMask, camera, params, diag);
+        return;
+    }
 
-        uint slot;
-        InterlockedAdd(shadowCounter[0], 1, slot);
-        if (slot >= params.maxParts)
-            break;
-
-        uint instanceCount = max(actor.instanceCount, 1u);
-        DrawCommand command;
-        command.vertexCount = part.indexCount;
-        command.instanceCount = instanceCount;
-        command.firstVertex = 0;
-        command.firstInstance = 0;
-        shadowCommands[slot] = command;
-
-        DrawData draw = makeDrawData(actor, part, camera, params);
-        shadowDraws[slot] = draw;
+    uint nearMask = cascadeMask & 3u;
+    uint farMask = cascadeMask & 12u;
+    if (lod == 0)
+    {
+        appendShadowCasters(actor, push.ranges[actor.rangeBase], cascadeMask, camera, params, diag);
+    }
+    else
+    {
+        if (nearMask != 0)
+            appendShadowCasters(actor, push.ranges[actor.rangeBase], nearMask, camera, params, diag);
+        if (farMask != 0)
+            appendShadowCasters(actor, range, farMask, camera, params, diag);
     }
 }

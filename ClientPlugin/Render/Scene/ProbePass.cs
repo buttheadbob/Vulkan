@@ -23,6 +23,8 @@ internal sealed unsafe class ProbePass : IDisposable
     private readonly ModelPass modelPass;
     private readonly SkyboxPass skybox;
     private readonly BillboardPass billboards;
+
+    public AtmospherePass Atmosphere { get; set; }
     private readonly VoxelPass voxels;
     private readonly SceneTargets[] faces = new SceneTargets[6];
     private readonly GpuImage[] cubes = new GpuImage[2];
@@ -256,6 +258,7 @@ internal sealed unsafe class ProbePass : IDisposable
             allocation.Address);
         // Planets/asteroids are voxels, not MWM actors; include their coarse colour in reflections.
         voxels?.RecordProbe(commands, targets, probeCamera, allocation.Address);
+        Atmosphere?.Record(commands, probeCamera, allocation.Address, probe: true);
         // Thruster flames, particle glows and other billboards are not part of the opaque scene;
         // draw them into the probe too so glass and metal reflect the engine/emissive effects.
         billboards.RecordProbe(commands, targets, probeCamera, actors, allocation.Address, sharedData,

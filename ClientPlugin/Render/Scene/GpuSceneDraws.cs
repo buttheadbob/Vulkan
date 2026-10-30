@@ -51,7 +51,7 @@ internal struct GpuSceneActor
     public ulong SkinnedVertices; // deformed vertex buffer, when Flags has Skinned
     public uint InstanceStart;
     public uint InstanceCount;
-    public uint Flags;           // 1: NoBackFaceCulling, 2: DrawOutsideViewDistance, 4: Visible, 8: Skinned
+    public uint Flags;           // 1: NoBackFaceCulling, 2: DrawOutsideViewDistance, 4: Visible, 8: Skinned, 16: GenericInstances
     public uint RangeBase;       // index into the persistent LOD range buffer
     public uint LodStateIndex;   // index into the persistent LOD state buffer
     public uint LodCount;
@@ -62,6 +62,7 @@ internal struct GpuSceneActor
     public const uint DrawOutsideViewDistance = 1u << 1;
     public const uint Visible = 1u << 2;
     public const uint Skinned = 1u << 3;
+    public const uint GenericInstances = 1u << 4;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -86,6 +87,18 @@ internal struct CullParams
     public Vector4 SkinnedOffset;   // main-camera-relative -> probe-camera-relative for skinned draws
     public uint DrawAll;
     public uint ShadowCulling;      // 1: append LOD0 shadow casters, 0: probe
+    public Vector4 CascadeX0;
+    public Vector4 CascadeX1;
+    public Vector4 CascadeX2;
+    public Vector4 CascadeX3;
+    public Vector4 CascadeY0;
+    public Vector4 CascadeY1;
+    public Vector4 CascadeY2;
+    public Vector4 CascadeY3;
+    public ulong Lights;      // GpuLight array of the frame (camera-relative), for per-draw light masks
+    public uint LightCount;
+    public uint LightPad;
+    public ulong CascadeLists; // per-cascade shadow command lists (0: shadows use the cascade mask only)
 }
 
 // Must match Shaders/Scene/Culling.slang and Scene/Model.slang (184 bytes)
@@ -134,11 +147,22 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
 {
     public const int CommandOffset = 64;
     public const int DrawStride = 184;
+    // VkDrawIndexedIndirectCommand: buckets are drawn indexed from the shared model index pool.
+    public const int CommandStride = 20;
+
+    // Frame light list (address, count) used for the per-draw light masks of every dispatch.
+    public ulong FrameLights { get; set; }
+
+    public uint FrameLightCount { get; set; }
     private const int InitialCapacity = 8192;
 
     private readonly GpuContext context;
     private readonly GpuBuffer[,] bucketBuffers = new GpuBuffer[FrameLoop.FramesInFlight, 6];
     private readonly GpuBuffer[] diagnosticsBuffers = new GpuBuffer[FrameLoop.FramesInFlight];
+    // Per-cascade shadow lists: [8 counters, 64 B][8 regions x capacity x 20 B]; region = kind * 4 + cascade
+    // (kind 0: back-face culled, 1: no culling). firstInstance carries the shadow draw-data index.
+    private readonly GpuBuffer[] cascadeListBuffers = new GpuBuffer[FrameLoop.FramesInFlight];
+    private readonly bool cascadeListsSupported;
     private readonly int[] capacities = new int[FrameLoop.FramesInFlight];
     private readonly VkPipeline pipeline;
     private int slot;
@@ -149,6 +173,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
     {
         this.context = context;
         pipeline = BuildPipeline(context);
+        cascadeListsSupported = context.Device.Caps.DrawIndirectFirstInstance;
         for (var i = 0; i < diagnosticsBuffers.Length; i++)
             diagnosticsBuffers[i] = GpuBuffer.Create(context, (ulong)sizeof(GpuDiagnosticsCounters),
                 VkBufferUsageFlags.StorageBuffer, hostVisible: true);
@@ -198,7 +223,18 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         EnsureCapacity(maxDraws);
         for (var bucket = 0; bucket < 4; bucket++)
             *(uint*)bucketBuffers[slot, bucket].Mapped = 0;
+        if (cascadeListBuffers[slot] != null)
+            new Span<uint>((void*)cascadeListBuffers[slot].Mapped, 8).Clear();
     }
+
+    public bool CascadeListsEnabled => cascadeListsSupported && cascadeListBuffers[slot] != null;
+
+    public VkBuffer CascadeListBuffer => cascadeListBuffers[slot].Handle;
+
+    public ulong CascadeListCommandOffset(int kind, int cascade) =>
+        64ul + (ulong)(kind * 4 + cascade) * (ulong)capacities[slot] * CommandStride;
+
+    public static ulong CascadeListCountOffset(int kind, int cascade) => (ulong)(kind * 4 + cascade) * sizeof(uint);
 
     // The culling shader derives its planes from these columns, replacing the old CPU Frustum.
     private static void GetViewProjectionColumns(Matrix matrix,
@@ -238,7 +274,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             return;
 
         var newCapacity = Math.Max(Math.Max(needed, InitialCapacity), capacity * 2);
-        var bucketSize = (ulong)(CommandOffset + newCapacity * 16 + newCapacity * DrawStride);
+        var bucketSize = (ulong)(CommandOffset + newCapacity * CommandStride + newCapacity * DrawStride);
         for (var bucket = 0; bucket < 6; bucket++)
         {
             bucketBuffers[slot, bucket]?.Dispose();
@@ -248,12 +284,21 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             *(uint*)bucketBuffers[slot, bucket].Mapped = 0;
         }
 
+        if (cascadeListsSupported)
+        {
+            cascadeListBuffers[slot]?.Dispose();
+            cascadeListBuffers[slot] = GpuBuffer.Create(context, 64ul + 8ul * (ulong)newCapacity * CommandStride,
+                VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.IndirectBuffer, hostVisible: true);
+            cascadeListBuffers[slot].DebugName = "shadow cascade lists";
+            new Span<uint>((void*)cascadeListBuffers[slot].Mapped, 8).Clear();
+        }
+
         capacities[slot] = newCapacity;
     }
 
     public void Dispatch(VkCommandBuffer commands, Matrix cullingViewProjection, Vector3D cameraPosition,
         float lodCoefficient, ulong actors, uint actorCount, ulong parts, ulong ranges, ulong lodStates,
-        MyNewLoddingSettings lodding, uint textureSlotBound)
+        MyNewLoddingSettings lodding, uint textureSlotBound, Matrix[] cascades = null)
     {
         if (actorCount == 0)
             return;
@@ -263,7 +308,9 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         {
             srcStageMask = VkPipelineStageFlags2.Host,
             srcAccessMask = VkAccessFlags2.HostWrite,
-            dstStageMask = VkPipelineStageFlags2.ComputeShader,
+            // The culling dispatch reads the actor/cull data; the vertex stage reads the compacted
+            // per-view instance list written into the same transient buffer.
+            dstStageMask = VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.VertexShader,
             dstAccessMask = VkAccessFlags2.ShaderRead | VkAccessFlags2.ShaderWrite,
         };
         var hostDependency = new VkDependencyInfo
@@ -298,7 +345,20 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             SkinnedOffset = Vector4.Zero,
             DrawAll = 0,
             ShadowCulling = 1u,
+            Lights = FrameLights,
+            LightCount = FrameLightCount,
+            CascadeLists = CascadeListsEnabled ? cascadeListBuffers[slot].DeviceAddress : 0,
         };
+        if (cascades is { Length: >= 4 })
+        {
+            // Transposed x/y rows of each camera-relative cascade view-projection (ortho, w = 1).
+            static Vector4 X(Matrix m) => new(m.M11, m.M21, m.M31, m.M41);
+            static Vector4 Y(Matrix m) => new(m.M12, m.M22, m.M32, m.M42);
+            parameters.CascadeX0 = X(cascades[0]); parameters.CascadeY0 = Y(cascades[0]);
+            parameters.CascadeX1 = X(cascades[1]); parameters.CascadeY1 = Y(cascades[1]);
+            parameters.CascadeX2 = X(cascades[2]); parameters.CascadeY2 = Y(cascades[2]);
+            parameters.CascadeX3 = X(cascades[3]); parameters.CascadeY3 = Y(cascades[3]);
+        }
         var paramsAllocation = context.Transient.Allocate<CullParams>();
         paramsAllocation.As<CullParams>() = parameters;
 
@@ -384,6 +444,8 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             SkinnedOffset = new Vector4(skinnedOffset, 0),
             DrawAll = 0,
             ShadowCulling = 0,
+            Lights = FrameLights,
+            LightCount = FrameLightCount,
         };
         var paramsAllocation = context.Transient.Allocate<CullParams>();
         paramsAllocation.As<CullParams>() = parameters;
@@ -429,7 +491,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
 
             var mapped = buffer.Mapped;
             var count = *(uint*)mapped;
-            var draws = (GpuDrawData*)(mapped + CommandOffset + (ulong)capacity * 16);
+            var draws = (GpuDrawData*)(mapped + CommandOffset + (ulong)capacity * CommandStride);
             var limit = Math.Min(count, (uint)capacity);
             var bad = 0;
             var reported = 0;
@@ -466,7 +528,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
     public VkBuffer BucketBuffer(int bucket) => bucketBuffers[slot, bucket].Handle;
 
     public ulong DrawDataAddress(int bucket) =>
-        bucketBuffers[slot, bucket].DeviceAddress + (ulong)(CommandOffset + capacities[slot] * 16);
+        bucketBuffers[slot, bucket].DeviceAddress + (ulong)(CommandOffset + capacities[slot] * CommandStride);
 
     public uint MaxParts => (uint)capacities[slot];
 
@@ -480,5 +542,8 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             buffer?.Dispose();
         foreach (var buffer in diagnosticsBuffers)
             buffer?.Dispose();
+        foreach (var buffer in cascadeListBuffers)
+            buffer?.Dispose();
+
     }
 }
