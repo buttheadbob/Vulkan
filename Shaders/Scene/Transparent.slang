@@ -3,6 +3,10 @@
 
 import Common.Bindless;
 import Common.Environment;
+import Common.Oit;
+#if defined(RAY_TRACING)
+import Common.RtReflect;
+#endif
 
 // Must match ClientPlugin/Render/Scene/ModelPass.cs (std430, 96 bytes)
 struct DrawTransparentMaterial
@@ -36,6 +40,22 @@ struct CubeInstance
     float4 colorMaskHsv;
 };
 
+// GPU-driven transparent draws (Scene/Culling.slang TransparentDraw, 96 bytes), indexed by SV_DrawIndex.
+struct TransparentDraw
+{
+    float4 world0;       // camera-relative world rows
+    float4 world1;
+    float4 world2;
+    DrawTransparentMaterial* material;
+    ModelVertex* vertices;
+    CubeInstance* instances;
+    uint* instanceIndices; // compacted visible blocks (per-block occlusion), null = all instances
+    uint instanceStart;
+    uint instanceCount;
+    uint pad0;
+    uint pad1;
+};
+
 // Must match ClientPlugin/Render/Scene/ModelPass.cs
 struct PushConstants
 {
@@ -48,6 +68,8 @@ struct PushConstants
     ModelVertex* vertices;
     CubeInstance* instances;
     uint instanceStart;
+    uint pad;
+    TransparentDraw* draws; // GPU-driven path (vkCmdDrawIndexedIndirectCount); null = the direct per-draw fields
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
@@ -79,18 +101,47 @@ struct VertexOutput
     float2 uv : TEXCOORD0;
     float3 normal : TEXCOORD1;
     float3 worldPosition : TEXCOORD2;
+    nointerpolation uint drawIndex : TEXCOORD3;
 };
 
-[shader("vertex")]
-VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
+// This draw's material: the indirect record's, or the push constant's on the direct path.
+DrawTransparentMaterial* drawMaterial(uint drawIndex)
 {
-    ModelVertex vertex = push.vertices[vertexId];
+    return push.draws != nullptr ? push.draws[drawIndex].material : push.material;
+}
+
+[shader("vertex")]
+VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+    uint drawIndex : SV_DrawIndex)
+{
+    float4 world0 = push.world0;
+    float4 world1 = push.world1;
+    float4 world2 = push.world2;
+    ModelVertex* vertices = push.vertices;
+    CubeInstance* instances = push.instances;
+    uint instanceStart = push.instanceStart;
+    DrawTransparentMaterial* materialPointer = push.material;
+    if (push.draws != nullptr)
+    {
+        TransparentDraw draw = push.draws[drawIndex];
+        world0 = draw.world0;
+        world1 = draw.world1;
+        world2 = draw.world2;
+        vertices = draw.vertices;
+        instances = draw.instances;
+        instanceStart = draw.instanceStart;
+        materialPointer = draw.material;
+        if (draw.instanceIndices != nullptr)
+            instanceId = draw.instanceIndices[instanceId];
+    }
+
+    ModelVertex vertex = vertices[vertexId];
     float4 position = vertex.position;
     float3 normal = unpackNormal(vertex.normal);
 
-    if ((push.material.flags & 2u) != 0)
+    if ((materialPointer.flags & 2u) != 0 && instances != nullptr)
     {
-        CubeInstance instance = push.instances[push.instanceStart + instanceId];
+        CubeInstance instance = instances[instanceStart + instanceId];
         float4 packed = instance.translationAndRot;
         int dir = (int)packed.w;
         float3 forward = PACKED_DIR[dir / 6];
@@ -104,9 +155,9 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
         normal = mul(normal, float3x3(right, up, -forward));
     }
 
-    float4 worldPosition = float4(dot(position, push.world0),
-                                  dot(position, push.world1),
-                                  dot(position, push.world2),
+    float4 worldPosition = float4(dot(position, world0),
+                                  dot(position, world1),
+                                  dot(position, world2),
                                   1.0);
     float4 clip = float4(dot(worldPosition, push.frame.viewProj0),
                          dot(worldPosition, push.frame.viewProj1),
@@ -116,13 +167,14 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     // world0..2 are the columns of the row-vector world matrix (positions use dot(p, worldN)), so the
     // matching direction transform is mul(v, transpose(rows)); without the transpose, normals and
     // tangents got the inverse rotation on every non-axis-aligned grid.
-    float3x3 worldRotation = transpose(float3x3(push.world0.xyz, push.world1.xyz, push.world2.xyz));
+    float3x3 worldRotation = transpose(float3x3(world0.xyz, world1.xyz, world2.xyz));
 
     VertexOutput output;
     output.position = clip;
     output.uv = vertex.texcoord;
     output.normal = normalize(mul(normal, worldRotation));
     output.worldPosition = worldPosition.xyz;
+    output.drawIndex = drawIndex;
     return output;
 }
 
@@ -145,7 +197,10 @@ float3 reconstructScenePosition(float2 uv, float depth, FrameConstants frame)
 float3 glassScreenSpaceReflection(float2 uv, float3 position, float3 normal, float gloss, FrameConstants frame, out float hit)
 {
     hit = 0.0;
-    if (frame.sceneColor == 0 || frame.sceneDepth == 0 || gloss < 0.1)
+    // Stock Glass/Pixel.hlsl reflects only the environment probe (AmbientSpecular); the screen-space hit follows the
+    // optional SSR setting (post.z < 0 = off) like the opaque surfaces. Always on, it reflected nearby emissive
+    // strips into ship windows with ragged screen-edge artifacts where vanilla's glass stays dark.
+    if (renderSettings[0].post.z < 0.0 || frame.sceneColor == 0 || frame.sceneDepth == 0 || gloss < 0.1)
         return 0.0;
 
     float depth = sampleTexture(frame.sceneDepth, SamplerSlot.PointClamp, uv).r;
@@ -199,7 +254,7 @@ float3 glassScreenSpaceReflection(float2 uv, float3 position, float3 normal, flo
 [shader("fragment")]
 FragmentOutput fragmentMain(VertexOutput input)
 {
-    DrawTransparentMaterial material = *push.material;
+    DrawTransparentMaterial material = *drawMaterial(input.drawIndex);
     FrameConstants frame = *push.frame;
 
     float4 texel = sampleTexture(material.colorTexture, SamplerSlot.LinearWrap, input.uv);
@@ -212,7 +267,8 @@ FragmentOutput fragmentMain(VertexOutput input)
     float3 toCamera = normalize(-input.worldPosition);
     // Glass is often two-sided. Force the shading/reflection normal to face the camera; otherwise
     // back-facing panels reflect the hemisphere behind them (the ship interior instead of the scene).
-    if (dot(n, toCamera) < 0.0)
+    bool backFace = dot(n, toCamera) < 0.0;
+    if (backFace)
         n = -n;
     float nv = saturate(dot(n, toCamera));
 
@@ -233,8 +289,33 @@ FragmentOutput fragmentMain(VertexOutput input)
     float hit;
     float3 ssr = glassScreenSpaceReflection(input.uv, input.worldPosition, n, gloss, frame, hit);
     reflection = lerp(reflection, ssr, hit);
+#if defined(RAY_TRACING)
+    // Ray-traced reflections setting on (rtReflections != 0): glass reflects the real scene (terrain, grids, trees
+    // off screen) instead of the probe. Glass is not in the TLAS, so the ray cannot hit its own pane.
+    // Front faces only: two-sided panes draw the same surface twice (back face flipped toward the camera), and OIT
+    // adds every layer, so tracing both would double the reflection of one physical surface.
+    bool rtTraced = frame.rtReflections != 0u && frame.tlas != 0 && gloss >= 0.5;
+    bool rtFront = !backFace;
+    float3 rtReflection = 0.0;
+    if (rtTraced && rtFront)
+    {
+        float3 origin = input.worldPosition + n * (0.02 + length(input.worldPosition) * 2e-4);
+        rtReflection = traceReflection(push.frame, origin, reflectionDirection, false);
+    }
+#endif
     reflection *= fresnel + material.params.x;
     reflection *= 0.5;
+#if defined(RAY_TRACING)
+    // The traced reflection is the real scene at full brightness, so the stock weight (tuned for the dim probe; at
+    // reflectivity ~0.5 it makes panes mirrors) is replaced by window glass Fresnel: Schlick with F0 = 0.04 (n = 1.5),
+    // ~4% head-on rising to a mirror only at grazing angles.
+    if (rtTraced)
+    {
+        float g = 1.0 - nv;
+        float g2 = g * g;
+        reflection = rtFront ? rtReflection * (0.04 + 0.96 * g2 * g2 * g) : 0.0;
+    }
+#endif
 
     float3 baseColor = material.color.rgb * texel.rgb;
     float3 toSun = -normalize(frame.sunDirection.xyz);
@@ -247,6 +328,27 @@ FragmentOutput fragmentMain(VertexOutput input)
     float3 direct = baseColor * sunColor * nol * material.lightMultiplier.rgb;
 
     float3 color = ambient + direct + material.colorAdd.rgb + reflection;
+#if defined(RAY_TRACING)
+    // Debug view 34 (VULKAN_DEBUG_VIEW=34): glass reflection weight as grey (r: Schlick weight of the traced
+    // reflection, g: n.v, b: 1 on traced front faces) for checking pane reflection strength.
+    // Debug view 35: the raw traced reflection radiance (unweighted), to compare with the scene it reflects.
+    if ((int)frame.colorizeHsv.w == 35)
+    {
+        FragmentOutput debug;
+        debug.accum = float4(rtReflection, 1.0);
+        debug.reveal = 1.0;
+        return debug;
+    }
+    if ((int)frame.colorizeHsv.w == 34)
+    {
+        float g = 1.0 - nv;
+        color = float3(0.04 + 0.96 * g * g * g * g * g, nv, rtTraced && rtFront ? 1.0 : 0.0);
+        FragmentOutput debug;
+        debug.accum = float4(color, 1.0);
+        debug.reveal = 1.0; // the revealage output is the layer alpha (opaque)
+        return debug;
+    }
+#endif
 
     // Stock adds ColorAdd (including its alpha) and the reflection alpha to transparency.
     float reflectionAlpha = 0.1 * (fresnel + material.params.x) * 0.5;
@@ -255,7 +357,8 @@ FragmentOutput fragmentMain(VertexOutput input)
     // Weighted-blended OIT (McGuire): close/far layers get a bounded weight; the resolve pass
     // reconstructs the average color and coverage. No per-frame sort.
     float distanceToCamera = length(input.worldPosition);
-    float weight = alpha * clamp(0.03 / (1e-5 + pow(distanceToCamera / 200.0, 4.0)), 0.01, 3000.0);
+    // Stock weighting (Common/Oit.slang), shared with billboards, particles and glass decals.
+    float weight = oitWeight(alpha, distanceToCamera, 1.0);
 
     FragmentOutput output;
     output.accum = float4(color * weight, alpha * weight);

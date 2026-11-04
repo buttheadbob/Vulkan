@@ -1,11 +1,12 @@
-// Stock-style billboard/streak rendering for GPU particles. Lighting, shadows, soft depth fade
-// and OIT from the stock Render.hlsl are omitted; weather particle colors/intensities come from
-// the stock emitter data and particle texture atlas. Alpha blending over the opaque scene with a
-// read-only depth test gives the stock rain/snow/cloud look without the D3D-only paths.
+// Stock-style billboard/streak rendering for GPU particles (stock GPUParticles/Render.hlsl): emitter colour keys,
+// hue variation, lighting flags, soft depth fade and the stock particle atlas. fragmentOit writes the stock weighted
+// OIT targets (default, composited with glass); fragmentMain is the older premultiplied blend over the opaque scene
+// (VULKAN_PARTICLE_BLEND=1, for comparisons).
 
 import Common.Bindless;
 import Common.Environment;
 import Common.Particles;
+import Common.Oit;
 
 struct PushConstants
 {
@@ -21,7 +22,26 @@ struct VertexOutput
     float4 color : COLOR0;
     float2 fades : TEXCOORD1; // x: soft distance scale, y: camera fade radius
     float fogDistance : TEXCOORD2;
+    float oitWeight : TEXCOORD3; // emitter OITWeightFactor (stock Extras.x)
 };
+
+
+// Hue in [0, 1], saturation and value; standard branchless conversions.
+float3 RgbToHsv(float3 rgb)
+{
+    float4 k = float4(0.0, -1.0 / 3.0, 2.0 / 3.0, -1.0);
+    float4 p = rgb.g < rgb.b ? float4(rgb.b, rgb.g, k.w, k.z) : float4(rgb.g, rgb.b, k.x, k.y);
+    float4 q = rgb.r < p.x ? float4(p.x, p.y, p.w, rgb.r) : float4(rgb.r, p.y, p.z, p.x);
+    float d = q.x - min(q.w, q.y);
+    const float e = 1.0e-10;
+    return float3(abs(q.z + (q.w - q.y) / (6.0 * d + e)), d / (q.x + e), q.x);
+}
+
+float3 HsvToRgb(float3 hsv)
+{
+    float3 p = abs(frac(hsv.xxx + float3(1.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0);
+    return hsv.z * lerp(float3(1.0, 1.0, 1.0), saturate(p - 1.0), hsv.y);
+}
 
 [shader("vertex")]
 VertexOutput vertexMain(uint vertexId : SV_VertexID)
@@ -108,6 +128,15 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID)
     int colorKeyIndex;
     float colorKeyFactor = Interpolate(lifetimeFactor, emitter.ColorKeys, colorKeyIndex);
     float4 color = lerp(emitter.Colors[colorKeyIndex], emitter.Colors[colorKeyIndex + 1], colorKeyFactor);
+    // Stock per-particle hue variation (Render.hlsl): HueVar is clamped to [0, 1] on the CPU and shifts the
+    // un-premultiplied hue by HueVar * variation (variation in [-1, 1]), saturated. This is what turns the red
+    // Streaks/Flares of Explosion_Firework_Rainbow into a rainbow.
+    if (color.a > 0.0 && emitter.HueVar > 0.0)
+    {
+        float3 hsv = RgbToHsv(color.rgb / color.a);
+        hsv.x = saturate(hsv.x + emitter.HueVar * variation);
+        color.rgb = HsvToRgb(hsv) * color.a;
+    }
 
     int intensityKeyIndex;
     float intensityKeyFactor = Interpolate(lifetimeFactor, emitter.IntensityKeys, intensityKeyIndex);
@@ -153,6 +182,7 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID)
     output.color = float4(color.rgb * (intensity * litColor + emissivity), color.a);
     output.fades = float2(emitter.SoftParticleDistanceScale, emitter.CameraSoftRadius);
     output.fogDistance = length(pa.Position);
+    output.oitWeight = emitter.OITWeightFactor;
     return output;
 }
 
@@ -181,11 +211,62 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
         float particleEye = state.nearPlane / max(particleDepth, 1e-8);
         float soft = saturate((sceneEye - particleEye) / max(input.fades.x * 0.3, 1e-3));
         float cameraFade = saturate(particleEye - input.fades.y);
-        color.a *= soft * cameraFade;
+        color *= soft * cameraFade; // premultiplied: fade colour and coverage together
     }
 
-    color.rgb = applyFog(*state.frameConstants, color.rgb, input.fogDistance, state.frameConstants->fogParams.y);
-    if (color.a < 0.003)
+    // Premultiplied fog: lerp(rgb, fogColour * alpha, amount), so additive particles (alpha 0) fade out too.
+    float fog = fogAmount(*state.frameConstants, input.fogDistance, state.frameConstants->fogParams.y);
+    color.rgb = lerp(color.rgb, state.frameConstants->fogColor.rgb * color.a, fog);
+    if (all(color < 0.0005))
         discard;
     return color;
+}
+
+struct OitOutput
+{
+    float4 accum : SV_Target0;  // premultiplied colour/alpha x weight, additive
+    float reveal : SV_Target1;  // alpha; the reveal target blends dst *= (1 - src)
+};
+
+// Stock path (GPUParticles/Render.hlsl + OIT/Globals.hlsli WeightedOITCendos): particles are composited with the
+// glass in the weighted-blended OIT targets, so sparks in front of a window stay in front of it. Like stock, fully
+// transparent (alpha 0) particle colours are clipped and overlapping particles resolve to their weighted average.
+[shader("fragment")]
+OitOutput fragmentOit(VertexOutput input)
+{
+    ParticleState state = *push.state;
+    uint textureIndex = uint(input.texCoord.z) & 0xffu;
+    uint slot = state.textureSlots[textureIndex];
+    float4 sample = sampleTexture(slot, SamplerSlot.LinearClamp, input.texCoord.xy);
+    float4 color = sample * input.color;
+
+    float particleEye = input.fogDistance;
+    if (state.nearPlane > 0.0)
+    {
+        // Soft particles + camera fade against the resolved reverse-Z scene depth (stock CalcSoftParticle).
+        float2 screenUv = input.position.xy / max(state.resolution, float2(1.0, 1.0));
+        float sceneDepth = sampleTexture(state.depthTexture, SamplerSlot.PointClamp, screenUv).r;
+        float particleDepth = input.position.z;
+        if (sceneDepth > particleDepth + 1e-6)
+            discard;
+        float sceneEye = state.nearPlane / max(sceneDepth, 1e-8);
+        particleEye = state.nearPlane / max(particleDepth, 1e-8);
+        float soft = saturate((sceneEye - particleEye) / max(input.fades.x * 0.3, 1e-3));
+        float cameraFade = saturate(particleEye - input.fades.y);
+        color *= soft * cameraFade;
+    }
+
+    if (color.a < 0.0001)
+        discard;
+    if (color.a > 0.001)
+        color.rgb = applyFog(*state.frameConstants, color.rgb / color.a, input.fogDistance,
+                             state.frameConstants->fogParams.y) * color.a;
+
+    // Stock weight: nearer and more opaque particles dominate; linearZ is the (negative) view depth.
+    float weight = oitWeight(color.a, particleEye, input.oitWeight);
+
+    OitOutput output;
+    output.accum = color * weight;
+    output.reveal = color.a;
+    return output;
 }

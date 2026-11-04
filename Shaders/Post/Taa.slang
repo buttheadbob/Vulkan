@@ -1,0 +1,207 @@
+// Temporal anti-aliasing resolve. Runs at output resolution on the tonemapped composite (decoded to linear by the
+// sRGB view), accumulating into an RGBA16F history:
+// - motion: models write their own NDC motion into the velocity target; everything else (terrain, sky, grass,
+//   atmosphere) is reprojected from the scene depth and the camera (static-world assumption);
+// - history: Catmull-Rom (5-tap bilinear approximation) sampled at the reprojected position;
+// - rejection: the history is clipped towards the 3x3 neighbourhood's mean in YCoCg (variance clipping), and
+//   dropped when the reprojected position leaves the screen or the history is invalid;
+// - blend: 1/10 of the current frame with luminance weighting (less flicker on bright edges).
+// Temporal upscaling (inputSize < outputSize): the composite is at the scene resolution. Each output pixel
+// reconstructs the current frame from the 3x3 jittered scene samples around it (Gaussian ~ Blackman-Harris), takes
+// the neighbourhood statistics from the same samples, and weights the current frame by how close the nearest
+// sample lies to the output pixel centre, so detail accumulates over the jitter sequence.
+
+import Common.Bindless;
+import Common.Environment;
+
+struct PushConstants
+{
+    FrameConstants* frame;
+    uint currentTexture;   // tonemapped composite (sRGB view: samples are linear)
+    uint historyTexture;   // previous TAA output (linear RGBA16F)
+    uint velocityTexture;  // NDC motion (current - previous); x < -50 = unset
+    uint depthTexture;     // resolved reverse-Z scene depth
+    float2 outputSize;
+    float2 inputSize;      // composite (scene) resolution; equals outputSize without upscaling
+    uint historyValid;
+    float currentWeight;
+    uint debugMode;        // VULKAN_TAA_DEBUG=1: motion view (red = model motion, green = depth reprojection)
+};
+
+[[vk::push_constant]] ConstantBuffer<PushConstants> push;
+
+struct VertexOutput
+{
+    float4 position : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+
+[shader("vertex")]
+VertexOutput vertexMain(uint vertexId : SV_VertexID)
+{
+    VertexOutput output;
+    float2 uv = float2((vertexId << 1) & 2, vertexId & 2);
+    output.uv = uv;
+    output.position = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+    return output;
+}
+
+float3 rgbToYCoCg(float3 c)
+{
+    return float3(0.25 * c.r + 0.5 * c.g + 0.25 * c.b, 0.5 * c.r - 0.5 * c.b, -0.25 * c.r + 0.5 * c.g - 0.25 * c.b);
+}
+
+float3 yCoCgToRgb(float3 c)
+{
+    return float3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z);
+}
+
+// Catmull-Rom history sample with 5 bilinear taps (corners dropped).
+float3 sampleHistory(float2 uv)
+{
+    float2 texSize = push.outputSize;
+    float2 position = uv * texSize;
+    float2 center = floor(position - 0.5) + 0.5;
+    float2 f = position - center;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+    float2 w0 = -0.5 * f3 + f2 - 0.5 * f;
+    float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w2 = -1.5 * f3 + 2.0 * f2 + 0.5 * f;
+    float2 w3 = 0.5 * f3 - 0.5 * f2;
+    float2 w12 = w1 + w2;
+    float2 tc0 = (center - 1.0) / texSize;
+    float2 tc3 = (center + 2.0) / texSize;
+    float2 tc12 = (center + w2 / w12) / texSize;
+
+    float3 result = 0.0;
+    result += sampleTextureLevel(push.historyTexture, SamplerSlot.LinearClamp, float2(tc12.x, tc0.y), 0.0).rgb * (w12.x * w0.y);
+    result += sampleTextureLevel(push.historyTexture, SamplerSlot.LinearClamp, float2(tc0.x, tc12.y), 0.0).rgb * (w0.x * w12.y);
+    result += sampleTextureLevel(push.historyTexture, SamplerSlot.LinearClamp, float2(tc12.x, tc12.y), 0.0).rgb * (w12.x * w12.y);
+    result += sampleTextureLevel(push.historyTexture, SamplerSlot.LinearClamp, float2(tc3.x, tc12.y), 0.0).rgb * (w3.x * w12.y);
+    result += sampleTextureLevel(push.historyTexture, SamplerSlot.LinearClamp, float2(tc12.x, tc3.y), 0.0).rgb * (w12.x * w3.y);
+    float weight = w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y;
+    return max(result / max(weight, 1e-4), 0.0);
+}
+
+// NDC motion of the scene point under this pixel: the model's own motion if it wrote one, otherwise the camera
+// reprojection of the depth (homogeneous, so sky pixels at infinite depth reproject by rotation only).
+float2 motionAt(FrameConstants frame, float2 uv)
+{
+    float2 motion = sampleTextureLevel(push.velocityTexture, SamplerSlot.PointClamp, uv, 0.0).xy;
+    if (motion.x > -50.0)
+        return motion;
+
+    float depth = sampleTextureLevel(push.depthTexture, SamplerSlot.PointClamp, uv, 0.0).r;
+    float4 clip = float4(uv * 2.0 - 1.0, depth, 1.0);
+    float4 world = float4(dot(clip, frame.invViewProj0), dot(clip, frame.invViewProj1),
+                          dot(clip, frame.invViewProj2), dot(clip, frame.invViewProj3));
+    float4 previousPosition = float4(world.xyz + frame.cameraDelta.xyz * world.w, world.w);
+    float4 previousClip = float4(dot(previousPosition, frame.prevViewProj0), dot(previousPosition, frame.prevViewProj1),
+                                 dot(previousPosition, frame.prevViewProj2), dot(previousPosition, frame.prevViewProj3));
+    float2 currentNdc = clip.xy - frame.jitter.xy;
+    float2 previousNdc = previousClip.xy / (abs(previousClip.w) > 1e-6 ? previousClip.w : 1e-6);
+    return currentNdc - previousNdc;
+}
+
+[shader("fragment")]
+float4 fragmentMain(VertexOutput input) : SV_Target0
+{
+    FrameConstants frame = *push.frame;
+    int2 pixel = int2(input.position.xy);
+    if (push.debugMode == 1)
+    {
+        float2 written = sampleTextureLevel(push.velocityTexture, SamplerSlot.PointClamp, input.uv, 0.0).xy;
+        float pixels = length(motionAt(frame, input.uv) * 0.5 * push.outputSize);
+        float level = saturate(pixels / 64.0);
+        return written.x > -50.0 ? float4(level, 0.1, 0.0, 1.0) : float4(0.0, level, 0.1, 1.0);
+    }
+    float3 current;
+    float3 mean = 0.0;
+    float3 meanSq = 0.0;
+    float confidence = 1.0;
+    bool upscale = any(push.inputSize != push.outputSize);
+    if (!upscale)
+    {
+        current = textures[NonUniformResourceIndex(push.currentTexture)].Load(int3(pixel, 0)).rgb;
+        if (push.historyValid == 0)
+            return float4(current, 1.0);
+
+        // Neighbourhood statistics in YCoCg.
+        int2 size = int2(push.outputSize);
+        [unroll]
+        for (int y = -1; y <= 1; y++)
+        {
+            [unroll]
+            for (int x = -1; x <= 1; x++)
+            {
+                int2 p = clamp(pixel + int2(x, y), int2(0, 0), size - 1);
+                float3 c = rgbToYCoCg(textures[NonUniformResourceIndex(push.currentTexture)].Load(int3(p, 0)).rgb);
+                mean += c;
+                meanSq += c * c;
+            }
+        }
+    }
+    else
+    {
+        // Output pixel centre in the jittered scene pixel grid (geometry moved by +jitter in NDC).
+        float2 scenePosition = input.uv * push.inputSize + frame.jitter.xy * 0.5 * push.inputSize;
+        int2 nearest = int2(floor(scenePosition));
+        int2 size = int2(push.inputSize);
+        float2 outputPerScene = push.outputSize / push.inputSize;
+        float3 sum = 0.0;
+        float weightSum = 0.0;
+        float nearestDistance = 1e9;
+        [unroll]
+        for (int y = -1; y <= 1; y++)
+        {
+            [unroll]
+            for (int x = -1; x <= 1; x++)
+            {
+                int2 p = clamp(nearest + int2(x, y), int2(0, 0), size - 1);
+                float3 c = textures[NonUniformResourceIndex(push.currentTexture)].Load(int3(p, 0)).rgb;
+                float2 offset = (float2(nearest + int2(x, y)) + 0.5) - scenePosition;
+                float distanceSq = dot(offset, offset);
+                float weight = exp(-2.29 * distanceSq);
+                sum += c * weight;
+                weightSum += weight;
+                float3 ycocg = rgbToYCoCg(c);
+                mean += ycocg;
+                meanSq += ycocg * ycocg;
+                // Distance in output pixels: a sample on the output pixel centre gives full confidence.
+                nearestDistance = min(nearestDistance, dot(offset * outputPerScene, offset * outputPerScene));
+            }
+        }
+        current = sum / max(weightSum, 1e-4);
+        confidence = exp(-2.29 * nearestDistance);
+        if (push.historyValid == 0)
+            return float4(current, 1.0);
+    }
+    mean /= 9.0;
+    float3 sigma = sqrt(max(meanSq / 9.0 - mean * mean, 0.0));
+
+    float2 uv = input.uv;
+    float2 motion = motionAt(frame, uv);
+    float2 historyUv = uv - motion * 0.5;
+    if (any(historyUv < 0.0) || any(historyUv > 1.0))
+        return float4(current, 1.0);
+
+    // Variance clipping: pull the history towards the mean until it lies inside the neighbourhood box.
+    float3 history = rgbToYCoCg(sampleHistory(historyUv));
+    float3 extent = sigma * 1.25 + 1e-4;
+    float3 offset = history - mean;
+    float3 units = abs(offset / extent);
+    float maxUnit = max(units.x, max(units.y, units.z));
+    if (maxUnit > 1.0)
+        history = mean + offset / maxUnit;
+    float3 currentYCoCg = rgbToYCoCg(current);
+
+    // Luminance-weighted blend (Karis): bright, unstable samples count less.
+    // Upscaling: a sample far from this output pixel contributes little (floor keeps disocclusions converging).
+    float currentWeight = push.currentWeight * (upscale ? max(confidence, 0.15) : 1.0);
+    float historyWeight = 1.0 - currentWeight;
+    currentWeight /= 1.0 + currentYCoCg.x;
+    historyWeight /= 1.0 + history.x;
+    float3 resolved = (currentYCoCg * currentWeight + history * historyWeight) / (currentWeight + historyWeight);
+    return float4(max(yCoCgToRgb(resolved), 0.0), 1.0);
+}

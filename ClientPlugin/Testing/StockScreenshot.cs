@@ -34,7 +34,9 @@ internal static class StockScreenshot
         {
             try
             {
-                MyRenderProxy.TakeScreenshot(Vector2.One, Path, false, false, false);
+                // VULKAN_STOCK_SCREENSHOT_THUMB=1: like a world-save thumbnail (0.5x, scene without GUI sprites).
+                var thumbnail = Environment.GetEnvironmentVariable("VULKAN_STOCK_SCREENSHOT_THUMB") == "1";
+                MyRenderProxy.TakeScreenshot(thumbnail ? new Vector2(0.5f) : Vector2.One, Path, false, thumbnail, false);
                 RenderLog.Info($"Stock screenshot requested: {Path}");
             }
             catch (Exception exception)

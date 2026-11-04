@@ -54,6 +54,9 @@ internal sealed unsafe class VulkanInstance : IDisposable
         return true;
     }
 
+    // VK_EXT_swapchain_colorspace enabled (HDR colour spaces can be requested).
+    public static bool SwapchainColorspace { get; private set; }
+
     public static VulkanInstance Create(IEnumerable<string> requiredExtensions, bool validation)
     {
         validation = validation ||
@@ -64,6 +67,12 @@ internal sealed unsafe class VulkanInstance : IDisposable
         var missing = extensions.Where(e => !available.Contains(e)).ToList();
         if (missing.Count != 0)
             throw new NotSupportedException("Missing Vulkan instance extensions: " + string.Join(", ", missing));
+
+        // HDR output (Phase 6): extended swapchain colour spaces (HDR10/scRGB) when the loader offers them.
+        const string swapchainColorspace = "VK_EXT_swapchain_colorspace";
+        if (available.Contains(swapchainColorspace))
+            extensions.Add(swapchainColorspace);
+        SwapchainColorspace = available.Contains(swapchainColorspace);
 
         var layers = new List<string>();
         var debugUtils = VkNames.ToString(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
@@ -204,6 +213,11 @@ internal sealed unsafe class VulkanInstance : IDisposable
         caps.TextureCompressionBC = features2.features.textureCompressionBC;
         caps.SamplerAnisotropy = features2.features.samplerAnisotropy;
         caps.DrawIndirectFirstInstance = features2.features.drawIndirectFirstInstance;
+        caps.ShaderInt64 = features2.features.shaderInt64;
+        caps.IndependentBlend = features2.features.independentBlend;
+        caps.UpdateUnusedWhilePending = features12.descriptorBindingUpdateUnusedWhilePending;
+        caps.ScalarBlockLayout = features12.scalarBlockLayout;
+        caps.DemoteToHelperInvocation = features13.shaderDemoteToHelperInvocation;
         caps.TimelineSemaphore = features12.timelineSemaphore;
         caps.BufferDeviceAddress = features12.bufferDeviceAddress;
         caps.DescriptorIndexing = features12.descriptorIndexing

@@ -24,7 +24,7 @@ struct PushConstants
     uint colorTexture;
     uint alphaTexture;
     float layerScale;
-    float pad;
+    uint debugMode;
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
@@ -91,5 +91,7 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
     float3 cloudColor = sampleTexture(push.colorTexture, SamplerSlot.AnisotropicWrap, input.uv).rgb *
                         push.color.rgb;
     float shading = pow(saturate(-dot(input.normal, push.frame->sunDirection.xyz) + 0.3), 3.0) + 0.001;
+    if (push.debugMode == 1)
+        return float4(1.0, 0.0, 0.0, saturate(alpha * 4.0));
     return float4(cloudColor * shading, saturate(alpha));
 }

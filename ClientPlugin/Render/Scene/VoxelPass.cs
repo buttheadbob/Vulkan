@@ -16,11 +16,11 @@ using VRageRender.Voxels;
 
 namespace ClientPlugin.Render.Scene;
 
-// Basic voxel/planet renderer. The game's clipmap owns the LOD and meshing work; this pass only
-// receives finished cell data, uploads it in a compact 24-byte vertex format, and draws it with a
-// flat material palette. It deliberately skips stock triplanar textures: the goal is stable
-// planets/asteroids for testing and environment-probe colour, not final voxel material fidelity.
-internal sealed unsafe class VoxelPass : IDisposable
+// Voxel/planet renderer. The game's clipmap owns the LOD and meshing work; this pass receives finished
+// cell data, uploads it in a compact 24-byte vertex format, and draws it with a port of the stock
+// triplanar shading (TriplanarSingle/TriplanarMulti: per-vertex material blending, distance-tiered
+// tiling with far texture sets, anti-tiling offsets, triplanar normal mapping and per-vertex colour shift).
+internal sealed unsafe partial class VoxelPass : IDisposable
 {
     [StructLayout(LayoutKind.Sequential)]
     private struct VoxelVertex
@@ -31,18 +31,17 @@ internal sealed unsafe class VoxelPass : IDisposable
         public uint ColorShift;
     }
 
+    // Mirrors stock TriplanarMaterialConstants (Geometry/Materials/TriplanarMaterialConstants.hlsli) with
+    // bindless slots instead of texture-array slices. Must match VoxelMaterial in Shaders/Scene/Voxel.slang
+    // (152 bytes; this order gives the same offsets under scalar and std430 rules). Slots: per texture set
+    // (0 = near, 1 = far1, 2 = far2) cmXZnY, cmY, ngXZnY, ngY, extXZnY, extY.
     [StructLayout(LayoutKind.Sequential)]
-    private struct VoxelMaterialGpu
+    private unsafe struct VoxelMaterialGpu
     {
-        public uint ColorMetalXZnY;
-        public uint ColorMetalY;
-        public uint NormalGlossXZnY;
-        public uint NormalGlossY;
-        public uint ExtensionsXZnY;
-        public uint ExtensionsY;
-        public float Tiling;
+        public MyRenderVoxelMaterialData.TilingSetup Tiling;
+        public Vector3 ColorFar3;
         public uint Flags;
-        public Vector4 Color;
+        public fixed uint Slots[18];
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -50,24 +49,26 @@ internal sealed unsafe class VoxelPass : IDisposable
     {
         public ulong Frame;
         public ulong Materials;
+        public ulong DrawData; // GPU-driven draws (VoxelGpuDraws); 0 = the per-draw fields below
         public Vector4 World0;
         public Vector4 World1;
         public Vector4 World2;
         public Vector4 World3;
-        public Vector4 Color;
-        public uint MaterialIndex;
+        public uint MultiMaterial;
+        public uint DrawBase;
         public Vector3 VoxelOffset;
         public float VoxelScale;
-        public uint Pad0;
+        public ulong Spherize; // per-frame table (VoxelGpuDraws): float4 per spherized actor, xyz camera-relative centre, w radius; 0 = none
     }
 
     private sealed class VoxelPart
     {
-        public GpuBuffer Vertices;
-        public GpuBuffer Indices;
+        // The cell's geometry in the shared arena; StartIndex is relative to the cell's indices.
+        public VoxelArena.Allocation Geometry;
         public uint StartIndex;
         public uint IndexCount;
-        public uint MaterialIndex;
+        public bool MultiMaterial;
+        public MyVoxelMaterialTriple Materials;
     }
 
     private sealed class VoxelCell : IMyVoxelActorCell
@@ -75,8 +76,7 @@ internal sealed unsafe class VoxelPass : IDisposable
         private readonly VoxelPass pass;
         public readonly VoxelActor Actor;
         private readonly List<VoxelPart> parts = new();
-        private GpuBuffer vertices;
-        private GpuBuffer indices;
+        private VoxelArena.Allocation geometry;
         private uint indexCount;
         private ulong allocatedBytes;
         private bool visible = true;
@@ -87,6 +87,14 @@ internal sealed unsafe class VoxelPass : IDisposable
         public BoundingBox Bounds { get; private set; } = BoundingBox.CreateInvalid();
         public bool Visible => visible;
         public IReadOnlyList<VoxelPart> Parts => parts;
+        public uint IndexCount => indexCount;
+        public ulong GeometryVertexAddress => geometry.IsValid ? geometry.VertexAddress : 0;
+        public ulong GeometryIndexAddress => geometry.IsValid ? geometry.IndexAddress : 0;
+        // Generated grass for this mesh (VoxelFoliage.cs); dropped whenever the mesh changes.
+        public FoliageStream Foliage;
+        public float FoliageFade; // 0..1, see VoxelFoliage (LOD-switch cross-fade)
+        public MatrixD FoliageWorld;  // absolute cell matrix the grass was last drawn with (fade-out after remesh)
+        public float FoliageLodScale;
 
         public VoxelCell(VoxelPass pass, VoxelActor actor, Vector3D offset, int lod)
         {
@@ -105,8 +113,9 @@ internal sealed unsafe class VoxelPass : IDisposable
             {
                 // Safe mode: keep advancing the clipmap (so world loading completes) but release any
                 // GPU buffers and do not upload new terrain.
-                vertices?.Dispose();
-                indices?.Dispose();
+                pass.RayTracing?.ReleaseGeometry(this);
+                pass.arena.Free(geometry);
+                geometry = default;
                 parts.Clear();
                 pass.RemoveBytes(allocatedBytes);
                 allocatedBytes = 0;
@@ -166,16 +175,14 @@ internal sealed unsafe class VoxelPass : IDisposable
                 return;
             }
 
-            var newVertices = GpuBuffer.Create(pass.context, vertexBytes,
-                VkBufferUsageFlags.VertexBuffer | VkBufferUsageFlags.TransferDst, hostVisible: false);
-            var newIndices = GpuBuffer.Create(pass.context, indexBytes,
-                VkBufferUsageFlags.IndexBuffer | VkBufferUsageFlags.TransferDst, hostVisible: false);
+            var newGeometry = pass.arena.Allocate((uint)Math.Max(1, vertexCount), (uint)Math.Max(1, indexCountLocal));
 
             // Build one interleaved vertex stream and a native u32 index stream, then upload them
             // through the normal transfer path. Device-local buffers keep the GPU from reading
             // per-cell geometry out of host-visible/GTT memory, which is both slow and was causing
             // device faults on RADV.
-            var vertexBytesArray = new byte[(int)vertexBytes];
+            // Pooled staging arrays: UploadBuffer copies them into the upload ring immediately.
+            var vertexBytesArray = System.Buffers.ArrayPool<byte>.Shared.Rent((int)vertexBytes);
             var srcPositions = (byte*)data.Vertices.Ptr;
             var srcNormals = (byte*)data.Normals.Ptr;
             fixed (byte* dstVertices = vertexBytesArray)
@@ -189,7 +196,7 @@ internal sealed unsafe class VoxelPass : IDisposable
                 }
             }
 
-            var indexBytesArray = new byte[(int)indexBytes];
+            var indexBytesArray = System.Buffers.ArrayPool<byte>.Shared.Rent((int)indexBytes);
             fixed (byte* dstIndicesBytes = indexBytesArray)
             {
                 var dstIndices = (uint*)dstIndicesBytes;
@@ -205,17 +212,41 @@ internal sealed unsafe class VoxelPass : IDisposable
                         (long)indexCountLocal * sizeof(uint), (long)indexCountLocal * sizeof(uint));
                 }
             }
-            pass.context.Uploads.UploadBuffer(newVertices, vertexBytesArray);
-            pass.context.Uploads.UploadBuffer(newIndices, indexBytesArray);
+            pass.context.Uploads.UploadBuffer(newGeometry.Block.Vertices,
+                vertexBytesArray.AsSpan(0, (int)vertexBytes), (ulong)newGeometry.VertexBase * VoxelArena.VertexStride);
+            pass.context.Uploads.UploadBuffer(newGeometry.Block.Indices,
+                indexBytesArray.AsSpan(0, (int)indexBytes), (ulong)newGeometry.IndexBase * sizeof(uint));
+            System.Buffers.ArrayPool<byte>.Shared.Return(vertexBytesArray);
+            System.Buffers.ArrayPool<byte>.Shared.Return(indexBytesArray);
 
-            vertices?.Dispose();
-            indices?.Dispose();
+            pass.RayTracing?.ReleaseGeometry(this);
+            pass.arena.Free(geometry);
             parts.Clear();
             pass.RemoveBytes(allocatedBytes);
+            pass.RetireFoliage(this);
+            pass.BumpRevision();
 
-            vertices = newVertices;
-            indices = newIndices;
+            geometry = newGeometry;
             indexCount = (uint)indexCountLocal;
+            // Ray tracing (Phase 6): near terrain cells get a BLAS (built a few frames later, only if this cell still
+            // owns this geometry - freed arena ranges can already hold another cell's mesh).
+            if (pass.RayTracing != null && Lod <= RtMaxLod)
+            {
+                var built = newGeometry;
+                var builtIndices = indexCount;
+                pass.RayTracing.EnqueueGeometry(this, () => !disposed && geometry.Block == built.Block &&
+                                                            geometry.VertexBase == built.VertexBase &&
+                                                            geometry.IndexBase == built.IndexBase
+                    ? new AccelerationStructures.GeometryDesc
+                    {
+                        VertexAddress = built.VertexAddress,
+                        VertexStride = VoxelArena.VertexStride,
+                        VertexCount = built.VertexCount,
+                        IndexAddress = built.IndexAddress,
+                        IndexCount = builtIndices,
+                    }
+                    : null);
+            }
             allocatedBytes = newBytes;
             pass.AddBytes(newBytes);
             Bounds = data.CellBounds;
@@ -237,11 +268,13 @@ internal sealed unsafe class VoxelPass : IDisposable
                         continue;
                     parts.Add(new VoxelPart
                     {
-                        Vertices = newVertices,
-                        Indices = newIndices,
+                        Geometry = newGeometry,
                         StartIndex = start,
                         IndexCount = count,
-                        MaterialIndex = p.Materials.I0 == byte.MaxValue ? 0u : p.Materials.I0,
+                        // Stock TriplanarMulti vs TriplanarSingle (MyVoxelMaterialTriple.MultiMaterial); the
+                        // material indices themselves come from the vertex stream in both cases.
+                        MultiMaterial = p.Materials.I1 != byte.MaxValue,
+                        Materials = p.Materials,
                     });
                 }
             }
@@ -249,11 +282,10 @@ internal sealed unsafe class VoxelPass : IDisposable
             {
                 parts.Add(new VoxelPart
                 {
-                    Vertices = newVertices,
-                    Indices = newIndices,
+                    Geometry = newGeometry,
                     StartIndex = 0,
                     IndexCount = (uint)indexCountLocal,
-                    MaterialIndex = 0,
+                    Materials = new MyVoxelMaterialTriple { I0 = 0, I1 = byte.MaxValue, I2 = byte.MaxValue },
                 });
             }
         }
@@ -266,18 +298,30 @@ internal sealed unsafe class VoxelPass : IDisposable
             if (Actor.IsBatching)
                 Actor.QueueVisibility(this, visible);
             else
+            {
+                if (this.visible != visible)
+                    pass.BumpRevision();
                 this.visible = visible;
+            }
         }
 
-        public void ApplyVisibility(bool value) => visible = value;
+        public void ApplyVisibility(bool value)
+        {
+            if (visible != value)
+                pass.BumpRevision();
+            visible = value;
+        }
 
         public void Dispose()
         {
             if (disposed)
                 return;
             disposed = true;
-            vertices?.Dispose();
-            indices?.Dispose();
+            pass.RetireFoliage(this);
+            pass.BumpRevision();
+            pass.RayTracing?.ReleaseGeometry(this);
+            pass.arena.Free(geometry);
+            geometry = default;
             parts.Clear();
             pass.RemoveBytes(allocatedBytes);
             allocatedBytes = 0;
@@ -293,6 +337,9 @@ internal sealed unsafe class VoxelPass : IDisposable
         public IMyLodController Clipmap { get; }
         public MatrixD WorldMatrix { get; private set; }
         public bool Visible { get; set; } = true;
+        // Stock "spherical effect for planet from the distance" (VertexTemplateBase.hlsli): radius and centre of the planet.
+        public float? SpherizeRadius { get; }
+        public Vector3D SpherizeCenter { get; }
 
         public uint Id { get; }
         public Vector3I Size { get; set; }
@@ -302,7 +349,7 @@ internal sealed unsafe class VoxelPass : IDisposable
         public event VisibilityChange CellChange;
         public event ActionRef<MatrixD> Move;
 
-        public IEnumerable<VoxelCell> Cells => cells;
+        public List<VoxelCell> Cells => cells;
 
         public VoxelActor(VoxelPass pass, MyRenderMessageVoxelCreate message)
         {
@@ -311,6 +358,8 @@ internal sealed unsafe class VoxelPass : IDisposable
             Id = message.Id;
             Size = message.Size;
             WorldMatrix = message.WorldMatrix;
+            SpherizeRadius = message.SpherizeRadius;
+            SpherizeCenter = message.SpherizePosition;
         }
 
         public IMyVoxelActorCell CreateCell(Vector3D offset, int lod, bool notify = false)
@@ -360,6 +409,7 @@ internal sealed unsafe class VoxelPass : IDisposable
         public void SetWorldMatrix(MatrixD matrix)
         {
             WorldMatrix = matrix;
+            pass.BumpDrawRevision();
             Move?.Invoke(ref matrix);
         }
 
@@ -409,17 +459,85 @@ internal sealed unsafe class VoxelPass : IDisposable
     ];
 
     private readonly GpuContext context;
+    private readonly VoxelArena arena;
+
+    // Phase 6 ray tracing: terrain cells up to this LOD get a BLAS and a TLAS instance within RtMaxDistance.
+    private const int RtMaxLod = 4;
+    private const double RtMaxDistance = 3000.0;
+    // VULKAN_RT_NO_TERRAIN=1 (test): no terrain instances in the TLAS (isolating ray-tracing artefacts).
+    private static readonly bool RtNoTerrain = Environment.GetEnvironmentVariable("VULKAN_RT_NO_TERRAIN") == "1";
+    public AccelerationStructures RayTracing { get; set; }
+
+    // Camera-relative TLAS instances for the visible terrain cells that have a BLAS (row-vector cell world as in the
+    // draw path: actor matrix, cell offset, LOD scale, minus the camera).
+    public ulong MaterialBufferAddress => materialBuffer?.DeviceAddress ?? 0;
+
+    public void AppendRtInstances(List<AccelerationStructures.InstanceData> target,
+        List<AccelerationStructures.TerrainRecord> targetData, Vector3D cameraPosition)
+    {
+        if (RayTracing == null || RtNoTerrain)
+            return;
+        var maxSq = RtMaxDistance * RtMaxDistance;
+        foreach (var actor in actors.Values)
+        {
+            if (!actor.Visible)
+                continue;
+            var actorMatrix = actor.WorldMatrix;
+            foreach (var cell in actor.Cells)
+            {
+                if (!cell.Visible || cell.Lod > RtMaxLod || !RayTracing.TryGetGeometry(cell, out var blas))
+                    continue;
+                var lodScale = 1 << cell.Lod;
+                var cellWorld = actorMatrix;
+                cellWorld.Translation = actorMatrix.Translation + Vector3D.TransformNormal(cell.Offset, actorMatrix);
+                cellWorld.M11 *= lodScale; cellWorld.M12 *= lodScale; cellWorld.M13 *= lodScale;
+                cellWorld.M21 *= lodScale; cellWorld.M22 *= lodScale; cellWorld.M23 *= lodScale;
+                cellWorld.M31 *= lodScale; cellWorld.M32 *= lodScale; cellWorld.M33 *= lodScale;
+                cellWorld.Translation -= cameraPosition;
+                if (cell.Bounds.Min.X <= cell.Bounds.Max.X)
+                {
+                    var bounds = cell.Bounds.Transform((Matrix)cellWorld);
+                    var closest = Vector3.Clamp(Vector3.Zero, bounds.Min, bounds.Max);
+                    if (closest.LengthSquared() > maxSq)
+                        continue;
+                }
+                var world = Matrix.Transpose((Matrix)cellWorld);
+                target.Add(new AccelerationStructures.InstanceData
+                {
+                    Row0 = new Vector4(world.M11, world.M12, world.M13, world.M14),
+                    Row1 = new Vector4(world.M21, world.M22, world.M23, world.M24),
+                    Row2 = new Vector4(world.M31, world.M32, world.M33, world.M34),
+                    // Custom index 0xFFFFFF marks terrain: RT reflection hits read the cell's vertices from the data slot.
+                    CustomIndexAndMask = 0xFFFFFFu | (0xFFu << 24),
+                    SbtOffsetAndFlags = (0x4u | 0x1u) << 24, // FORCE_OPAQUE | FACING_CULL_DISABLE
+                    Blas = blas.Address,
+                });
+                targetData.Add(new AccelerationStructures.TerrainRecord
+                {
+                    Vertices = cell.GeometryVertexAddress,
+                    Indices = cell.GeometryIndexAddress,
+                    VoxelOffset = new Vector3((float)cell.Offset.X, (float)cell.Offset.Y, (float)cell.Offset.Z),
+                    VoxelScale = lodScale,
+                });
+            }
+        }
+    }
     private readonly TextureCache textures;
     private readonly VkPipeline pipeline;
     private readonly VkPipeline probePipeline;
     private readonly VkPipeline occlusionPipeline;
     private readonly Dictionary<uint, VoxelActor> actors = new();
-    private readonly Vector4[] palette = new Vector4[256];
     private readonly GpuBuffer materialBuffer;
     private readonly VoxelMaterialGpu[] materialData = new VoxelMaterialGpu[256];
     private MyRenderVoxelMaterialData[] cachedMaterials;
+
+    // The game's voxel materials (index = voxel material index), for voxel-debris models.
+    public MyRenderVoxelMaterialData[] Materials => cachedMaterials;
     private long materialGeneration = -1;
-    private readonly bool probeVoxels = Environment.GetEnvironmentVariable("VULKAN_VOXEL_PROBE") == "1";
+    // Terrain (within 3 km) in the reflection/ambient probe: without it the probe's lower hemisphere shows bright sky, so every shaded
+    // surface (tree interiors, undersides) was 1.3-1.9x too bright and too blue against stock (2026-11-01, measured: +0.1 ms).
+    // VULKAN_VOXEL_PROBE=0 turns it off (comparisons).
+    private readonly bool probeVoxels = Environment.GetEnvironmentVariable("VULKAN_VOXEL_PROBE") != "0";
     private readonly bool disabledByEnvironment = Environment.GetEnvironmentVariable("VULKAN_NO_VOXEL") == "1";
     private readonly bool drawDisabledByEnvironment =
         Environment.GetEnvironmentVariable("VULKAN_VOXEL_NO_DRAW") == "1";
@@ -448,12 +566,22 @@ internal sealed unsafe class VoxelPass : IDisposable
     public ulong AllocatedBytes => allocatedBytes;
     private bool Enabled => !disabledByEnvironment;
 
+    private readonly VkSampleCountFlags sceneSamples;
+
+    // Bumped whenever drawn voxel geometry changes (cell meshes, cell visibility, actors): the cached static
+    // shadow layers re-render.
+    public long StaticRevision { get; private set; }
+
+    private void BumpRevision() => StaticRevision++;
+
     public VoxelPass(GpuContext context, TextureCache textures, VkSampleCountFlags samples)
     {
         this.context = context;
         this.textures = textures;
+        sceneSamples = samples;
+        arena = new VoxelArena(context);
         materialBuffer = GpuBuffer.Create(context, (ulong)(materialData.Length * sizeof(VoxelMaterialGpu)),
-            VkBufferUsageFlags.StorageBuffer, hostVisible: true);
+            VkBufferUsageFlags.StorageBuffer, hostVisible: true, deviceLocalPreferred: true);
         // Crash-loop guard: a marker is written when voxel drawing starts and removed after 30 s of
         // stable rendering. If it is still present on the next launch, the previous session died
         // while drawing voxels, so start this session with voxels off instead of risking another
@@ -471,15 +599,15 @@ internal sealed unsafe class VoxelPass : IDisposable
         {
             RenderLog.Warning($"Could not check voxel crash marker: {e.Message}");
         }
-        for (var i = 0; i < palette.Length; i++)
-            palette[i] = FallbackColor(i);
 
         pipeline = new GraphicsPipelineBuilder
         {
-            Code = ShaderBytecode.Voxel.Code.ToArray(),
+            Code = context.Device.RayTracing ? ShaderBytecode.VoxelRt.Code.ToArray() : ShaderBytecode.Voxel.Code.ToArray(),
             VertexEntry = ShaderBytecode.Voxel.VertexMain,
             FragmentEntry = ShaderBytecode.Voxel.FragmentScene,
-            ColorFormats = [SceneTargets.ColorFormat, SceneTargets.GBufferFormat, SceneTargets.GBufferFormat],
+            ColorFormats = SceneTargets.MainColorFormats,
+            BlendStates = [GraphicsPipelineBuilder.Opaque, GraphicsPipelineBuilder.Opaque, GraphicsPipelineBuilder.Opaque,
+                SceneTargets.NoColorWrite],
             DepthFormat = SceneTargets.DepthFormat,
             VertexBindings = VertexBindings,
             VertexAttributes = VertexAttributes,
@@ -584,58 +712,70 @@ internal sealed unsafe class VoxelPass : IDisposable
         var white = (uint)BindlessDescriptors.TextureSlot.White;
         for (var i = 0; i < materialData.Length; i++)
         {
-            materialData[i] = new VoxelMaterialGpu
+            materialData[i] = default;
+            fixed (uint* slots = materialData[i].Slots)
             {
-                ColorMetalXZnY = white,
-                ColorMetalY = white,
-                NormalGlossXZnY = white,
-                NormalGlossY = white,
-                ExtensionsXZnY = white,
-                ExtensionsY = white,
-                Tiling = 1f,
-                Color = Vector4.One,
-            };
+                for (var k = 0; k < 18; k++)
+                    slots[k] = white;
+            }
+            materialData[i].ColorFar3 = FallbackColor(i);
+            materialData[i].Tiling.DistanceAndScale = new Vector4(2f, 4f, 4f, 4f);
+            materialData[i].Tiling.TilingScale = 1f / 24f;
         }
 
         var count = Math.Min(cachedMaterials.Length, materialData.Length);
         for (var i = 0; i < count; i++)
         {
             var material = cachedMaterials[i];
-            var set = material.TextureSets is { Length: > 0 }
-                ? material.TextureSets[0]
-                : default;
-            var cmXZ = TextureSlot(set.ColorMetalXZnY, TextureCache.TextureKind.ColorMetal, white);
-            var cmY = TextureSlot(set.ColorMetalY, TextureCache.TextureKind.ColorMetal, cmXZ);
-            var ngXZ = TextureSlot(set.NormalGlossXZnY, TextureCache.TextureKind.NormalGloss, white);
-            var ngY = TextureSlot(set.NormalGlossY, TextureCache.TextureKind.NormalGloss, ngXZ);
-            var extXZ = TextureSlot(set.ExtXZnY, TextureCache.TextureKind.Extensions, white);
-            var extY = TextureSlot(set.ExtY, TextureCache.TextureKind.Extensions, extXZ);
-            var tiling = material.StandardTilingSetup.TilingScale;
-            if (tiling <= 0f)
-                tiling = material.SimpleTilingSetup.TilingScale;
-            if (tiling <= 0f)
-                tiling = 1f;
-            var color = material.Far3Color;
-            var tint = color.LengthSquared() > 0.0001f
-                ? new Vector4(color.X, color.Y, color.Z, 1f)
-                : Vector4.One;
+            ref var gpu = ref materialData[i];
             var flags = 0u;
-            if (cmXZ != white) flags |= 1u;
-            if (ngXZ != white) flags |= 2u;
-            if (extXZ != white) flags |= 4u;
-            materialData[i] = new VoxelMaterialGpu
+            fixed (uint* slots = gpu.Slots)
             {
-                ColorMetalXZnY = cmXZ,
-                ColorMetalY = cmY,
-                NormalGlossXZnY = ngXZ,
-                NormalGlossY = ngY,
-                ExtensionsXZnY = extXZ,
-                ExtensionsY = extY,
-                Tiling = 1f / Math.Max(tiling, 0.001f),
-                Flags = flags,
-                Color = tint,
-            };
-            palette[i] = tint;
+                // A missing far set falls back to the nearer one (stock CreateStringArray keeps the
+                // previous path for empty entries).
+                for (var set = 0; set < 3; set++)
+                {
+                    var hasSet = material.TextureSets != null && set < material.TextureSets.Length &&
+                                 !string.IsNullOrWhiteSpace(material.TextureSets[set].ColorMetalXZnY);
+                    var o = set * 6;
+                    if (!hasSet)
+                    {
+                        if (set > 0)
+                        {
+                            for (var k = 0; k < 6; k++)
+                                slots[o + k] = slots[o - 6 + k];
+                        }
+                        continue;
+                    }
+
+                    var textureSet = material.TextureSets[set];
+                    slots[o + 0] = TextureSlot(textureSet.ColorMetalXZnY, TextureCache.TextureKind.ColorMetal, white);
+                    slots[o + 1] = TextureSlot(textureSet.ColorMetalY, TextureCache.TextureKind.ColorMetal, slots[o + 0]);
+                    slots[o + 2] = TextureSlot(textureSet.NormalGlossXZnY, TextureCache.TextureKind.NormalGloss, white);
+                    slots[o + 3] = TextureSlot(textureSet.NormalGlossY, TextureCache.TextureKind.NormalGloss, slots[o + 2]);
+                    slots[o + 4] = TextureSlot(textureSet.ExtXZnY, TextureCache.TextureKind.Extensions, white);
+                    slots[o + 5] = TextureSlot(textureSet.ExtY, TextureCache.TextureKind.Extensions, slots[o + 4]);
+                    if (set == 0)
+                    {
+                        if (slots[0] != white) flags |= 1u;
+                        if (slots[2] != white) flags |= 2u;
+                        if (slots[4] != white) flags |= 4u;
+                    }
+                }
+            }
+
+            // Stock high quality uses StandardTiling; MyVoxelMaterials stores 1/TilingScale (the anti-tiling
+            // random lookup scale), the texture scale itself is DistanceAndScale/Far*.
+            var tiling = material.StandardTilingSetup;
+            if (tiling.DistanceAndScale.X <= 0f)
+                tiling = material.SimpleTilingSetup;
+            if (tiling.DistanceAndScale.X <= 0f)
+                tiling.DistanceAndScale = new Vector4(2f, 4f, 4f, 4f);
+            tiling.TilingScale = 1f / (tiling.TilingScale > 0f ? tiling.TilingScale : 24f);
+            gpu.Tiling = tiling;
+            var far3 = new Vector3(material.Far3Color.X, material.Far3Color.Y, material.Far3Color.Z);
+            gpu.ColorFar3 = far3.LengthSquared() > 0.0001f ? far3 : FallbackColor(i);
+            gpu.Flags = flags;
         }
 
         fixed (VoxelMaterialGpu* source = materialData)
@@ -644,6 +784,7 @@ internal sealed unsafe class VoxelPass : IDisposable
                 materialData.Length * sizeof(VoxelMaterialGpu),
                 materialData.Length * sizeof(VoxelMaterialGpu));
         }
+        RefreshFoliageMaterials(ReadySlot);
     }
 
     private uint TextureSlot(string path, TextureCache.TextureKind kind, uint fallback)
@@ -745,8 +886,11 @@ internal sealed unsafe class VoxelPass : IDisposable
 
     public void SetVisible(uint id, bool visible)
     {
-        if (actors.TryGetValue(id, out var actor))
+        if (actors.TryGetValue(id, out var actor) && actor.Visible != visible)
+        {
             actor.Visible = visible;
+            BumpDrawRevision();
+        }
     }
 
     public void InvalidateRange(uint id, Vector3I min, Vector3I max)
@@ -765,6 +909,9 @@ internal sealed unsafe class VoxelPass : IDisposable
     public void Record(VkCommandBuffer commands, SceneTargets targets, CameraState camera,
         ulong frameConstants)
     {
+        // GPU-driven path (VoxelGpuDraws) when RecordMainCull ran this frame.
+        if (RecordGpuDraws(commands, targets.Extent, frameConstants))
+            return;
         // Planets can be placed tens of kilometres away; the clipmap bounds the loaded cells, so
         // culling the whole planet by an absolute draw distance hides newly spawned planets.
         RecordInternal(commands, targets.Extent, camera, pipeline, frameConstants, float.PositiveInfinity);
@@ -777,6 +924,20 @@ internal sealed unsafe class VoxelPass : IDisposable
                                 SkyOcclusionMap.Height * SkyOcclusionMap.Height);
         RecordInternal(commands, map.Extent, map.Camera, occlusionPipeline, frameConstants, radius, countStats: false);
     }
+
+    // Depth-only voxels into one sun shadow cascade (inside its rendering pass). The light view-projection is
+    // camera-relative and orthographic; cells outside its box are culled by the same frustum test.
+    public void RecordShadowCascade(VkCommandBuffer commands, Matrix lightViewProjection, Vector3D cameraPosition,
+        ulong frameConstants, uint size = ShadowMap.Size)
+    {
+        if (noVoxelShadows)
+            return;
+        var lightCamera = CameraState.CreateOrthographic(Matrix.Identity, lightViewProjection, cameraPosition);
+        RecordInternal(commands, new VkExtent2D(size, size), lightCamera, occlusionPipeline,
+            frameConstants, float.PositiveInfinity, countStats: false);
+    }
+
+    private static readonly bool noVoxelShadows = Environment.GetEnvironmentVariable("VULKAN_NO_VOXEL_SHADOWS") == "1";
 
     public void RecordProbe(VkCommandBuffer commands, SceneTargets targets, CameraState probeCamera,
         ulong frameConstants)
@@ -827,7 +988,7 @@ internal sealed unsafe class VoxelPass : IDisposable
         {
             lastCellCount = 0;
             foreach (var actor in actors.Values)
-                lastCellCount += actor.Cells.Count();
+                lastCellCount += actor.Cells.Count;
         }
 
         var cameraPosition = camera.Position;
@@ -837,6 +998,7 @@ internal sealed unsafe class VoxelPass : IDisposable
         var frustum = new Frustum(camera.CullingViewProjection);
         var maxDistanceSq = maxDistance * maxDistance;
         var drawCount = 0;
+        VoxelArena.Block boundBlock = null;
         if (countStats)
             lastFrameDrawCount = 0;
         foreach (var actor in actors.Values)
@@ -875,18 +1037,21 @@ internal sealed unsafe class VoxelPass : IDisposable
                 }
 
                 var first = cell.Parts[0];
-                if (first.Vertices == null || first.Indices == null ||
-                    first.Vertices.DeviceAddress == 0 || first.Indices.Handle == VkBuffer.Null ||
-                    first.Indices.DeviceAddress == 0)
+                if (!first.Geometry.IsValid)
                 {
                     ReportInvalidBuffer();
                     continue;
                 }
                 var world = Matrix.Transpose((Matrix)cellWorld);
-                var vertexBuffer = first.Vertices.Handle;
-                ulong vertexOffset = 0;
-                api.vkCmdBindVertexBuffers(commands, 0, 1, &vertexBuffer, &vertexOffset);
-                api.vkCmdBindIndexBuffer(commands, first.Indices.Handle, 0, VkIndexType.Uint32);
+                var block = first.Geometry.Block;
+                if (block != boundBlock)
+                {
+                    boundBlock = block;
+                    var vertexBuffer = block.Vertices.Handle;
+                    ulong vertexOffset = 0;
+                    api.vkCmdBindVertexBuffers(commands, 0, 1, &vertexBuffer, &vertexOffset);
+                    api.vkCmdBindIndexBuffer(commands, block.Indices.Handle, 0, VkIndexType.Uint32);
+                }
                 foreach (var part in cell.Parts)
                 {
                     if (part.IndexCount == 0)
@@ -899,15 +1064,15 @@ internal sealed unsafe class VoxelPass : IDisposable
                         World1 = new Vector4(world.M21, world.M22, world.M23, world.M24),
                         World2 = new Vector4(world.M31, world.M32, world.M33, world.M34),
                         World3 = new Vector4(world.M41, world.M42, world.M43, world.M44),
-                        Color = palette[(int)Math.Min(part.MaterialIndex, 255u)],
-                        MaterialIndex = part.MaterialIndex,
+                        MultiMaterial = part.MultiMaterial ? 1u : 0u,
                         VoxelOffset = new Vector3((float)cell.Offset.X, (float)cell.Offset.Y,
                             (float)cell.Offset.Z),
                         VoxelScale = (float)lodScale,
                     };
                     api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout,
                         VkShaderStageFlags.All, 0, (uint)sizeof(PushConstants), &push);
-                    api.vkCmdDrawIndexed(commands, part.IndexCount, 1, part.StartIndex, 0, 0);
+                    api.vkCmdDrawIndexed(commands, part.IndexCount, 1, part.Geometry.IndexBase + part.StartIndex,
+                        (int)part.Geometry.VertexBase, 0);
                     if (countStats)
                         DrawnCellCount++;
                     if (++drawCount >= MaxDrawsPerFrame)
@@ -966,20 +1131,23 @@ internal sealed unsafe class VoxelPass : IDisposable
         }
     }
 
-    private static Vector4 FallbackColor(int index)
+    private static Vector3 FallbackColor(int index)
     {
         // Neutral rock/regolith for materials whose Far3Color is not populated (common for
         // asteroids). Snow/grass/planet materials carry their own Far3Color and are not replaced.
         var variation = ((index * 37) & 15) / 15f;
         var shade = 0.20f + variation * 0.06f;
-        return new Vector4(shade, shade * 0.96f, shade * 0.88f, 1f);
+        return new Vector3(shade, shade * 0.96f, shade * 0.88f);
     }
 
     public void Dispose()
     {
+        DisposeFoliage();
+        DisposeGpuDraws();
         foreach (var actor in actors.Values)
             actor.Dispose();
         actors.Clear();
+        arena.Dispose();
         var api = context.Device.Api;
         var main = pipeline;
         var probe = probePipeline;

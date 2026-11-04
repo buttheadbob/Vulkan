@@ -33,8 +33,13 @@ internal sealed unsafe class FrameLoop : IDisposable
 
     public VkCommandBuffer Commands => frames[frameIndex].Commands;
     public int FrameSlot => frameIndex;
-    public VkImage BackbufferImage => swapchain.Images[imageIndex];
-    public VkImageView BackbufferView => swapchain.Views[imageIndex];
+    // HDR output: the frame renders into this linear display image (the "backbuffer" for every pass, capture and
+    // screenshot); HdrOutputPass then PQ-encodes it into the swapchain image. Null: render into the swapchain.
+    public GpuImage Display { get; set; }
+    public VkImage BackbufferImage => Display?.Handle ?? swapchain.Images[imageIndex];
+    public VkImageView BackbufferView => Display?.View ?? swapchain.Views[imageIndex];
+    public VkImage SwapchainImage => swapchain.Images[imageIndex];
+    public VkImageView SwapchainView => swapchain.Views[imageIndex];
     public VkExtent2D BackbufferExtent => swapchain.Extent;
     public ulong FrameNumber { get; private set; }
 
@@ -211,13 +216,13 @@ internal sealed unsafe class FrameLoop : IDisposable
     {
         var range = new VkImageSubresourceRange(VkImageAspectFlags.Color, 0, 1, 0, 1);
 
-        Barrier(BackbufferImage, range,
+        Barrier(SwapchainImage, range,
             VkPipelineStageFlags2.None, VkAccessFlags2.None, VkImageLayout.Undefined,
             VkPipelineStageFlags2.Clear, VkAccessFlags2.TransferWrite, VkImageLayout.TransferDstOptimal);
 
-        device.Api.vkCmdClearColorImage(Commands, BackbufferImage, VkImageLayout.TransferDstOptimal, &color, 1, &range);
+        device.Api.vkCmdClearColorImage(Commands, SwapchainImage, VkImageLayout.TransferDstOptimal, &color, 1, &range);
 
-        Barrier(BackbufferImage, range,
+        Barrier(SwapchainImage, range,
             VkPipelineStageFlags2.Clear, VkAccessFlags2.TransferWrite, VkImageLayout.TransferDstOptimal,
             VkPipelineStageFlags2.None, VkAccessFlags2.None, VkImageLayout.PresentSrcKHR);
     }

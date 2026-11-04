@@ -58,6 +58,20 @@ internal sealed unsafe class GpuMemory : IDisposable
     public ulong DeviceLocalAllocatedBytes { get; private set; }
     public ulong DeviceLocalTotalBytes { get; }
 
+    // Host-visible VRAM (CPU-written, GPU-hot buffers, see GpuBuffer.Create deviceLocalPreferred) is capped: a sixth of
+    // the video memory (at least the 256 MB BAR window, at most 4 GB); buffers beyond it stay in system memory.
+    private long hostVramBytes;
+    public ulong HostVramBudget => Math.Clamp(DeviceLocalTotalBytes / 6, 256ul << 20, 4ul << 30);
+    public ulong HostVramBytes => (ulong)System.Threading.Interlocked.Read(ref hostVramBytes);
+    public bool TryReserveHostVram(ulong bytes)
+    {
+        if (HostVramBytes + bytes > HostVramBudget)
+            return false;
+        System.Threading.Interlocked.Add(ref hostVramBytes, (long)bytes);
+        return true;
+    }
+    public void ReleaseHostVram(ulong bytes) => System.Threading.Interlocked.Add(ref hostVramBytes, -(long)bytes);
+
     public GpuMemory(VulkanInstance instance, VulkanDevice device)
     {
         this.device = device;
@@ -190,6 +204,9 @@ internal sealed unsafe class GpuMemory : IDisposable
         return null;
     }
 
+    private readonly System.Collections.Generic.HashSet<uint> loggedHostTypes = new();
+    private static readonly bool LogHostBlocks = Environment.GetEnvironmentVariable("VULKAN_GPU_PROFILE") == "1";
+
     private Block CreateBlock(uint memoryType, ulong size, bool linear, bool dedicated)
     {
         // Every allocation may back a buffer whose device address is taken
@@ -210,6 +227,14 @@ internal sealed unsafe class GpuMemory : IDisposable
             void* pointer;
             device.Api.vkMapMemory(memory, 0, VK_WHOLE_SIZE, 0, &pointer).CheckResult("vkMapMemory");
             mapped = (byte*)pointer;
+            // One line per memory type: a host-visible type without DeviceLocal means the GPU reads CPU-written per-frame
+            // data (actor records, part ranges, transients) across PCIe; with it (resizable BAR) from VRAM.
+            if (loggedHostTypes.Add(memoryType))
+            {
+                var flags = properties.memoryTypes[(int)memoryType].propertyFlags;
+                RenderLog.Info($"Host-visible memory type {memoryType}: {flags} (heap {properties.memoryTypes[(int)memoryType].heapIndex}, " +
+                               $"{(IsDeviceLocal(memoryType) ? "device-local: resizable BAR / VRAM" : "system memory over PCIe")})");
+            }
         }
 
         var block = new Block
@@ -223,6 +248,8 @@ internal sealed unsafe class GpuMemory : IDisposable
         };
         block.Free.Add((0, size));
         blocks.Add(block);
+        if (mapped != null && IsDeviceLocal(memoryType) && LogHostBlocks)
+            RenderLog.Info($"Host-visible VRAM block {size >> 20} MB (dedicated {dedicated})");
         AllocatedBytes += size;
         if (IsDeviceLocal(memoryType))
             DeviceLocalAllocatedBytes += size;

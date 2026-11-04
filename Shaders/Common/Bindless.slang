@@ -12,7 +12,8 @@ public struct RenderSettings
 {
     public float4 tuning0; // x: sun, y: ambient, z: direct specular, w: metalness
     public float4 tuning1; // x: emissive, y: dynamic lights, z: IBL reflection, w: screen
-    public float4 post;    // x: exposure, y: bloom strength
+    public float4 post;    // x: exposure, y: bloom strength, z: -1 = SSR off, w: reflection quality
+    public float4 post2;   // x: tonemapper (0 stock Hable, 1 ACES, 2 AgX)
 };
 [[vk::binding(3, 0)]] public StructuredBuffer<RenderSettings> renderSettings;
 
@@ -47,4 +48,9 @@ public float4 sampleTextureLevel(uint texture, SamplerSlot sampler, float2 uv, f
 public float4 sampleCube(uint texture, SamplerSlot sampler, float3 direction, float level)
 {
     return cubeTextures[NonUniformResourceIndex(texture)].SampleLevel(samplers[uint(sampler)], direction, level);
+}
+
+public float4 sampleTextureGrad(uint texture, SamplerSlot sampler, float2 uv, float2 ddxUv, float2 ddyUv)
+{
+    return textures[NonUniformResourceIndex(texture)].SampleGrad(samplers[uint(sampler)], uv, ddxUv, ddyUv);
 }

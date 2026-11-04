@@ -108,13 +108,46 @@ internal sealed class ShadowMap : IDisposable
             return;
 
         image = GpuImage.Create2D(context, Size, Size, 1, 1, VkFormat.D32Sfloat,
-            VkImageUsageFlags.DepthStencilAttachment | VkImageUsageFlags.Sampled);
+            VkImageUsageFlags.DepthStencilAttachment | VkImageUsageFlags.Sampled |
+            VkImageUsageFlags.TransferSrc | VkImageUsageFlags.TransferDst);
         Slot = context.Bindless.AllocateTextureSlot();
         context.Bindless.WriteTexture(Slot, image.View);
     }
 
     // Camera-relative light matrix. The cascade centre is snapped to whole light-space texels so a
     // moving camera does not make the shadow edges crawl.
+    // Camera-centred cascades for the cached static layer (ModelPass): the half-extent covers every point within
+    // the split's radial distance (the shader selects cascades by radial distance) plus a movement margin, so the
+    // map does not depend on the view direction and stays valid while the camera moves inside the margin. The
+    // centre is snapped to whole texels in absolute light space (double precision), so re-renders after moving do
+    // not make edges crawl. Returns the camera-relative matrix for the current camera position.
+    public const float CacheMargin = 0.3f;
+
+    public static float StableExtent(int cascade) => SplitEnds[cascade] * (1f + CacheMargin);
+
+    public static Matrix BuildStableViewProjection(Vector3D sunDirection, Vector3D cameraPosition, float extent)
+    {
+        var toSun = (Vector3)(-sunDirection);
+        if (toSun.LengthSquared() < 1e-8f)
+            toSun = new Vector3(0.3f, 0.8f, -0.2f);
+        toSun.Normalize();
+        var up = Math.Abs(toSun.Y) > 0.99f ? Vector3.Forward : Vector3.Up;
+        var rotation = Matrix.CreateLookAt(toSun * LightDistance, Vector3.Zero, up);
+        var right = new Vector3D(rotation.M11, rotation.M12, rotation.M13);
+        var lightUp = new Vector3D(rotation.M21, rotation.M22, rotation.M23);
+        var texel = 2.0 * extent / Size;
+        var u = Vector3D.Dot(cameraPosition, right);
+        var v = Vector3D.Dot(cameraPosition, lightUp);
+        var snapped = right * (Math.Round(u / texel) * texel - u) + lightUp * (Math.Round(v / texel) * texel - v);
+        var center = (Vector3)snapped; // camera-relative
+
+        var view = Matrix.CreateLookAt(center + toSun * LightDistance, center, up);
+        var projection = Matrix.CreateOrthographicOffCenter(-extent, extent, -extent, extent, 0.1f, 1200f);
+        projection.M33 = -projection.M33;
+        projection.M43 = 1f - projection.M43;
+        return view * projection;
+    }
+
     public static Matrix BuildViewProjection(Vector3D sunDirection, Vector3 center, float extent)
     {
         var toSun = (Vector3)(-sunDirection);

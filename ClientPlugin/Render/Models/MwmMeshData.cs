@@ -25,6 +25,10 @@ internal sealed class MwmMeshData
     // LOD1..N model files and the switching distances from the parent file's LODs tag
     public string[] LodModels;
     public float[] LodDistances;
+
+    // MWM "Sections" (named sub-meshes, e.g. one button of a button panel): absolute index ranges, used for
+    // highlights. Null when the model has none.
+    public Dictionary<string, (int IndexStart, int IndexCount)[]> Sections;
 }
 
 internal sealed class MwmPartData

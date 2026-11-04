@@ -156,7 +156,7 @@ internal sealed unsafe class GpuTextRenderer : IDisposable
             };
 
             VkPipeline created;
-            api.vkCreateComputePipelines(VkPipelineCache.Null, 1, &createInfo, null, &created)
+            api.vkCreateComputePipelines(context.Device.PipelineCache, 1, &createInfo, null, &created)
                 .CheckResult("vkCreateComputePipelines (text layout)");
             return created;
         }
@@ -179,7 +179,7 @@ internal sealed unsafe class GpuTextRenderer : IDisposable
     public void CreateFont(int id, RenderFont font)
     {
         var buffer = GpuBuffer.Create(context, HeaderSize + GlyphCount * GlyphStride + KernCount * KernCount * sizeof(float),
-            VkBufferUsageFlags.StorageBuffer, hostVisible: true);
+            VkBufferUsageFlags.StorageBuffer, hostVisible: true, deviceLocalPreferred: true);
         var header = (GpuFontHeader*)buffer.Mapped;
         *header = new GpuFontHeader
         {
@@ -352,7 +352,8 @@ internal sealed unsafe class GpuTextRenderer : IDisposable
         if (buffer != null && buffer.Size >= bytes)
             return;
         buffer?.Dispose();
-        buffer = GpuBuffer.Create(context, Math.Max(bytes, 4096), VkBufferUsageFlags.StorageBuffer, hostVisible: true);
+        buffer = GpuBuffer.Create(context, Math.Max(bytes, 4096), VkBufferUsageFlags.StorageBuffer, hostVisible: true,
+            deviceLocalPreferred: true);
     }
 
     public void Dispose()

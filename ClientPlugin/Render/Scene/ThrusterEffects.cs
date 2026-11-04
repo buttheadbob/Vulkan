@@ -82,9 +82,13 @@ internal sealed class ThrusterEffects
 
     public void Remove(uint id) => states.Remove(id);
 
+    // Reused every frame (no per-frame allocation); valid until the next call.
+    private readonly List<GpuLight> lightResult = new();
+
     public List<GpuLight> BuildLights(Vector3D cameraPosition, SceneActors actors)
     {
-        var result = new List<GpuLight>();
+        var result = lightResult;
+        result.Clear();
         foreach (var pair in states)
         {
             var state = pair.Value;
@@ -112,13 +116,29 @@ internal sealed class ThrusterEffects
         return result;
     }
 
+    private long lastDebugLog;
+    private int debugRecords;
+    private int debugFound;
+    private static readonly bool ForceActive = Environment.GetEnvironmentVariable("VULKAN_THRUSTERS_FORCE") == "1";
+
     public void Append(BillboardPass billboards, CameraState camera, SceneActors actors)
     {
+        debugRecords = debugFound = 0;
+        AppendInternal(billboards, camera, actors);
+        if (BillboardPass.DebugThrusters && debugRecords > 0)
+            RenderLog.Info($"Thruster records: {debugFound}/{debugRecords} found, occlusion visibility 0x{billboards.OcclusionVisibility:x}");
+        if (BillboardPass.DebugThrusters && Environment.TickCount64 - lastDebugLog > 5000)
+            lastDebugLog = Environment.TickCount64;
+    }
+
+    private void AppendInternal(BillboardPass billboards, CameraState camera, SceneActors actors)
+    {
         var now = clock.Elapsed.TotalSeconds;
+        var logThisFrame = BillboardPass.DebugThrusters && Environment.TickCount64 - lastDebugLog > 5000;
         foreach (var pair in states)
         {
             var state = pair.Value;
-            var forceActive = Environment.GetEnvironmentVariable("VULKAN_THRUSTERS_FORCE") == "1";
+            var forceActive = ForceActive;
             var strength = forceActive ? 1f : state.Strength;
             // Stock keeps the animator running at zero strength: the line flame disappears but
             // the point glow stays until the component is disabled (-1).
@@ -150,6 +170,13 @@ internal sealed class ThrusterEffects
             var pointColor = state.CurrentColor * pointMaterial.Color;
 
             var world = actors.GetWorldMatrix(actor);
+            var record = billboards.ActorRecord?.Invoke(pair.Key) ?? -1;
+            if (logThisFrame)
+            {
+                debugRecords++;
+                if (record >= 0)
+                    debugFound++;
+            }
             foreach (var flame in state.Flames)
             {
                 var position = (Vector3D)flame.Position;
@@ -166,13 +193,16 @@ internal sealed class ThrusterEffects
                 {
                     var origin = position - (Vector3D)direction * ((double)length * 0.25);
                     billboards.AddLineBillboard(state.FlameLengthMaterial, lengthColor, intensity,
-                        origin, direction, length, thickness * ThrustThickness);
+                        origin, direction, length, thickness * ThrustThickness, record);
                 }
 
+                if (logThisFrame)
+                    RenderLog.Info($"Thruster {pair.Key} flame at {position} (camera distance {(position - camera.Position).Length():F1} m) " +
+                                   $"radius {radius:F2} strength {strength:F2} actor {actor.Model}");
                 if (radius > 0f)
                 {
                     billboards.AddPointBillboard(state.FlamePointMaterial, pointColor, intensity,
-                        position, radius * ThrustThickness, 0f);
+                        position, radius * ThrustThickness, 0f, record);
                 }
             }
         }

@@ -6,10 +6,11 @@ import Common.Bindless;
 struct PushConstants
 {
     uint source;       // bindless slot of the source color target
-    float threshold;   // linear HDR bright-pass threshold
+    float threshold;   // stock BloomLumaThreshold (exposed luminance)
     float2 direction;  // texel-space blur direction
     uint oitAccum;
     uint oitReveal;
+    uint exposureTexture; // 1x1 linear exposure (Post/Exposure.slang)
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
@@ -51,16 +52,39 @@ float3 blur(float2 uv, float2 direction)
     return result;
 }
 
+float3 sceneColor(float2 uv)
+{
+    float3 color = sampleTexture(push.source, SamplerSlot.LinearClamp, uv).rgb;
+    float4 accum = sampleTexture(push.oitAccum, SamplerSlot.LinearClamp, uv);
+    float reveal = saturate(sampleTexture(push.oitReveal, SamplerSlot.LinearClamp, uv).r);
+    float3 oitColor = accum.rgb / max(accum.a, 1e-4);
+    float oitAlpha = 1.0 - reveal;
+    return color * (1.0 - oitAlpha) + oitColor * oitAlpha;
+}
+
+// Stock Postprocess/Bloom/Init.hlsl BrightPass2: four taps around the half-resolution texel; each tap's bloom amount
+// is saturate((exposed luminance - BloomLumaThreshold) / 2) and the amounts are multiplied, so only areas bright
+// across the whole footprint bloom (no halo from single bright pixels). Output stays unexposed (the composite
+// exposes the scene and the bloom together). Not ported: the depth falloff and the G-buffer emissive mask.
 [shader("fragment")]
 float4 prefilterMain(VertexOutput input) : SV_Target0
 {
-    float3 color = sampleTexture(push.source, SamplerSlot.LinearClamp, input.uv).rgb;
-    float4 accum = sampleTexture(push.oitAccum, SamplerSlot.LinearClamp, input.uv);
-    float reveal = saturate(sampleTexture(push.oitReveal, SamplerSlot.LinearClamp, input.uv).r);
-    float3 oitColor = accum.rgb / max(accum.a, 1e-4);
-    float oitAlpha = 1.0 - reveal;
-    color = color * (1.0 - oitAlpha) + oitColor * oitAlpha;
-    return float4(brightPass(color), 1.0);
+    float exposure = sampleTextureLevel(push.exposureTexture, SamplerSlot.PointClamp, float2(0.5, 0.5), 0.0).r;
+    uint width, height;
+    textures[NonUniformResourceIndex(push.source)].GetDimensions(width, height);
+    float2 texel = 1.0 / float2(width, height);
+    const float2 offsets[4] = { float2(-1.0, 1.0), float2(1.0, 1.0), float2(-1.0, -1.0), float2(1.0, -1.0) };
+    float3 colorSum = 0.0;
+    float weight = 1.0;
+    [unroll]
+    for (uint i = 0; i < 4; i++)
+    {
+        float3 color = sceneColor(input.uv + offsets[i] * texel);
+        float luminance = dot(color * exposure, float3(0.2126, 0.7152, 0.0722));
+        weight *= saturate((luminance - push.threshold) / 2.0);
+        colorSum += color;
+    }
+    return float4(colorSum / 4.0 * weight, 1.0);
 }
 
 [shader("fragment")]

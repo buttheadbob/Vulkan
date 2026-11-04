@@ -7,235 +7,102 @@
 
 ## Start here
 
-**Session handoff (2026-10-29):** Weather particles: the root cause of “looking around changes the
-direction of the particles” was found and fixed; **the user confirmed the fix while watching the test run**. `ParticlePass.Row()` built the
-shader's projection rows from the *untransposed* `camera.ViewProjectionAt0`, while `ParticleRender.slang` computes
-`clip = (dot(p,row0), dot(p,row1), ...)` like every other pass (CameraState/DebugDrawPass transpose first). Every
-particle was therefore projected through VP^T (`clip.w = near * world z`), so particle positions and quad/streak
-directions warped as the camera rotated. All earlier orientation experiments (2026-10-24/25) were judged through that
-broken projection; the current model matches stock: world-fixed particles (camera-delta subtraction, as stock
-`cameraPositionDelta`), emitter rotation from local planet gravity (same as stock `CreateFromDir(m_gravityVector)`),
-and stock camera-up billboards. Verified by captures with the new renderer-side turning camera
-(`VULKAN_DEBUG_TURN=<yaw deg/s>,<pitch amplitude deg>[,<eye height m>]`): snow is evenly distributed at pitch
--41..+43° and rain streaks over dark geometry follow planet-down plus the RainHeavy wind lean. Remaining weather work: soft-depth/OIT compositing (`VULKAN_SOFT_PARTICLES=1`,
-unverified), particle lights, weather fog (`UpdateFogSettings` / `UpdateCloudLayerFogFlag`), lightning verification,
-and the alive-list growth noted in the session log.
+**Working status (updated 2026-11-04).** The renderer is feature-complete against stock for everything the game
+sends through the render-message boundary except video playback, and goes beyond stock with TAA/temporal upscaling,
+ray-traced shadows/AO/reflections, volumetric lighting, HDR10 output and a tonemapper choice. Linux (RADV, RX 7900 XTX)
+is the only tested platform. Per-phase status is in [Phases](#phases); what the user still has to verify in game is the
+[User check list](#user-check-list); the history of every session is in the [Session log](#session-log).
 
-**Current state (through 2026-10-25):** Phase 0 and Phase 1 done (menus, HUD, text, Vulkan settings dialog all
-verified by the user; world load/save/reload works). Phase 2 first slice is implemented, builds clean and is
-**verified in game by frame capture**: camera + environment state, actor registry, background MWM loader (LOD0),
-texture kinds (model CM/Extensions sRGB, normal maps and alphamasks linear), forward opaque model pass with sun +
-ambient, cube-grid instancing (2 instance buffers, 18 instances captured; astronaut, armor blocks, cockpit and grid
-geometry all render, log clean), and an early placeholder ACES tonemap (superseded by the exposure/bloom path
-below). The renderer now has IBL/eye adaptation, transparency/OIT, skinning, culling/LOD and the GPU-driven path;
-the dynamic reflection probe now updates **one face per frame** with a current/target blend and a distance-based
-close/far mip tier (see the newest 2026-10-24 entry); **voxel planets/asteroids are always enabled** and now use
-stock ColorMetal/NormalGloss/Extensions textures through a triplanar material buffer, with GPU budget,
-device-fault reporting and a crash-loop marker; the voxel draw cap is now **65,536** (the old 8,192 cap truncated
-distant cells and made terrain disappear/flicker while moving); **the tree-camera GPUVM page fault is fixed** (a skinned-actor
-visibility refresh re-enabled actors with a missing instance buffer, so instanced draws fetched the instance buffer
-at address 0; GPU culling now validates draw pointers/material slots and the vertex shaders reject null draw data);
-**environment trees now render through the generic-instance path** (the old tree pipeline) with per-instance
-matrices decoded in the model and shadow shaders, and the sector culling bounds are rebuilt from those instance
-matrices instead of the unreliable message AABB (see the newest 2026-10-24 entry); generic instances are now
-frustum-culled per instance and compacted each frame, and the instance rotation is decoded with the correct
-column/row convention (untilted lake views previously masked the transpose; trees no longer lie flat on tilted
-terrain) — see the newest 2026-10-24 entry; voxel cell swaps are batched like stock so LOD changes no longer leave
-gaps, and voxel culling now uses the five-plane infinite-projection frustum and a closest-point distance test;
-the diagnostics overlay now reports fixed-column tree/grass/voxel counts; offline testing helpers
-(admin/menu hotkeys and the offline-owner patch) and a debug-draw sphere pass for planet placement previews are in;
-**planet atmospheres and cloud layers are implemented** (stock scattering constants and cloud-layer shader ported;
-verified by capture), and **GPU weather particles** are now rendered from the game's own particle-effect data
-(`WM_Rain`, `WM_SnowSlow`, `WM_Hailstorm`, ...) with stock billboard/streak rendering and atlas textures; weather fog
-(`UpdateFogSettings`), soft/OIT particles and particle lights, foliage billboards/grass and voxel shadows remain;
-sun shadows are opt-in
-and validated below. **Monitor selection fixed and verified by the user across restarts** (2026-10-17): the adapter (game
-"Video Adapter", an adapter+output pair) is now forwarded on adapter changes too, and the SDL window targets the
-matching display so fullscreen lands on the selected monitor. The world correctness pass is also in: all MWM LODs
-load (SquarePlate 2, Cockpit 4, astronaut 3, EdgeStraight 3; zero warnings), per-actor LOD selection with the
-stock distance formula and 10% hysteresis, infinite far-plane frustum culling, `MaxViewDistance` culling, and
-D3D-matching clockwise front-face culling (`FrontFace=Clockwise`, back culling). Verified in game: 47-59 draws
-depending on view, 1 culled when looking away, solid blocks with no holes, clean log. **Static IBL is also in**:
-the `BackgroundCube` skybox is drawn as the depth-less background, `BackgroundCubeIndirect.dds` (10 prefiltered
-mips) provides diffuse irradiance and roughness-based sky reflections, and `ambient_brdf.dds` provides the
-split-sum BRDF; the game's 0.02 probe ambient floor is kept as a minimum. Verified by capture (stars/nebula,
-cockpit reflections, correct texture loading: IBL slot 1 with 10 mips, BRDF ready within 0.3 s). **Transparent
-materials are implemented and verified** (cockpit windows are visible; the stock material's `ColorAdd.a`
-contributes to transparency, which was the missing piece). **Character parenting is fixed** (`CreateManualCullObject`
-/ `SetParentCullObject` hierarchy; the camera now moves the character) and per-material visibility flags work.
-**GPU skinning is implemented**: the MWM skinned vertex buffer feeds a compute pass that deforms vertices with the
-per-actor bone palette (skin transforms built from `SetCharacterSkeleton` + `SetCharacterTransforms`) into the
-normal static vertex layout; the forward pass is unchanged. The critical missing link was **visibility output**:
-the game only calls `Render.Draw()` (and thus sends `SetCharacterTransforms`) for IDs in
-`MyRenderProxy.VisibleObjectsWrite`, so `ModelPass` now reports every visible actor with `SetVisibilityUpdates`.
-The character appears and is correctly posed/animates; the skinning position bug (dropped bone translations from
-row 3) is fixed. The bone palette is now also assembled on the GPU (`Scene/BonePalette.slang`); only the small
-input arrays are uploaded. `MetalnessColorable` now controls stock's metalness-based coloring reduction. **Cockpit/
-LCD texture changes** (`ChangeMaterialTexture` + generated offscreen textures +
-per-material Visible flags) are implemented; need an inside-cockpit check. **GPU-driven opaque rendering is in**:
-opaque non-skinned actors (including instanced cubes and static groups) are cached as **persistent part records**
-(material, vertex/index addresses, index range) and **LOD ranges**; the per-frame upload is only actor world/colour/
-bounds/visibility state. `Scene/Culling.slang` selects the LOD on the GPU with the stock distance formula and 10%
-hysteresis (per-actor LOD state lives in a persistent buffer), frustum/view-distance-culls the actor, then appends
-one indirect command + per-draw data per part into cull/no-cull buckets. The CPU issues two
-`vkCmdDrawIndirectCount` calls instead of one draw per part (captured scene: 3152 cached parts, 13 total draw calls,
-2 indirect). Instanced cube actors use the same buckets (the command carries the instance count and the draw data
-carries the instance pointer/range). Skinned actors and transparent parts keep the direct/OIT paths. **OIT is implemented**: transparent parts render order-independently into RGBA16F accumulation +
-R16F revealage targets (depth read-only), and the composite resolves them over the opaque HDR color; the CPU sort is
-gone. **Dynamic point/spot lights are implemented**: `CreateRenderLight`/`UpdateRenderLight` feed the 64 nearest
-camera-relative lights; block-local positions and directions are transformed through the parent cull object, and
-the forward shader applies each light's color/intensity, range, falloff, gloss/diffuse factors, point offset and
-spot cone. `AddRuntimeModel` (mod runtime meshes, material lookup by name, replacement alias), `UnloadTextures` and
-`DeprioritizeTextures` are handled too. **Exposure now follows the game's postprocess settings**: the constant/eye-
-adaptation formula from the shipped `CalculateExposure`, a sparse scene-luminance pass into a 1x1 exposure texture,
-Hable tonemapping with the world's white point, and world `BloomEmissiveness` (120 in the test world) multiplying
-emissive radiance, so battery/LED indicators stay bright in shadow. The test world's eye adaptation is enabled; a
-user `ExposureScale` multiplier remains until full histogram adaptation and stock multi-scale bloom are implemented. **LCD apps are fixed and verified**: the Linux platform's
-`GetMemoryBudgetForGeneratedTextures()` reports 0, so `MySessionComponentPanels` never counted any panel as visible
-and every working screen stayed on the Online texture. A Harmony patch sets the session component's budget to
-1 GiB; the game then creates the generated textures, renders sprites/text offscreen, and swaps `ScreenArea` to them
-(verified: "This Is A Test" text and the cockpit script screens). Fonts now load synchronously and offscreen jobs
-retry while a generated target is still being created. The persistent opaque part cache and GPU LOD selection are in
-place; skinned actors and transparent parts keep the direct/OIT paths, and the per-frame actor state is still
-uploaded from the CPU. **Automated tests** now work via
-`VULKAN_AUTOLOAD=<seconds>`; `VULKAN_DEBUG_LOOKAT=<model substring>` (or `*` for the nearest non-character mesh)
-frames the nearest matching actor for visual checks, with `VULKAN_DEBUG_DARK=1`, `VULKAN_DEBUG_TOP=1` and
-`VULKAN_DEBUG_DISTANCE=<m>`; `VULKAN_STOCK_SCREENSHOT=<path>` captures the active renderer for stock references.
-A first **HDR bloom pass** is in (half-resolution bright pass + separable blur +
-composite add; `BloomScale` slider); matching stock's multi-scale prefilter/cascaded blur remains. A dynamic scene probe now exists
-(**live** whole-cube capture every frame, 128-512², single-sample and no shadow sampling, with thruster/glow
-billboards); the hard sun terminator on the dark side still leans on the ambient floor until the probe is
-validated across more scenes.
-Never run git; the user commits. **2026-10-22 additions:** deferred G-buffer2 reflections with screen-space ship
-reflection (quality slider), stock Phong direct specular, restored stock normal mapping, 2x/4x/8x MSAA for opaque
-geometry, OIT-aware bloom, ion glow cores, and independent plugin exposure/LOD/VSync settings. The screen-space
-emission bounce was removed after it ghosted bright structure across the scene; it needs an emissive-only, blurred
-source before it can return. See the newest session-log entry for details and remaining verification.
+**What was worked on last.**
+- 2026-11-04 (fidelity + lighting-regression session, user present, all A1-follow-up; **A2 has NOT started**): in order: LCD reflections
+  show the screen content (per-actor RT geometry variants); desk speckle (gloss filter in the composite); curved-block reflection facets
+  (no geometric-normal lookup); block lamps missing (`SceneLights` sort bug, uploaded list was unsorted); camera-centred probe no longer
+  lights rough surfaces (static IBL, live probe only for gloss >= ~0.7); **point-light RT shadows**: per-light 64-bit mask with stable
+  slots instead of 4 distance-ranked channels (their flipping was the "drastic lighting change 0.5 m forward"), terminator bias for
+  curved meshes; **blocky curved blocks** = flat facet N.L in the dynamic-light loop, now the smooth normal; **jagged edges on bevels/
+  grooves** = quarter-resolution RT GI (the Medium tier) upsampled to 4K, Medium is now half resolution (Low keeps quarter); GI upsample is
+  plane-aware; shadow-mask bits are bilinear depth-matched taps. **Test runs no longer write the user's world** (the game saves on exit:
+  my earlier runs had persisted the spectator camera; the save was restored from the game's own `Backup/`). **Method that works now:**
+  user's saved character view = run with NO pose (character camera, primary); for a head-free view of the same spot use
+  `VULKAN_TEST_POSE=<pose of the character eye>` + `VULKAN_TEST_POSE_AWAY=300`; vanilla at the same pose with `<Renderer>DirectX11</Renderer>`.
+  **Open (priority):** (1) our scene is grey/darker where vanilla is blue-teal lit and ~1.3-1.7x brighter (colour of ambient/lamp response; the
+  RT GI negative term takes ~25 % of the ambient everywhere - check against RTAO double counting); (2) only the 64 nearest of ~300 lights are
+  uploaded (cut ~27 m): needs index-list clustering beyond 64 (masks are 64-bit in cull, clusters, volumetric, RT mask); (3) white panels
+  have weaker normal-map relief than vanilla and the cyan door glow is missing; (4) walking stutter and the AO on/off colour flip are
+  unverified; (5) NVIDIA test machine for DLSS (question to the user, unanswered). Then continue the dependency-ordered plan with **A2**.
+- 2026-11-03 (performance + noise session, user present): the user's saved ship-bridge view ran at 7 fps with reflections High,
+  GI Medium, AO Medium (their config; shipped defaults are Low/Off/Low, nothing debug was on) and showed coloured/dark speckle.
+  Measured with `VULKAN_GPU_PROFILE=1`: ray cost scaled with the TLAS instance count (every block is one instance: 112k-175k,
+  half of them > 1.5 km away; 175k = 146 ms, 112k = 39 ms for the same settings) and reflections traced every pixel with
+  gloss >= 0.5 (62 ms). **Fixed:** reflections only on near-mirror surfaces (trace gloss 0.72/0.78/0.85, blend 0.72-0.92, blurred by
+  roughness - dull panels no longer look like mirrors) -> 62 ms to 1.6 ms; TLAS instance range limit 1500 m
+  (`VULKAN_RT_RANGE`, 0 = unlimited; terrain cells stay); TLAS built PreferFastTrace; GI speckle (3x3 depth-matched history
+  gather + firefly clamp in `RtGi.slang`); RT AO speckle (accumulated over frames with depth-matched history, 1/1/2 rays,
+  target is now RG16F r=AO g=view depth, ping-pong); **adaptive ray tracing governor** (`RtGovernor.cs`, option *Adaptive ray
+  tracing*, default on; a safety net for changing scenes, NOT a substitute for baseline speed: it lowers the costliest RT/volumetric
+  level when the smoothed GPU frame exceeds 16.7 ms (33 ms with the 30 fps limit), raises it after ~15 s of headroom, logs every
+  step and shows "RT lowered" on the overlay). Same config now 28 ms (was 146). Overlay counters are no longer summed over the
+  three cull dispatches (main / occlusion phase 2 / probe face): the jumping 5M-10M triangles and 17k-30k culled were the probe
+  face and occlusion re-draws added to the main pass; the main pass alone is steady (14.4k visible / 7.3k culled actors, 6.3M
+  triangles, 6.2k parts). New logs under `VULKAN_GPU_PROFILE=1`: `Scene counts`, `TLAS instances` (by kind and distance),
+  `Cull dispatches` (per dispatch, six consecutive frames).
+- 2026-11-01 (unattended, long session; user away, review session next): **method** - a game-side identical camera pose for stock
+  and Vulkan (`VULKAN_TEST_POSE`, see *How to build, run and test* and the session log) plus isolation views (space, straight up, 45 deg,
+  horizontal, straight down, toward the sun, orbit, night) turned the old "grass/sky brightness gap" into concrete bugs. **Fixed
+  and verified:** skybox orientation (transposed matrix), volumetric lighting washing out space and double counting the sky (now
+  opt-in, geometry only), atmosphere density LUT (night twilight glow), Mie phase clamp (sun glow 2x too big), planet spherize (smooth limb), **RTAO
+  blacking out mid-distance terrain** (default-on feature), **see-through tree canopies** (leaf cards were back-face culled; now two-sided like stock) plus material AO on the sun, aerial perspective checked OK. **New features:** ray-traced
+  diffuse GI with emissive bounce (off by default), screen-space contact shadows (default 1). Khronos validation run: clean.
+  Everything is itemised in `Docs/Review-TODO.md` for the review session.
+- 2026-11-01 (unattended, short): baseline check, stock-vs-ours reference captures, documentation cleanup.
+- 2026-10-31 evening: ray-traced reflections/AO, volumetric lighting, HDR10, tonemapper option, chromatic aberration,
+  stock bloom size, probe lobe prefiltering; fireworks/particle fixes; Environment settings tab.
+- 2026-10-31 unattended: every render message audited; screenshots, pipeline cache, all particle effects, decals,
+  outlines, holograms, spotlight shadows, TAAU + CAS, night lighting.
 
-**Sun shadows: cascaded and LOD-stable (2026-10-21, quality-distance rework 2026-10-23).** Close-up feedback
-(blocky edges, LOD pop, dither) replaced the single 100 m map with cascaded reverse-Z shadows. The current version
-uses **four 4096² cascades** whose split ends and light-space extents are fitted to the camera frustum every frame.
-The earlier fixed `1.35 * split` extents wasted more than half of a typical map, which made a 15-40 m view step onto
-coarse texels and read as large blocks. The **Shadow distance** slider (50-1000 m, default 250 m) sets where shadows
-stop; the near cascade stays at 15 m and the two middle cascades are capped (70/300 m) so increasing the slider does
-not degrade close texels. A **separate GPU caster bucket uses LOD0 regardless of the forward LOD**, so a ship at LOD1+ keeps its
-shadow silhouette. Sampling is a **fixed 16-tap Poisson PCF with bilinear depth** (4/3.2/2.4-texel radius by
-cascade), slope-scaled bias and the **camera-oriented face normal** for offset/bias; per-pixel stochastic rotation
-was removed because without TAA it read as static. Casters are alpha-tested (`shadowFragment`), the main shadow
-pipeline back-face culls, and a no-cull variant handles two-sided parts. Matrices are texel-snapped.
+**What remains (priority order).**
+0. **Baseline performance in the dense-ship view (user: the governor must not replace fast code).** At the user's config, no RT
+   limiting, the frame is ~28 ms: opaque models 8.4 (6.3M triangles, 6.2k parts - LOD is not the lever: ModelDetail 1 vs 4
+   made no difference), RT GI 4.2, AO 1.9, TLAS 1.6 + CPU 1.8, volumetric 1.9, shadows 2.0, cull 0.9 + occlusion-cull 0.6, probe
+   1-3 (6 faces, up to 1.9M triangles/22k parts on a face frame). Ideas, biggest first: per-grid merged BLAS instead of one TLAS
+   instance per block (50k+ instances within 150 m of the camera is why ray cost explodes; also cuts the 1.6 ms TLAS build and
+   enables RT on bigger grids); occlusion/frustum culling that skips actors culled last frame when camera and actor are still
+   (all three cull dispatches visit all ~50k actors; phase 2 finds 0-3); fewer triangles in the opaque pass (cluster/hierarchical
+   culling, meshlet LOD, interior-block hiding); the probe face rendering up to 1.9M triangles every cycle (coarser LOD or
+   static-cache the probe in a still scene); TLAS emission is one thread per actor (looping over all of a grid's instances);
+   parallelise per instance. A Radeon Raytracing Analyzer/RGP capture would show the BVH/traversal cost directly.
+   Non-RT GI for weaker GPUs is requested (user, 2026-11-03): screen-space GI (depth + previous colour) first, a probe grid later.
+1. **User verification** of `Docs/Review-TODO.md` and the [User check list](#user-check-list).
+2. **Open fidelity findings against stock** (method: `VULKAN_TEST_POSE` + `VULKAN_STOCK_SCREENSHOT`, see the 2026-11-01 session log):
+   - **grass blades from above** are ~2.8x too bright in radiance and flat (terrain alone matches within 2 %; ruled out: AO, ambient,
+     Enhanced foliage, blade tilt, sun scale, atmosphere; stock has no blade shadows); at oblique angles it is close (+25 % near);
+   - **tree canopies**: density fixed (two-sided leaf cards); leaves are still ~1.5x brighter/yellower than stock in sunlit canopies and shaded surfaces (deck/hull/tree interiors) are 20-25 % brighter and bluer (dynamic probe ambient);
+   - **orbit view**: a stray blue lumpy body next to the planet appears only with the ray-tracing data initialised (finer LOD cells
+     drawn at the wrong place; it needs RT sun shadows or RT reflections on, not RTAO alone, and it exists on the GPU and CPU draw paths and 2 minutes after the jump) - suspects in `VoxelPass` BLAS enqueue/AppendRtInstances or the RT shadow/reflection passes;
+   - **sun lens streak** (the game's flare/glare system with occlusion queries) not implemented;
+   - glass bullet-hole cracks fainter than vanilla; reflection calibration on large close surfaces; OIT sorting of transparent decals.
+3. **Quality features not started:** GTAO (for GPUs without ray tracing), GI consumption on grass/decals, a spatial denoiser for the GI,
+   LOD1+ shadow verification, skinned/transparent shadow casters, rock/pebble foliage, near-cascade static shadow re-render spike,
+   probe/shadow/sky voxel views still on the CPU draw path (also not spherized), the shafts-only volumetric (no uniform haze).
+4. **Large plan items not started** (see [Agreed plan: beyond stock](#agreed-plan-beyond-stock-2026-10-30)): DDGI probes / ReSTIR GI,
+   virtual geometry (clusters, grid proxies, continuous LOD, visibility buffer), async compute queue, FSR 3 library / frame
+   generation / dynamic resolution, frame graph, texture streaming and VRAM budgets, CPU SIMD pass. Performance: ~17-20 ms at 4K in the
+   grid view (opaque models ~5 ms, shadows ~2 ms, TLAS 1.5 ms) vs stock ~13 ms.
+5. **Blocked on the user:** video playback (needs a decoder decision: own FFmpeg/Media Foundation or a LinuxCompat API),
+   and the Windows test pass (needs a Windows machine). **.NET Framework / Pulsar Legacy support is dropped for good
+   (user, 2026-11-03)**: net10 only.
 
-The **diamond/line on individual red panels** was bad model vertex normals: across the bevel they point away from
-the sun, so a large area read unlit. Diffuse, specular, IBL/ambient-specular and the shadow offset/bias now all use
-the camera-oriented triangle face normal; the normal map supplies Toksvig gloss only. The old two-sided
-geometric-normal flip is gone. An `albedo * 0.25 * AmbientScale` floor stands in for the missing dynamic probe and
-makes the **Ambient** slider effective. The two-sided front/back choice uses the face normal, so grazing angles no
-longer dither. Verified in `/tmp/vk_faceall.png`, `/tmp/vk_ambient25.png`, `/tmp/vk_shadowface.png`/`_off.png` and
-the final cascade capture `/tmp/vk_wide_restored.png`.
+**Known gaps / limits.** Particle depth
+collision uses the depth buffer only; Exposure in the user's saved config is 1.0 (check the file if daytime looks dark);
+performance in the large-grid view ~48 fps vs stock ~76 (2026-10-30; later work reduced GPU time further - re-measure
+with `VULKAN_GPU_PROFILE=1`).
 
-Remaining: verify LOD1+ on the user's ship, contact shadows/SSAO for vertical junctions, near-cascade
-resolution/quality slider, skinned/transparent casters; RT shadows later. Captures: `/tmp/vk_fixed.png` and
-`/tmp/vk_fixed_shadows.png` (after the face-normal fix, shadows off/on), `/tmp/vk_facediffuse2.png` (same, with
-ambient floor), `/tmp/vk_ambient_same.png` (ambient proof), `/tmp/vk_faceall.png` (face normal for all lighting),
-`/tmp/vk_ambient25.png` (0.25 floor), `/tmp/vk_shadowface.png` / `_off.png` (face-normal shadow offset, shadows
-on/off), `/tmp/vk_twosided_geom.png` (cascaded close-up after the two-sided fix),
-`/tmp/vk_geomnormal_factor.png` (factor view), `/tmp/vk_lod60_factor.png` (60 m sun-side factor),
-`/tmp/vk_lod60_dark.png` (60 m dark side), `/tmp/vk_test_shadow_on.png` / `_off.png` (on/off),
-`/tmp/vk_shadow_side_sun3.png` (test platform), `/tmp/vk_wide.png` (first wide-extent capture) and
-`/tmp/vk_wide_restored.png` (same camera after restoring the extents).
+**Reading guide.** Stable reference: [How to build, run and test](#how-to-build-run-and-test), [Decisions](#decisions),
+[Our code map](#our-code-map), [Architecture](#architecture) (including the invariants - read these before touching
+frame flow or descriptors), [World message spec](#world-message-spec). The older per-session handoff paragraphs that used
+to live in this section are kept verbatim in the [Handoff archive](#handoff-archive-historical) below the phases: they
+explain why things are the way they are but are **not** a to-do list.
 
-**Latest text/UI and diagnostics state (2026-10-18):** GPU text is live for HUD, chat, notifications and the
-diagnostics overlay; the overlay has a rolling 60 s history, GPU triangle/part/cull counts, device-local GPU
-memory with usage percent, GPU text counts and actual frame-generation time. `Config.FrameLimit` offers
-`Unlimited`, `Fps30`, `Fps60`, `Fps120` and `Fps240`; the observed 120 fps is VSync/FIFO at the monitor refresh,
-so higher/unlimited needs VSync off. Build and shader check are clean.
-
-**Async asset uploads are in (2026-10-19).** GPU copies now run on a **dedicated transfer queue**
-(RADV exposes family 1; the RX 7900 XTX uses it) with a timeline semaphore: the graphics submission
-waits on the batch value, so the copy engine overlaps the previous frame and the CPU never blocks on
-a transfer. Resources are created with concurrent sharing when the transfer family differs. Model GPU
-building (vertex/skinned/index packing, buffer allocation and worker-side staging) runs on up to three
-worker threads; the render thread only publishes the result and records the copies. Texture uploads
-are time-budgeted (4 ms/frame), model publishing/startup 2 ms, instance buffers coalesce to one upload
-per buffer per frame, and the persistent part cache waits for a quiet frame (rebuilds at most every
-0.75 s, forced after 1.5 s of continuous changes). Per-texture `ChangeMaterialTexture` logging was
-removed (it wrote hundreds of thousands of lines during a large paste). Verified in the user's world:
-9,728 actors / 130,779 GPU parts / 72,032 instances render correctly with the large grid loaded,
-no log errors, and the 60 s frame max dropped to ~50 ms (was a multi-second UI freeze). The remaining
-~50-123 ms cost is the full part-cache rebuild; incremental append is the next optimization.
-
-**Block paints and skins are verified (2026-10-18).** Space Engineers stores a block's paint as a
-`ColorMaskHSV` **delta**, not a final colour; stock `ColorizeGray` adds
-`TextureDebugMultipliers.ColorizeHSV = (0, 0.8, -0.1)` before converting HSV back to RGB. Our shader
-had omitted that conversion, so the user's applied colours collapsed to grey. With the stock conversion
-restored, the saved green world renders green (capture verified), and the user changed a battery to red
-in game and confirmed it displays correctly. `ChangeMaterialTexture` and `UpdateRenderEntity` updates
-that arrive before `CreateRenderEntity` are now held in pending state and applied at creation (skins
-included); the CarbonFibre skin pattern is visible. Slider values are GPU-resident in
-`GpuRenderSettings` (set 0 binding 3) and only uploaded when `Config.PropertyChanged` fires; slider tuning
-has no per-frame CPU reads or transfers. Frame-limit and diagnostics visibility are polled per frame.
-
-**Decals, seam and current focus (2026-10-18).** `DECAL_CUTOUT` parts (cockpit/battery `Paneling*`/`Decals`)
-now render through the opaque alpha-masked path with stock `clip(alphamask - 0.5)` and the stock `+0.0001`
-clip-space depth nudge (`MaterialFlags.Decal`); they are cached as normal `GpuScenePart`s, so the GPU-driven
-path handles them too. Verified by automated capture in the user's world (`/tmp/vk_decals.png`): the battery
-front's inset panel outline and screws, the respawn pod's white light strips/vents and the battery cylinder's
-`DANGER HIGH VOLTAGE` decal + grille now appear; 9 actors / 162 GPU parts / 12 draws, no log errors. The
-derivative-tangent path stays: the old centre seam is no longer visible on the battery front, though the
-respawn pod front is still in shadow in the current camera, so a lit-front capture is still desirable.
-The new stock reference is the user's `/tmp/ai-chat-custom-attachment-temp-file-3b729709-...png` (green
-respawn pod + green battery); the in-game red battery is intentional and correct. Remaining visual gap versus
-that reference: our unlit faces are much darker (no dynamic scene probe yet) and the provisional
-`ExposureScale=0.5` / `Specular=1` / `Reflection=1` defaults still read brighter and harsher than stock.
-
-**Two-sided per-block lighting fixed (2026-10-19).** The hangar door was fully direct-lit from the
-shadow side because the MWM normal belongs to the authored front face, while no-back-face-cull actors also
-draw the visible back face with that same normal. `Model.slang` now aligns the normal with the view vector
-after the normal map (`if (dot(n, toCamera) < 0) n = -n`) before evaluating sun/ambient lobes. This is
-per-visible-surface two-sided lighting, not a shadow pass: the side is chosen from the camera-oriented face normal, so
-normal-map detail cannot flicker the front/back decision; correctly authored front faces are unchanged.
-`FrontFace=Clockwise` is retained; a CCW experiment swapped every door face and was reverted. An IBL
-diffuse-ambient experiment washed the whole grid out and was reverted; the stock `AmbientForwardPass` /
-`AmbientMinClamp` floor (0.02) remains. Verified with the debug dark/sun-side cameras: direct-only hangar
-door is black from the dark side and bright red from the sun side; player capture shows the expected lit
-rims and dark visible faces. Frame ~2.9 ms CPU / 4.7 ms GPU during capture; build and shader check clean.
-Temporary lighting diagnostics and the flip env flags were removed. No shadow work and no git operations.
-
-**Immediate next steps:**
-0. **Next (2026-10-30 handoff):** SSAO is in; next calibrate grazing-angle reflection strength (dark deck 89 vs
-   stock 48), water reflection and paint saturation against
-   `stock_clear`-style captures (`VULKAN_TEST_WEATHER=Clear` + `VULKAN_STOCK_SCREENSHOT` with the config switched
-   to DirectX11 for one run). Performance: 47-50 fps vs stock ~76 in the large-grid view; opaque pass 9.5 ms
-   (~5 ms geometry for ~40 M triangles, ~4.5 ms fragment) is the largest item; see the 2026-10-30 log entries.
-1. **Weather follow-up** (orientation fixed and user-verified; dead list/ping-pong pool, depth-tested soft particles,
-   Weather fog slider and voxel + grid sky occlusion are in and verified in a cave and under a grid roof,
-   2026-10-29): next the agreed **hybrid** (including a deliberate distant rain/snow veil, see the log): our own procedural shader rain/snow for unmodified stock
-   weather (with realism work: soft/crystalline snow, rain splashes from the occlusion-map surface, wet surfaces,
-   better lightning), stock-data particles for modded effects, plus a Shader/Stock setting. Particle lights and OIT
-   for the stock-data path remain.
-2. Calibrate exposure/specular/reflection against the stock reference with a lit camera (ideally on the
-   respawn pod front), then set the defaults.
-3. **Shadow quality follow-up**: verify the new LOD0 caster bucket at LOD1+ on the user's ship; tune near-cascade
-   resolution/filter width; add contact shadows/SSAO for vertical junctions; then skinned/transparent casters and
-   a quality slider. The cascaded pass is opt-in and documented above.
-4. **Dynamic reflection probe follow-up**: validate one-face current/target blending and close/far mip quality at
-   the user's 4K viewpoint; add GGX prefiltering if box mips are too soft.
-5. Resume the larger roadmap items below.
-
-**Next tasks, in order:**
-1. **Lighting calibration** (above) against the stock reference, then validate the dynamic probe's contribution.
-2. **Finish the GPU-driven scene path**: persistent opaque parts, GPU LOD selection (stock hysteresis) and
-   static-group buckets are in. Remaining: make the part cache incremental (append new actors/ranges in place and
-   grow the host-visible buffers instead of rebuilding all 130k parts; the rebuild is now the largest load hitch at
-   ~50-123 ms), upload actor state only when it changes, move skinned actors and transparent parts into GPU buckets,
-   and keep the direct path only for unsupported techniques. Goal: no per-frame actor/part walk.
-3. **Voxel/foliage follow-up**: the tree-camera GPUVM fault is fixed (see the newest session entry). Continue with
-   foliage billboards/grass, atmosphere and voxel shadows; validate the new GPU draw/material validation in the
-   planet scene at 4K, and follow up on the validation-layer hazards listed in the newest entry.
-4. **G-buffer + motion vectors** (frame constants already carry the camera; add previous-frame matrices and the
-   MRT pass) so TAA/FSR/GI can build on it.
-5. Remaining Phase 2: static/merge groups, world sprites/particles; voxel ground textures are in (atmosphere, foliage billboards/grass and voxel shadows open); remaining Phase 1 odds: options
-   presets.
-6. When flying away, watch the LOD histogram in the diagnostics overlay to confirm LOD switching.
 
 **User preferences / rules (all sessions):**
 - Never run git commands. The user commits and pushes.
@@ -266,6 +133,8 @@ Temporary lighting diagnostics and the flip env flags were removed. No shadow wo
 | Frame capture | Run with `VULKAN_SCREENSHOT=/tmp/x.png VULKAN_SCREENSHOT_DELAY=25` (env vars); the renderer writes one PNG after the delay. View it with the Read tool. This is how to verify rendering without the user. |
 | Automatic test | Add `VULKAN_AUTOLOAD=<seconds>` to press **Continue Game** on the main menu automatically (last session), then combine with the frame capture env vars. Fully headless of user input: no clicking needed. |
 | Stock reference capture | `VULKAN_STOCK_SCREENSHOT=/tmp/stock.png` (+ optional `VULKAN_STOCK_SCREENSHOT_DELAY=<s>`) captures through the active renderer (DX11 or Vulkan) after auto-load, for side-by-side calibration. |
+| Same-pose stock comparison (2026-11-01) | Game-side hooks, identical in both renderers: `VULKAN_TEST_POSE=log` logs the camera (pos, look-at, up, FOV, aspect, far plane, game fog, planets, voxel maps) every 5 s; `VULKAN_TEST_POSE=x,y,z,tx,ty,tz,upx,upy,upz[,lift_m[,mode[,east_m]]]` puts the spectator camera there (mode 0 horizontal, 1 up, 2 up 45, 3 down, 4 down 45, 5 sun, 6 away from sun; lift 2000000 = space). The pose must be AWAY from the character (the head mesh and the floating body animate): the test world pose is `215911.0936,175818.6251,-279879.1573,215901.8451,175724.6501,-279846.2459,0.49532855,-0.330153,-0.80352265` (+ `,60,0` etc.). Also `VULKAN_TEST_FIXED_EXPOSURE=<lum>` (eye adaptation off), `VULKAN_TEST_NO_GRASS=1`, `VULKAN_TEST_NO_SSAO=1`, `VULKAN_TEST_DAYTIME=<fraction>` (0.5 = night; shot within ~20 s after the world loads), `VULKAN_TEST_WEATHER=...`. Recipe: back up `Vulkan.cfg`, set `<Renderer>DirectX11</Renderer>` for the stock run (and restore it), run `VULKAN_AUTOLOAD=5 VULKAN_TEST_POSE=... VULKAN_STOCK_SCREENSHOT=<png> VULKAN_STOCK_SCREENSHOT_DELAY=40`, kill after ~90 s with `kill -TERM $(pgrep Interim)` (never `pkill -f`). Stock screenshots are 1920x1080 (ours 3840x2160: resize before comparing); compare mean colours of identical regions (PIL); confirm from the log that both runs print the same pose/FOV/aspect. Run-to-run noise is +-5 % (clouds, wind). |
+| Test hooks added 2026-11-04 | `VULKAN_TEST_POSE_AWAY=<m>` (with `VULKAN_TEST_POSE`): the spectator camera is placed first, then the character is teleported away so the camera sits at the character's eyes without head/body; `VULKAN_TEST_MOVE=<m>[,<delay s>]` moves the character along the view (clips into geometry; rarely useful); `VULKAN_RT_POINT_SHADOWS=0` (point-light RT shadows off, A/B); **any run with `VULKAN_AUTOLOAD` disables world saving** (log: "Test run: world saving disabled") - the game otherwise saves on exit and persisted the spectator test camera into the user's save. Check `md5sum` of `~/.config/SpaceEngineers/Saves/<id>/<world>/Sandbox.sbc` before/after; the game's `Backup/<time>/` copies restore a damaged save. The user's saved character view is the primary test view (run without a pose); do not run several test scripts at once (a backgrounded script keeps launching runs after the game was killed). |
 | Stop the game | `kill -TERM $(pgrep Interim)`. **Never `pkill -f <pattern>`** — it matches the invoking shell's own command line and kills the tool shell instead. |
 | Logs | Game log (has `[Vulkan]` lines): newest `~/.config/SpaceEngineers/SpaceEngineers_*.log`; console: `~/.config/SpaceEngineers/Console_*.log` or redirect stdout. Pulsar log: `~/.local/share/PulsarRelease/Legacy/info.log` (plugin compile errors appear here). |
 | Pulsar dev folder config | `~/.local/share/PulsarRelease/Legacy/Sources/sources.xml` (`<LocalPlugin>` Folder=repo, File=`Vulkan.xml`) and `Legacy/Profiles/Current.xml` (`<DevFolder><LocalFolderConfig><Id>7C5A605C-1041-4C94-988A-5DF95F3145F8</Id>`). Already set up. |
@@ -278,7 +147,7 @@ not necessarily a renderer bug. Our renderer correctly drops actors/instance buf
 
 Expected/benign log noise: `Failed to load plugin 'libdecor-gtk.so'`; on exit the shell prints `Killed` (LinuxCompat
 ends the process with `Process.Kill()` in `MySandboxGame.ExitThreadSafe`; `DisposeDevice` does not run). The
-validation layer is **not installed** on the user's machine (`vulkan-validationlayers` package), so `Validation` does nothing yet.
+validation layer is **not installed** system-wide on the user's machine: download the `vulkan-validationlayers` package locally (see the table) to use `Validation`.
 
 Old/unused: `~/.local/share/Pulsar` (July native dev bundle, Pulsar v2.3.0, different dev-folder format: Id = folder
 name + `DataFile` in the profile) and its data in `~/.config/Pulsar`. Do not use.
@@ -300,11 +169,11 @@ Pulsar client plugin, that:
 
 | Topic | Decision |
 |-------|----------|
-| Runtime | Pulsar **Interim (.NET 10) only**, Windows and Linux. `net48`/Legacy dropped. `<Runtimes>CoreCLR</Runtimes>` in `Vulkan.xml` (Pulsar 2.4 IDs are `CLR`/`CoreCLR`/`Mono`; the template comment listing `NETCoreApp` is outdated and makes Pulsar skip the plugin **silently**). Target Pulsar **v2.4.3+**. |
+| Runtime | Pulsar **Interim (.NET 10) only**, Windows and Linux. `net48`/Legacy/.NET Framework **dropped for good (2026-11-03)**; C# 14 (`LangVersion` 14, Roslyn 5.0.0 in Pulsar's Compiler) and all .NET 10 APIs are allowed everywhere, no portability shims. `<Runtimes>CoreCLR</Runtimes>` in `Vulkan.xml` (Pulsar 2.4 IDs are `CLR`/`CoreCLR`/`Mono`; the template comment listing `NETCoreApp` is outdated and makes Pulsar skip the plugin **silently**). Target Pulsar **v2.4.3+**. |
 | Vulkan | **Vulkan 1.3** required. Binding: **Vortice.Vulkan 3.3.0** (`<NuGetReferences>` in `Vulkan.xml` + `PackageReference` in csproj); uses the system loader. Required device features: dynamicRendering, synchronization2, timelineSemaphore, bufferDeviceAddress, descriptor indexing set, shaderDrawParameters, textureCompressionBC, samplerAnisotropy, VK_KHR_swapchain. Software rasterizers (llvmpipe) are rejected. |
 | Code paths | One path. **No DXVK interop**, no D3D11 hybrid. |
 | Shaders | Written by us in **Slang** (`Shaders/*.slang`, modules + `import`, generics/interfaces instead of define permutations, real pointers for buffer device addresses). Compiled offline by `Tools/ShaderCompiler` with the pinned official `slangc` (v2026.20) into one SPIR-V module per file (all entry points), committed as generated `ReadOnlySpan<uint>` data plus entry-point name constants in `ShaderBytecode.g.cs`. Keen's shaders are an algorithm reference only, never copied or redistributed. (DXC/HLSL was tried first; switched to Slang 2026-10-17 at the user's request for cleaner, more modern code. Vortice.Dxc is broken on Linux: UTF-16 vs 4-byte wchar_t.) |
-| Upscaling | **AMD FSR 3** (MIT). No DLSS/XeSS (no NVIDIA licenses). FSR 4 is not open/MIT. |
+| Upscaling / frame generation | **Reopened 2026-11-03 (user): support every vendor's option behind one `IUpscaler` abstraction** - own TAAU (exists), AMD FSR (FidelityFX SDK, MIT), NVIDIA DLSS Super Resolution + DLAA, optionally Intel XeSS-SR; frame generation via FSR 3 FG (all GPUs) first, DLSS FG later. Earlier rule "no DLSS (no NVIDIA licences)" is superseded: the DLSS runtime is redistributable under NVIDIA's licence terms (ship only the runtime library + licence text; **verify the SDK `LICENSE.txt` and programming guide section 9.5 before shipping**). The dev machine is AMD: DLSS/XeSS paths cannot be tested here and need NVIDIA/Intel hardware or a tester. FSR 4 (ML) licence unverified; FSR 3 Vulkan backend availability must be checked in the current FidelityFX SDK. XeSS-FG/XeLL are DX12-only per Intel's table. |
 | Linux window | Provided by the **LinuxCompat** plugin (SDL3), a Pulsar core plugin on Linux. **Detected at runtime** (reflection), not a `<DependencyIds>` entry (that would force it on Windows players too). |
 | Hook timing | `IPlugin.Init` is too late (device exists by then). Harmony patches in category `VulkanEarly` are applied from `Preloader.Finish()`, which Pulsar runs before `Game.StartSpaceEngineers` (verified in Pulsar source and in game). |
 | Safety | Renderer choice is a config option (restart required). If the Vulkan probe fails, the stock D3D11 renderer starts. If device creation fails later, the config is switched to DirectX11 and a `MyRenderException` explains to restart. |
@@ -320,20 +189,26 @@ Pulsar client plugin, that:
 | Skinning | **All GPU**: the skinned MWM buffer (64 B/vertex with bone indices/weights) is deformed by a compute pass; a second compute pass (`BonePalette.slang`) assembles the model-bone palette (bind-inverse × absolute) on the GPU. The CPU only uploads the skeleton skin transforms, the per-frame absolute transforms and the model→skeleton index map. Output is the normal 32 B static vertex layout, so the forward pass is unchanged. The game calls `Render.Draw` only for IDs reported in `MyRenderProxy.VisibleObjectsWrite`, so visible IDs of actors with `SetVisibilityUpdates` are published each frame; without this the game never sends `SetCharacterTransforms`. |
 | Material coloring | `ColorMaskHSV` is a **delta from the grey/magenta paint base**, not a final colour. Stock `ColorizeGray` adds `TextureDebugMultipliers.ColorizeHSV` (default `(0, 0.8, -0.1)`) after zeroing the texture's HSV; we do the same. `RemoveMetalnessFromColoring` is applied unless the effective material flags include `RenderFlags.MetalnessColorable` (asset-modifier skins). Pre-create colour/skin messages are kept on a pending actor and applied at creation. |
 | Normal mapping | Opaque normal maps use the stock **derivative** tangent basis (`Geometry/PixelUtils.hlsli NormalBuildTangent` + `PixelTangentSpace`) ported to `Model.slang`, with `adjust_normalmap_no_precomputed_tangents` (`normalMap.x *= -1`) and stock `ToksvigGloss`. This deliberately ignores the per-vertex tangent/`tangent.w` path (`Normal()`), because the cockpit's mirrored UV halves produced a hard centre seam with it. The derivative path is verified clean on the battery front; the respawn pod front still needs a lit capture. |
-| Opaque lighting | Direct sun uses a GGX specular + Lambert diffuse model with stock `SurfaceAlbedo = baseColor * (1 - metalness)` and `SurfaceF0 = lerp(0.04, baseColor, metalness)`; ambient is the game's probe floor times the same albedo; IBL uses the prefiltered skybox + split-sum BRDF. Stock's Forward pass is Lambert-only, but the reference screenshot comes from the deferred PBR path, so specular/reflection are enabled by default (`SpecularScale=1`, `ReflectionScale=1`). Exposure default is provisionally `0.5`; the current captures are too bright versus the stock reference and still need calibration. |
+| RT reflections | A traced reflection ray is a perfect mirror, so it is used only where the surface really is near-mirror: trace threshold gloss 0.85 (Low) / 0.78 (Medium) / 0.72 (High), composite blend smoothstep(0.72, 0.92, gloss) and a roughness-scaled 5-tap blur of the traced result; everything duller keeps the roughness-filtered probe. (Before: gloss >= 0.5 fully replaced the probe - dull painted blocks looked like mirrors and 90 % of pixels were traced, 62 ms.) |
+| RT noise | Every stochastic RT term (GI, AO) goes through `SvgfDenoiser` (`Scene/Denoise.slang`): temporal accumulation with depth+normal-checked reprojection, per-pixel history length, luminance moments -> variance (spatial 5x5 estimate for fresh pixels), firefly clamp against the history's own variance, then 4-5 variance-guided 5x5 a-trous iterations (edge-stopping on depth, normal, luminance x filtered std-dev); iteration 0 is the next frame's history. The trace passes write only the raw estimate from the texel's centre pixel using a per-texel scrambled R2 low-discrepancy sequence. A cheap filter or a larger ray count is not an acceptable fix for noise; rays per pixel are budgeted. |
+| TLAS contents | One instance per block/tree/model within `VULKAN_RT_RANGE` (1500 m default) of the camera plus all terrain cells; PreferFastTrace. Ray cost grows steeply with the near instance count; merged per-grid BLAS is the planned structural fix. |
+| Adaptive RT governor | `RtGovernor` (config *Adaptive ray tracing*, default on): lowers the most expensive RT/volumetric feature one level while smoothed GPU frame > budget, raises after sustained headroom with exponential hold-off, logs every change, shows it on the overlay. Always-on GPU timestamps (silent `GpuProfiler`) feed it. It smooths scene-to-scene variation; baseline speed must come from the code. |
+| Relevance culling (user, 2026-11-03) | Work for anything that cannot change a pixel the player sees - directly (main view: frustum + Hi-Z occlusion), through its shadow (cascade light-space footprint), or through ray-traced/GI/reflection/probe contribution (TLAS range, size, probe range) - is skipped or throttled, on the GPU and on the CPU. Done: GPU frustum/occlusion/cascade-footprint culling (existing), TLAS instance range, **update throttle** (plain model actors that have been dynamic for 90+ frames, are > 30 m away and unseen for 20+ frames - per the GPU occlusion feedback read back 3 frames late - are rebuilt every 4th frame: ~450 turret parts the game updates every frame in the user's base), new actors start as dynamic shadow casters and learned constant movers never re-bake the static shadow layers (re-renders 70 -> 8 per 207 frames). Not yet: skipping/instance-LOD in the TLAS for small far unseen actors, dropping unseen dynamic casters from the dynamic shadow list, game-side culling (render messages for hidden objects cannot be avoided by us). |
+| Opaque lighting | Direct sun uses a GGX specular + Lambert diffuse model with stock `SurfaceAlbedo = baseColor * (1 - metalness)` and `SurfaceF0 = lerp(0.04, baseColor, metalness)`; ambient is the game's probe floor times the same albedo; IBL uses the prefiltered skybox + split-sum BRDF. Stock's Forward pass is Lambert-only, but the reference screenshot comes from the deferred PBR path, so specular/reflection are enabled by default (`SpecularScale=1`, `ReflectionScale=1`). Exposure default is `1.0` (2026-10-30): with stock histogram eye adaptation, 1.0 matches vanilla captures (0.5 was ~40 % too dark). |
+| OIT weighting | Every writer of the weighted OIT targets (glass, billboards, particles, glass decals) uses the stock `WeightedOITCendos` weight via `Shaders/Common/Oit.slang oitWeight` (2026-10-31). Mixing weight functions makes the writer with the larger scale swamp the others in the resolve's weighted average. |
 | Static decals | `DECAL_CUTOUT` parts (cockpit/battery `Paneling*`, `Decals`, etc.) render as alpha-masked opaque geometry through the same `Model.slang` pipeline: `clip(alphamask - 0.5)`, `MaterialFlags.AlphaMasked | Decal`, and the stock `+0.0001` clip-space depth nudge. They use the derivative normal path and are part of the persistent GPU-driven part cache. Blended (`DECAL`) and projected screen-space decals (`Decals.hlsl`) are still not implemented. |
-| Shadows | Four 4096² reverse-Z sun cascades (default splits 15/55/125/250 m, light 600 units away), opt-in via **Graphics > Vulkan Renderer > Shadows** or `VULKAN_SHADOWS=1` (restart required). **Shadow distance** slider (50-1000 m, default 250) controls where shadows end; split ends and light-space extents are fitted to the camera frustum each frame, with the near cascade fixed at 15 m and the middle two capped so 250 m quality does not collapse when the slider is raised. A separate LOD0 GPU caster bucket prevents shadows from disappearing when the forward pass switches to LOD1+; casters are camera-culled opaque parts with back-face culling for cull-enabled actors and an alpha-tested `shadowFragment`. Sampling is fixed 16-tap Poisson PCF with bilinear depth (4/3.2/2.6/2.2-texel radius), texel-snapped cascade centres, face-normal offset and slope-scaled bias. Still open: LOD1+ visual verification, contact shadows/SSAO, dark-side validation with the dynamic probe, skinned/transparent casters; RT shadows are Phase 6. The two-sided side decision uses the camera-oriented face normal, not the normal-mapped normal. |
-| User settings | All lighting/exposure/bloom sliders live in a persistent one-element `GpuRenderSettings` storage buffer (set 0 binding 3) once per device, not in per-frame constants. `Config.PropertyChanged` only sets a dirty flag; the render thread uploads the 48-byte block when it changes. Shaders read `renderSettings[0]` (sun/ambient/specular/metalness, emissive/lights/reflection/screen, exposure/bloom). Slider tuning has no per-frame CPU reads or transfers; the frame limit and diagnostics visibility are polled per frame. Defaults: Exposure 0.5, Specular 1, Reflections 1, Sun/Ambient/Metalness/Emissive/Lights 1, Screen 4, Bloom 0.2 (provisional until calibrated against the stock screenshot). **SSR** is off by default; **Reflection close/far distance**, **far blur**, **minimum blur** and **update blend** are live; Voxels are always enabled; there is no user toggle. **Light distance** (150-1000 m) and **Shadow distance** (50-1000 m, default 250) are separate render-thread settings; the former controls dynamic-light culling and the latter controls the sun cascades. Optional **Supersampling** (1.0-2.0, default 1.0, under Advanced) sizes the scene targets while the composite resolves them to the backbuffer. FXAA follows the game's Graphics > Anti-aliasing setting (None/FXAA), with a **Low/Medium/High/Very high** quality slider; Medium matches stock preset 29, High uses preset 39 and Very high extends it with more search steps and lower edge thresholds. |
+| Shadows | **Note (2026-11-01):** the `Shadows` setting itself still defaults to off in `Config.cs` (the user's config has it on); RT shadows (default Medium) and spotlight shadows are separate settings, see Phase 3/6. Four 4096² reverse-Z sun cascades (default splits 15/55/125/250 m, light 600 units away), opt-in via **Graphics > Vulkan Renderer > Shadows** or `VULKAN_SHADOWS=1` (restart required). **Shadow distance** slider (50-1000 m, default 250) controls where shadows end; split ends and light-space extents are fitted to the camera frustum each frame, with the near cascade fixed at 15 m and the middle two capped so 250 m quality does not collapse when the slider is raised. A separate LOD0 GPU caster bucket prevents shadows from disappearing when the forward pass switches to LOD1+; casters are camera-culled opaque parts with back-face culling for cull-enabled actors and an alpha-tested `shadowFragment`. Sampling is fixed 16-tap Poisson PCF with bilinear depth (4/3.2/2.6/2.2-texel radius), texel-snapped cascade centres, face-normal offset and slope-scaled bias. Still open: LOD1+ visual verification, contact shadows/SSAO, dark-side validation with the dynamic probe, skinned/transparent casters; RT shadows are Phase 6. The two-sided side decision uses the camera-oriented face normal, not the normal-mapped normal. |
+| User settings | All lighting/exposure/bloom sliders live in a persistent one-element `GpuRenderSettings` storage buffer (set 0 binding 3) once per device, not in per-frame constants. `Config.PropertyChanged` only sets a dirty flag; the render thread uploads the 48-byte block when it changes. Shaders read `renderSettings[0]` (sun/ambient/specular/metalness, emissive/lights/reflection/screen, exposure/bloom). Slider tuning has no per-frame CPU reads or transfers; the frame limit and diagnostics visibility are polled per frame. Defaults: Exposure 1.0 (= vanilla eye adaptation), Specular 1, Reflections 1, Sun/Ambient/Metalness/Emissive/Lights 1, Screen 4, Bloom 1.0 (= the world's stock BloomMult/threshold). **SSR** is off by default; **Reflection close/far distance**, **far blur**, **minimum blur** and **update blend** are live; Voxels are always enabled; there is no user toggle. **Light distance** (150-1000 m) and **Shadow distance** (50-1000 m, default 250) are separate render-thread settings; the former controls dynamic-light culling and the latter controls the sun cascades. Optional **Supersampling** (1.0-2.0, default 1.0, under Advanced) sizes the scene targets while the composite resolves them to the backbuffer. FXAA follows the game's Graphics > Anti-aliasing setting (None/FXAA), with a **Low/Medium/High/Very high** quality slider; Medium matches stock preset 29, High uses preset 39 and Very high extends it with more search steps and lower edge thresholds. |
 | Uploads | Dedicated transfer queue + timeline semaphore when the device exposes a transfer family different from graphics (RADV: family 1); resources use concurrent sharing so copies need no ownership transfer. The graphics submission waits on the batch timeline value (`FrameLoop.EndFrame`), so the copy engine overlaps the previous frame and the CPU never spins. No separate queue: copies fall back into the graphics command buffer. Model GPU building and staging run on workers (max 3); textures are finished on the render thread under a 4 ms/frame budget. |
 | GPU buffers | No UBOs by design: per-frame/per-draw constants go through push constants plus host-visible transient buffers read via buffer device addresses (the modern SSBO style). Persistent device-local buffers hold model vertices/indices, instance data, textures and the skinned streams; a small host-visible `GpuRenderSettings` storage buffer (set 0 binding 3) holds user tuning and is written only on changes. Compute writes/reads (skinning, palette, culling) use the same BDA path. Indirect buffers are host-visible storage buffers with `Indirect` usage. Storage images/RW buffers and acceleration structures are still reserved for OIT, GI/RT. |
-| Bloom | First version: half-resolution HDR bright pass (threshold 1.0, soft knee), separable 9-tap Gaussian blur, added in `Composite.slang` with a user `BloomScale` (default 0.2). Stock's multi-scale prefilter/cascaded blur and exposure-aware strength are not matched yet. |
+| Bloom | **Historical (superseded 2026-10-30/31 by the stock bright pass, BloomMult and quarter-res blur; slider default is 1.0 = vanilla).** First version: half-resolution HDR bright pass (threshold 1.0, soft knee), separable 9-tap Gaussian blur, added in `Composite.slang` with a user `BloomScale` (default 0.2). Stock's multi-scale prefilter/cascaded blur and exposure-aware strength are not matched yet. |
 | GPU-driven opaque draws | Opaque, non-skinned actors (including instanced cubes and **static groups**) use a **persistent** `GpuScenePart` buffer (material + vertex/index BDAs + index range, built on actor/model/material changes), persistent per-LOD ranges, and a persistent per-actor LOD-state buffer. Per frame the CPU uploads only actor world/colour/bounds/instance state; `Scene/Culling.slang` runs one thread per actor, selects the LOD with the stock distance formula + 10% hysteresis, sphere-tests 5 normalized planes + `MaxViewDistance`, then appends one command + 184-byte draw data per part to a cull/no-cull bucket: `[counter u32][commands @64, 16 B]` followed by draw data. Static groups are expanded into one actor record per local matrix sharing the same ranges. The indirect command is **non-indexed** (`vertexCount=indexCount`); the vertex shader fetches the model index from the draw data's index buffer BDA and then the vertex. `SV_DrawIndex` selects the draw data; the fragment gets the same material through a flat draw-index varying. `push.drawData == 0` selects the direct push path, so one `Model.slang`/pipeline serves both. |
 | Per-actor GPU state | Opaque actor state is cached as **absolute** `GpuSceneActor` records (transposed world, bounding sphere, origin, LOD distances, instance address/range, flags/visible) built once per part-cache rebuild and updated only for dirty actors. `SceneActors` tracks dirty actors (world/visibility/instance range/local AABB), marks a parent's subtree on transforms, caches resolved world matrices per `transformRevision`, and keeps small `Skinned`/`VisibilityUpdates` lists. Per frame the render thread copies the record array to transient GPU memory (camera movement costs nothing) and `Scene/Culling.slang` subtracts the camera position for distance/frustum/draw data. This removed the previous per-frame loop over all ~9.6k actors (prepare 5.4 ms -> 0.2-1.0 ms; frame ~8.9 ms -> ~1.8-2.9 ms). |
 | Asset preload | `PreloadTextures`/`PreloadModel(s)`/`PreloadMaterials` start background decodes/parses immediately (mapping TextureType to the sampling kind), so GPU buffers/images are created during the loading screen rather than on first draw. Model texture dependencies also start when each model is parsed. `UnloadTextures` frees matching entries/slots (in-flight decodes are discarded) and `DeprioritizeTextures` is a no-op (no streaming priorities). `AddRuntimeModel` builds a one-LOD GPU mesh from `MyModelData`, resolves section material names through the model-material table, and registers the name (plus a `ReplacedModel` alias). |
-| Exposure / emissive | `UpdatePostprocessSettings` is cached. `Post/Exposure.slang` samples the HDR scene on a sparse grid, averages log-luminance, applies the shipped `CalculateExposure` (`LuminanceKeyValueCendos`) and writes a 1x1 R32F exposure texture; the composite samples it and applies Hable with the world's `WhitePoint`. The 0.025 calibration was removed (it made the world ~40x too dark); a user `ExposureScale` multiplier is applied and clamped to [0.02, 4]. Current default is 0.5, which is still too bright on the cockpit capture. Emissive radiance is `albedo * extras.y * Emissivity * BloomEmissiveness` (albedo already includes `1-metalness`); the test world uses `BloomEmissiveness=120`, which is what makes battery LEDs read in shadow. Full histogram eye adaptation, temporal smoothing and stock multi-scale bloom are still missing. |
+| Exposure / emissive | **2026-10-30: the world's `UpdatePostprocessSettings` is now actually used (it was cached but ignored) and exposure is a compute port of stock histogram eye adaptation - see the session log; the text below is historical.** `UpdatePostprocessSettings` is cached. `Post/Exposure.slang` samples the HDR scene on a sparse grid, averages log-luminance, applies the shipped `CalculateExposure` (`LuminanceKeyValueCendos`) and writes a 1x1 R32F exposure texture; the composite samples it and applies Hable with the world's `WhitePoint`. The 0.025 calibration was removed (it made the world ~40x too dark); a user `ExposureScale` multiplier is applied and clamped to [0.02, 4]. Default is now 1.0 (vanilla match, 2026-10-30). Emissive radiance is `albedo * extras.y * Emissivity * BloomEmissiveness` (albedo already includes `1-metalness`); the test world uses `BloomEmissiveness=120`, which is what makes battery LEDs read in shadow. Full histogram eye adaptation, temporal smoothing and stock multi-scale bloom are still missing. |
 | LCD budget | Linux's platform renderer reports no generated-texture memory budget. `LcdMemoryBudgetPatch` sets `MySessionComponentPanels.m_memoryBudget` to 1 GiB after init; otherwise the panel manager's visible counter never reaches its threshold, `IsInRange` stays false, and every powered LCD keeps the default "Online" texture. |
 | Dynamic lights | `CreateRenderLight`/`UpdateRenderLight` are cached per ID. Light positions, point offsets and spot directions are **block-local**, so `SetParentCullObject` supplies the parent cull object and the parent world matrix is applied before upload; this is the stock owner-world transform. Each frame the 64 nearest point/spot lights (by camera distance) are uploaded camera-relative (`GpuLight`, 64 B) through the transient allocator; `FrameConstants` carries the pointer/count. Per-light color (intensity already multiplied), range, falloff, gloss factor, diffuse factor and spot aperture are honored; the stock hard/diffuse attenuation and hard spot clip are applied, with the gloss factor feeding roughness and material AO. Never populated/zero-intensity lights contribute nothing. Shadows, glare/flares and stock tiled light culling are not implemented. |
-| Weather particles | Stock `WM_*` effects only. The game's `CreateParticleEffect` / `UpdateParticleEffect` state and `FillDataComplete`/`FillData` feed stable emitter slots; a compute ring pool (409,600) emits/simulates and a forward post pass samples the stock particle atlas through bindless textures. Current model: world-fixed positions (camera-relative storage with stock camera-delta subtraction), emitter rotation and gravity rebuilt from local planet gravity (`MyGravityProviderSystem.CalculateTotalGravityInPoint` + `MatrixD.CreateFromDir`), the sprite basis is the stock camera up (planet-up made the texture spin on pitch). The view-projection rows uploaded to the particle shaders must be the **transposed** row-vector matrix (fixed 2026-10-29; the untransposed rows warped particles with camera rotation). Orientation fix verified by the user (2026-10-29). Pool: stock-style GPU dead list + ping-ponged alive lists; state/emitter/texture tables live in per-frame transient memory (no CPU overwrite of in-flight data). Particles are depth-tested soft particles by default (stock `CalcSoftParticle` + camera fade against the resolved depth; `VULKAN_SOFT_PARTICLES=0` disables). Weather fog is scaled by the **Weather fog** slider (default 0 = off, user request). **Sky occlusion:** `SkyOcclusionMap` renders voxels depth-only into a 1024² camera-relative reverse-Z orthographic map along planet up (256 m square, ±300 m, texel-snapped, only while effects exist); `simulateMain` kills particles with an occluder more than 1 m above them (`IsSkyOccluded`). Grids are in the map too (probe-bucket cull via `DispatchProbe` with the orthographic camera, trees excluded, drawn with the always-built cull-none `sky-occlusion-models` shadow-style pipeline). The particle compute must bind the bindless set for the compute bind point. Planned: stock weather (base-game weather definition + unmodified stock `WM_*` effect, fingerprinted against `Particles_Weather.sbc`) renders with our own procedural shader rain/snow; modded or altered effects keep this stock-data path. Particle lights and OIT are not done. |
+| Particles | All stock effects (2026-10-31; before: `WM_*` weather only), stock lifecycle + `ParticleEffectRemoved` output. The game's `CreateParticleEffect` / `UpdateParticleEffect` state and `FillDataComplete`/`FillData` feed stable emitter slots; a compute ring pool (409,600) emits/simulates and a forward post pass samples the stock particle atlas through bindless textures. Current model: world-fixed positions (camera-relative storage with stock camera-delta subtraction), emitter rotation and gravity rebuilt from local planet gravity (`MyGravityProviderSystem.CalculateTotalGravityInPoint` + `MatrixD.CreateFromDir`), the sprite basis is the stock camera up (planet-up made the texture spin on pitch). The view-projection rows uploaded to the particle shaders must be the **transposed** row-vector matrix (fixed 2026-10-29; the untransposed rows warped particles with camera rotation). Orientation fix verified by the user (2026-10-29). Pool: stock-style GPU dead list + ping-ponged alive lists; state/emitter/texture tables live in per-frame transient memory (no CPU overwrite of in-flight data). Particles are depth-tested soft particles by default (stock `CalcSoftParticle` + camera fade against the resolved depth; `VULKAN_SOFT_PARTICLES=0` disables). Weather fog is scaled by the **Weather fog** slider (default 0 = off, user request). **Sky occlusion:** `SkyOcclusionMap` renders voxels depth-only into a 1024² camera-relative reverse-Z orthographic map along planet up (256 m square, ±300 m, texel-snapped, only while effects exist); `simulateMain` kills particles with an occluder more than 1 m above them (`IsSkyOccluded`). Grids are in the map too (probe-bucket cull via `DispatchProbe` with the orthographic camera, trees excluded, drawn with the always-built cull-none `sky-occlusion-models` shadow-style pipeline). The particle compute must bind the bindless set for the compute bind point. Planned: stock weather (base-game weather definition + unmodified stock `WM_*` effect, fingerprinted against `Particles_Weather.sbc`) renders with our own procedural shader rain/snow; modded or altered effects keep this stock-data path. Particles composite in the weighted OIT targets like stock (2026-10-31, `fragmentOit`); stock hue variation and emit motion interpolation are ported, and motion-interpolated trails are densified beyond stock. |
 | Text / UI | **GPU text is implemented for the main target**: font atlas pages stay in the bindless array; a GPU font buffer holds codepoint→glyph metrics (cmap, advances, page/rect, kerning) uploaded once at font creation. `TextLayout.slang` shapes/lays out text from strings + style parameters into glyph `SpriteInstance` records (newlines, alignment, kerning; wrapping is not yet in the shader) and the sprite pipeline draws them. The CPU uploads run descriptions and strings each frame (per-frame caching is not implemented yet). HUD, chat, notifications and the diagnostics overlay all use this path; the diagnostics panel/graph rectangles and 60 s history sampling are CPU-side, its text is GPU. Offscreen LCD text keeps the CPU `RenderFont.DrawString` fallback; complex-script shaping is out of scope. |
 | Git | The user does all git operations. Sessions never run git commands. |
 
@@ -372,7 +247,7 @@ Pulsar client plugin, that:
 | `Render/Vulkan/TransientAllocator.cs` | `GpuContext.Transient`: per-frame linear host-visible scratch with device addresses (frame constants, per-draw data, instances). Reset in `GpuContext.BeginFrame`. |
 | `Render/Scene/SceneTargets.cs` | HDR color (R16G16B16A16_SFLOAT) + depth (D32_SFLOAT, reverse Z, cleared to 0) at the game resolution, bindless slots; recreated on resize. |
 | `Render/Scene/SkyboxPass.cs` | Depth-less fullscreen background sampling the environment cubemap along the view ray. |
-| `Render/Scene/SkyOcclusionMap.cs` | Top-down voxel depth map along planet up around the camera (weather sky occlusion: no rain/snow in caves or under overhangs); `VULKAN_DEBUG_SKY_OCCLUSION=<png>` dumps one map. |
+| `Render/Scene/SkyOcclusionMap.cs` | Top-down voxel+grid depth map along planet up around the camera (weather sky occlusion: no rain/snow in caves or under overhangs; coarsest LODs, re-rendered every 8 frames / 2 m); `VULKAN_DEBUG_SKY_OCCLUSION=<png>` dumps one map. |
 | `Render/Scene/ShadowMap.cs` | Four 4096² reverse-Z sun cascades, quality-distance split schedule, per-frame frustum-fitted extents, texel-snapped light matrices and bindless slots. |
 | `Render/Scene/CameraState.cs` | Camera matrices incl. the stock unflipped culling matrix, `FrameConstants` (view-projection, inverse for rays, skybox orientation, sun, ambient, IBL slots/params, paint conversion `ColorizeHsv`), LOD coefficient. |
 | `Render/Scene/GpuRenderSettings.cs` | Persistent one-element setting block: sun/ambient/specular/metalness, emissive/lights/reflection/screen, exposure/bloom. Uploaded only when `Config` changes. |
@@ -380,9 +255,6 @@ Pulsar client plugin, that:
 | `Render/Scene/Frustum.cs` | Five-plane infinite-far-plane culling from the stock view-projection. |
 | `Render/Scene/VoxelPass.cs` | Voxel/planet renderer: binds the game's `IMyLodController` through an `IMyVoxelActor` adapter, receives stock `MyVoxelRenderCellData`, uploads device-local vertex/index buffers, loads stock voxel material textures into a persistent material buffer, draws with standard vertex input, and enforces the byte/draw/distance budget. Also owns the crash-loop marker and diagnostic safe mode. |
 | `Shaders/Scene/Voxel.slang` | Voxel vertex/fragment shader: 24 B vertex input, camera-relative row-vector transform, stock triplanar ColorMetal/NormalGloss/Extensions sampling, Lambert sun + forward ambient, and opaque G-buffer/F0 outputs. |
-| `Render/Scene/ModelPass.cs` | Forward opaque MWM pass: persistent part cache + GPU LOD/culling for opaque non-skinned actors (incl. static groups/cubes), direct path for skinned/transparent, cull-back/no-cull pipelines, bindless materials, IBL + sun shading; GPU skinning compute pre-pass; the sun shadow pass (`RecordShadow`, soft PCF, alpha-tested casters, opt-in); visible-object reporting (`VisibleObjectsWrite`). Per-actor GPU records are built once per cache rebuild, refreshed only for dirty actors/instance-buffer changes, and copied to transient memory per frame; the culling shader subtracts the camera. The full part-cache rebuild waits for a quiet frame (max once per 0.75 s, forced after 1.5 s). |
-| `Render/Scene/GpuSceneDraws.cs` | Wire-format structs for persistent parts/LOD ranges/actor state, the cull compute dispatch, and the two indirect cull/no-cull buckets. |
-| `Render/Scene/BloomPass.cs` | Half-resolution HDR bloom: bright-pass, separable blur targets, resize/slot lifetime. |
 | `Render/Scene/InstanceBuffers.cs` | GPU instance buffers for cube/generic ranges. Updates are coalesced: the newest message per buffer is kept (`AddRef`) and uploaded once per frame through `TransferSystem`, replacing the old buffer for frames-in-flight safety. |
 | `Render/Models/MwmLoader.cs`, `MwmMeshData.cs` | Background MWM parsing through `MyModelImporter`, all LODs, stock vertex decodes, texture path resolution. |
 | `Render/Models/ModelCache.cs` | Model path → parsed LOD data → device-local GPU buffers, parts and texture entries. Parsing and GPU building/staging run on workers (max 3); the render thread publishes prepared models and submits their transfer uploads. `Version` bumps on publish so `ModelPass` rebuilds its part cache. |
@@ -398,6 +270,24 @@ Pulsar client plugin, that:
 | `Render/Scene/GpuDiagnostics.cs` | `GpuDiagnosticsCounters` shared with `Scene/Culling.slang`. |
 | `Testing/TestNotification.cs` | `VULKAN_NOTIFICATION` long-duration notification for automated visual checks. |
 | `Testing/StockScreenshot.cs` | `VULKAN_STOCK_SCREENSHOT` reference capture through the active renderer, scheduled after the automated Continue Game. |
+| `Render/Scene/SsaoPass.cs` | Half-resolution SSAO (`Post/Ssao.slang`) from resolved depth + G-buffer normals; the composite blurs and applies it. |
+| `Render/Scene/AtmospherePass.cs`, `CloudPass.cs` | Planet atmosphere scattering (sky proxy, probe pipeline, full-screen aerial perspective) and cloud layers from the game's atmosphere/cloud messages. |
+| `Render/Scene/ParticlePass.cs`, `ProceduralWeather.cs`, `WeatherSnapshot.cs` | Stock-data GPU particles (`WM_*` effects; dead list + ping-pong alive lists), procedural shader rain/snow/hail and the game-thread weather snapshot/stock-effect fingerprinting. |
+| `Render/Scene/AccelerationStructures.cs`, `RtShadowMaskPass.cs`, `RtReflectionPass.cs` | Ray tracing (ray query): per-model compacted BLAS, per-frame TLAS built on the GPU (`TlasInstances.slang`), reprojected RT sun/lamp shadow mask, RT reflections (`RtReflections.slang`, `Common/RtReflect.slang`); RTAO runs inside `Post/Ssao.slang` (`RAY_TRACING` variant). |
+| `Render/Scene/VolumetricPass.cs`, `HdrOutputPass.cs`, `FxaaPass.cs` | Volumetric lighting (`Post/Volumetric.slang`), HDR10 output transform (`Post/HdrOutput.slang`, with `Render/HdrReadback.cs` for SDR screenshots), FXAA (`Post/Fxaa.slang`). |
+| `Render/Scene/RtGiPass.cs`, `Shaders/Scene/RtGi.slang` | Ray-traced diffuse GI (2026-11-01): quarter (Low) / half-res (Medium, High; changed 2026-11-04, quarter showed 4 px stair-steps) cosine rays after the opaque pass, hit shading from `Common/RtReflect.slang traceRadiance`, correction = hit radiance - what the forward ambient assumes, temporal accumulation with reprojection, ping-pong targets in `SceneTargets.RtGi[4]`; consumed one frame late by `Model.slang`/`Voxel.slang` through `Common/Lighting.slang sampleRtGi` (`FrameConstants.rtGi/rtGiStrength`). |
+| `Render/Scene/AtmosphereLut.cs` | Exact port of stock's 512x128 atmosphere density LUT (`AtmospherePrecompute.hlsl`, 100 steps, including its quirks); computed on a background task per atmosphere parameter set, uploaded by `AtmospherePass.Update()`, looked up in `Atmosphere.slang`. |
+| `Testing/FixedExposurePatch.cs`, `NoGrassPatch.cs`, `DebugOverridesPatch.cs` | Game-side (renderer independent) test hooks: constant exposure, grass draw distance 0, stock HBAO off. The pose / daytime / weather hooks are in `Plugin.cs`. |
+| `Render/Scene/DebugDrawPass.cs` | Debug-draw spheres (planet placement previews). |
+| `Render/Scene/ProbePass.cs`, `BillboardPass.cs`, `ThrusterEffects.cs` | Dynamic reflection probe (stock `Forward` lodding); billboards in all stock blend buckets (Standard OIT, AdditiveBottom/Top into the HDR scene, LDR/PostPP after FXAA) + persistent billboards, soft particles, thruster nozzle-glow occlusion; the stock thruster flame animator. |
+| `Render/Scene/ModelPass.cs` (+ partials `ModelCubeCull.cs`, `ModelTreeCull.cs`, `ModelTransparentGpu.cs`) | GPU-driven scene: actor/part records relative to the double-precision **render origin** (`RenderOrigin`, re-centred every 8 km), two-phase occlusion; per-block (`CubeCull.slang`) and per-tree (`InstanceCull.slang` pass 2) occlusion through per-actor index lists; GPU-driven transparent parts (records + LOD ranges, four indirect buckets). |
+| `Render/Scene/GpuSceneDraws.cs` | Wire-format structs for persistent parts/LOD ranges/actor state; cull dispatches (`Culling.slang`): buckets, `CullParams` (LOD modes 0 main / 2 coarsest / 3 stock per-pass shift; far-cascade shadow LOD shifts; tree/transparent lists). |
+| `Render/Scene/LightClusters.cs`, `SceneLights.cs` | Clustered lights (32x18x24); light list incl. stock spot reflector masks and the Suit lamps scale. |
+| `Render/Scene/ExposurePass.cs`, `BloomPass.cs`, `TaaPass.cs` | Stock histogram eye adaptation; stock bloom bright pass (BloomLumaThreshold, BloomMult in the composite; quarter-res blur targets, resize/slot lifetime); TAA + temporal upscaling. |
+| `Render/Scene/VoxelArena.cs`, `VoxelGpuDraws.cs` | GPU-driven voxel terrain (shared geometry arena, `VoxelCull.slang`, high/low split positions). |
+| `Render/Models/ModelIndexPool.cs` | 256 MB shared index buffer for the indexed GPU-driven draws (first-fit, deferred frees). |
+| `Render/Vulkan/GpuProfiler.cs` | `VULKAN_GPU_PROFILE=1` per-pass timestamp averages, logged every 5 s. |
+| `Patches/LcdMemoryBudgetPatch.cs`, `Patches/OfflineAdminPatch.cs` | LCD generated-texture budget fix; Owner rank in offline sessions (testing aid, currently **always active**). |
 | `Render/Shaders/ShaderBytecode.g.cs` | Generated SPIR-V. Do not edit. |
 | `Shaders/` | Slang sources: `Common/Bindless.slang` (2D + cube arrays + `RenderSettings` storage buffer, must match `BindlessDescriptors`), `Common/Color.slang`, `Common/Environment.slang` (shared `FrameConstants` + skybox orientation/IBL lookups), `Sprites/Sprite.slang`, `Sprites/TextLayout.slang`, `Post/Composite.slang` (includes the raw-shadow-map debug view), `Scene/Model.slang` (`vertexMain`/`fragmentMain` plus `shadowMain`/`shadowFragment`), `Scene/Skybox.slang`, `Scene/Transparent.slang`, `Post/Bloom.slang`, `Scene/Culling.slang` (compute), `Scene/Skinning.slang` (compute), `Scene/BonePalette.slang` (compute), `Common/SkinningCommon.slang` (shared layouts); `shaders.json` manifest. |
 | `Tools/ShaderCompiler`, `Tools/VulkanSmokeTest` | Dev tools (not in `<SourceDirectories>`, never shipped). |
@@ -480,7 +370,7 @@ voxel interfaces, `VRage.Render.Scene` base classes, `SpriteScissorStack`.
 - **Feature/settings system**: each feature declares its options, cost tier, required device capabilities
   (`DeviceCapabilities` already records rayQuery/accelerationStructure/meshShader), and whether a change needs
   restart/pipeline rebuild/nothing.
-- **Pipeline cache** persisted to disk (not done yet; pipelines are created without a cache).
+- **Pipeline cache** persisted to disk: done (2026-10-31, `Render/Vulkan/PipelineCache.cs`).
 
 ## Graphics features and options
 
@@ -491,7 +381,7 @@ out in the UI with a reason.
 | Feature | Options | Req | Phase |
 |---------|---------|-----|-------|
 | Renderer | Vulkan / DirectX 11 (restart) | — | 0 (done, plugin config dialog) |
-| Upscaling | Off / FSR 3 (Quality…Ultra Perf) / dynamic resolution | — | 5 |
+| Upscaling | Off / Quality / Balanced / Performance (own TAAU, done) + Sharpening (CAS, done); FSR 3 library / dynamic resolution open | TAA | 5 |
 | Anti-aliasing | Off / FXAA with Low/Medium/High/Very high quality (done) / TAA planned (FSR 3 implies its own AA) | — | 5 |
 | Frame generation | Off / FSR 3 FG | — | 6 |
 | Global illumination | Off / SSGI / Probe GI (DDGI, ray query) | DDGI: `VK_KHR_ray_query` | 6 |
@@ -516,32 +406,89 @@ out in the UI with a reason.
 - The same options stay reachable from Pulsar's plugin config dialog (`Plugin.OpenConfigDialog`).
 - Persist via `ClientPlugin/Settings/ConfigStorage.cs` (`Storage/Vulkan.cfg`).
 
-## Next task details
+## User check list
 
-(Both tasks below are implemented and verified — LCD offscreen targets are [x] after the cockpit screen test. Kept as
-reference for the stock behaviour.)
+Things for the user to verify in-game after unattended sessions (newest first). Remove items once confirmed.
 
-### Offscreen sprite targets and generated textures
-Stock behaviour to reproduce:
-- Sprite messages with `TargetTexture` set (not null / not `"DefaultOffscreenTarget"`) are bucketed per target by
-  `MySpritesManager.AddMessage` (`VRage.Render11/VRage.Render11.Sprites/MySpritesManager.cs:53`) and drawn by
-  `MyOffscreenRenderer.Render` (`VRage.Render11/VRage.Render11.Render/MyOffscreenRenderer.cs`) when a
-  `RenderOffscreenTexture` message (`MyRender11.cs:3097`) asks for it, via `MyRender11.DrawSpritesOffscreen`
-  (`MyRender11.cs:1730`/`:1759`, default format B8G8R8A8_UNorm, optional clear color, aspect ratio handling).
-- Generated textures: `CreateGeneratedTexture` / `DestroyGeneratedTexture` / `ResetGeneratedTexture`
-  (`MyRender11.cs:3314-3332` → `MyFileTextureManager.CreateGeneratedTexture`, `MyGeneratedTextureManager`). Names are
-  checked with `MyRenderProxy.IsValidGeneratedTextureName`; the texture cache must resolve these names to the
-  generated image instead of a file.
-- Also still ignored: `PreloadTextures` (:3275), `UnloadTexture(s)` (:3289/:3308), `DeprioritizeTextures` (:3297),
-  `ChangeMaterialTexture` (:3091), `RenderColoredTexture` (:3428).
-Plan: `GuiRenderer` keeps a `SpriteBatcher` per target name; a render-target image per offscreen texture registered
-in `TextureCache` under its name (bindless slot written once, contents re-rendered in place with proper barriers:
-the slot stays valid, only the image contents change — fine because the slot itself is not rewritten); render these
-targets before the main GUI pass each frame; `SpriteRenderer` needs a pipeline per target format (B8G8R8A8 UNORM).
+- [ ] **Contact shadows (2026-11-01):** Graphics > Vulkan Renderer > Quality > Shadows > *Contact shadows* (default 1,
+      0 = off). Fine screen-space shadows from small detail; on grass it darkens by ~11 % (blade depth, closer to stock),
+      on hulls it changes almost nothing. Look for noise/shimmer on grass and foliage edges while moving (TAA averages
+      a per-pixel jitter), halos at silhouettes, and the cost (overlay). `VULKAN_CONTACT=0` for comparison.
+- [ ] **New options (2026-10-31 evening):** Graphics > Vulkan Renderer: Ray-traced ambient occlusion, Volumetric
+      lighting + strength (try heavy fog at night near lamps, or morning haze through trees), Tonemapper (Stock /
+      ACES / AgX), Chromatic aberration (stock lens fringing at the screen edges; untick for a clean image).
+      AO is now applied like stock (fully in sunlight, stronger exponent): corners and grass are darker than before.
+- [ ] **HDR output (2026-10-31):** Graphics > Vulkan Renderer > General > HDR output on (restart); with an HDR
+      display/desktop the game should look like SDR at the chosen paper white, with brighter sun, lamps, emissives
+      and explosions; set the peak to the display's. Screenshots stay SDR.
+- [ ] **Trees vs vanilla (2026-10-31):** near trees are dense again (LOD now by distance to the sector bounds, like
+      stock); stock canopies are still a little darker inside; our grass reads ~20% brighter / less saturated than stock.
+- [ ] **Ray-traced shadows on trees/grates:** at daytime with Ray-traced shadows on, trees should cast leafy (not
+  solid) shadows and grates/catwalks should let light through their holes.
+- [ ] **Ray-traced shadows (2026-10-31 evening):** Graphics > Vulkan Renderer > Quality > Ray-traced shadows
+  (default Medium; restart once). Look at ships far beyond the shadow distance (they now cast and receive shadows)
+  and at fine detail under turrets/greebles; High adds soft edges. Report FPS per level (overlay) - measured here:
+  Medium about +2-3 ms, High about +5 ms at 4K. Off restores the old shadows and frees the ray-tracing memory.
+- [ ] **Glass bullet holes (2026-10-31 evening):** shoot a window with a rifle/gatling: cracks appear on the glass (they
+  were never drawn before). In the test interior they are fainter than vanilla's dark cracks - tell me how they look
+  in your scenes. Also: glass, sparks and explosions layered together now blend correctly (glass used to hide
+  particles and effects behind or in front of it).
+- [ ] **Particles / trails / Environment tab (2026-10-31 evening):** firework and missile trails should be continuous
+  lines (vanilla is dotted); sparks/explosions in front of windows stay in front of the glass; compare welding sparks
+  and explosions with before (they are now averaged like stock instead of adding up to white). Heavier snow: Graphics >
+  Vulkan Renderer > **Environment**, Weather rendering = Stock particles, then Particle weather density / range.
+- [ ] **Fireworks (2026-10-31 evening):** launch rainbow fireworks for a while (also many at once): no crash / device
+  loss any more (the crash was not reproduced here - report if it happens again, with the game log); distant bursts
+  are multi-coloured like vanilla. Bursts only appear when the world allows **Damage** (Admin > Safe zones, vanilla
+  rule). FPS drops: if they persist, run once with `VULKAN_GPU_PROFILE=1 VULKAN_CPU_PROFILE=1 VULKAN_LOG_FPS=1` while
+  firing and keep the log (and compare with DirectX11 once) - our automated test does not show a renderer cost.
+- [ ] **Rotation hints:** only drawn by the game when Options > Game > **Rotation hints** is on (your config has it off)
+  and the HUD is not minimal - vanilla rule (`MyGridClipboard.CalculateRotationHints`).
+- [ ] **2026-10-31 unattended session** (details in the session log):
+  - **F4 screenshot** and **world save thumbnail** (load menu shows the new thumbnail) and a **blueprint thumbnail**
+    (Ctrl+B): files appear in `~/.config/SpaceEngineers/Screenshots` / the save / blueprint folder; HUD notification.
+  - **Interaction outline**: look at a door, button panel button, terminal - yellow contour (red when access is
+    denied) like vanilla.
+  - **Bullet holes**: shoot armor, rock and soil with a rifle - holes/scrapes stay on moving grids, fade out after
+    ~6 s when removed, disappear beyond ~25 m. Compare the look with vanilla (rock dents may be weaker).
+  - **Upscaling** (Quality tab, needs TAA) + **Sharpening**: Quality/Balanced/Performance at 4K - GPU time
+    (overlay) and image softness while turning; texture sharpness of a new level needs a restart.
+  - **Spotlight shadows** (Quality > Shadows, default 4): at night, spotlights/reflectors on a ship shining past
+    blocks, and the helmet lamp in third person past other objects - shadows should match the cone, no acne.
+  - **Particle effects** (previously only weather was drawn): welding/grinding sparks, drilling dust, explosions,
+    missile smoke, collision sparks, damaged-block sparks - compare with vanilla (look, brightness, how long they
+    last). Long play sessions should no longer accumulate effects (game memory).
+  - **Projector blueprints** should look like flickering holograms with scanlines; build-mode preview blocks
+    partly see-through (screen-door), as in vanilla.
+  - **Ore on the ground / floating ore** (drop stone or ore from the inventory, drill output): textured rocks like
+    vanilla (they were invisible before).
+  - **Rotation hints** in build mode (game option "Rotation hints" on): cube with arrows in the top-right corner.
+  - **Night lighting**: at night, terrain and hulls without lights should be dark like vanilla (they were lit by a
+    constant ambient floor before); slopes facing a set sun must not stay sunlit; at dawn/dusk the transition should
+    look smooth. The night sky now shows the nebula clearly (re-checked 2026-10-31 evening); a blue twilight glow
+    toward the set sun remains by design.
+  - Note (2026-11-01): the saved config now has Exposure 1.0 (= vanilla); earlier notes about 0.5 are obsolete.
 
-### Vulkan options screen
-See [Options UI](#options-ui). Start with: renderer choice, validation, texture anisotropy, and a placeholder
-"Presets" dropdown; greyed items with reason strings come from `DeviceCapabilities`.
+- [ ] **Moving grids no longer vibrate (2026-10-30):** build a grid, fly it around (also fast, far from the start,
+  and with TAA on/off): blocks must stay still relative to each other and to the camera. The log line "Render origin
+  moved to ..." appears every 8 km of travel (one record rebuild, should not hitch). `VULKAN_ABSOLUTE_RECORDS=1`
+  reproduces the old vibration for comparison.
+- [ ] **GPU-driven glass (2026-10-30):** transparent model parts (windows, cockpit glass, holo/shield) are now culled
+  and drawn on the GPU with occlusion. Look at ships with lots of glass from outside and inside (cockpits, window
+  walls), turn quickly and repaint a glass block with a skin: glass must not vanish, flicker or pop in late.
+  `VULKAN_CPU_TRANSPARENT=1` restores the old CPU path for comparison.
+- [ ] **Billboard blend buckets (2026-10-30):** enter build mode (block placement preview, rotation hints, paste
+  preview, voxel hand brush shapes) - these are stock LDR billboards that were never drawn before; check they show
+  and sit correctly over the scene. Also searchlight/reflector light cones and modded weapon effects (WeaponCore).
+  `VULKAN_DEBUG_BILLBOARDS=1` logs the bucket counts.
+- [ ] **Tree occlusion (2026-10-30):** trees/bushes hidden behind hulls or hills are no longer drawn (overlay
+  "Trees drawn"). Check a view with many visible trees (forest edge, flying over a forest, turning quickly) for
+  trees popping in late or missing. `VULKAN_NO_TREE_OCCLUSION=1` restores the old behaviour for comparison.
+- [ ] **Suit lamps slider** (Lighting tab) and soft helmet-lamp/spotlight cones (reflector masks).
+- [x] **Exposure 1.0:** the saved config has Exposure 1.0 (checked 2026-11-01); nothing to do. Known remaining difference: vanilla's dark areas have a slightly stronger blue ambient tint.
+- [ ] **Overlay value jitter / frame spikes:** cause found 2026-10-30 (periodic re-renders: sky map, cached shadow
+  layers, probe faces; see `VULKAN_GPU_PROFILE=1` "spikes"). Three of them were reduced; check whether the overlay
+  numbers and frame times now feel steadier. Remaining known spike: near-cascade static shadow re-render ~4 ms.
 
 ## World message spec
 
@@ -759,7 +706,7 @@ Known gaps from Phase 0:
   resolution changes from the options screen; check whether picking a new windowed resolution resizes the window.
 - Exclusive fullscreen is whatever the window system gives; no `VK_EXT_full_screen_exclusive`.
 - Memory budgets (`MyRenderProxy.Settings.ResourceStreamingPool` etc.) are not set; only Render11 used them.
-- No VkPipelineCache yet.
+- VkPipelineCache: done 2026-10-31 (`Storage/VulkanPipelineCache.bin`).
 
 ### Phase 1 — Main menu (done; small leftovers listed below)
 - [x] GPU resource layer (`GpuMemory`, `GpuBuffer`, `GpuImage`, `GpuContext` deferred release, `UploadQueue`,
@@ -793,7 +740,7 @@ Known gaps from Phase 0:
       per-feature options as features land, greyed-out unsupported items with reasons.
 - **Milestone:** full main menu and options usable on Vulkan.
 
-### Phase 2 — World geometry (in progress)
+### Phase 2 — World geometry (done except the frame graph; verified in game)
 - [x] Scene infrastructure: `SceneTargets`, `CompositePass` + `Composite.slang`, `GraphicsPipelineBuilder`,
       `TransientAllocator`, `DrawScene` handling (scene drawn only on frames with `DrawScene`)
 - [x] World message spec written into this roadmap (see [World message spec](#world-message-spec))
@@ -806,15 +753,15 @@ Known gaps from Phase 0:
       block paints and skins verified in game (green capture, user red-paint confirmation)
 - [x] Transparent models (glass, holo, shield): implemented with `MyTransparentMaterials`, weighted OIT
       (accumulation + revealage, no CPU sort), depth read-only; verified in game
-- [~] Triplanar materials and dithering remain; `DECAL_CUTOUT` static decals are in, blended/projected decals are not;
-      OIT is done
+- [~] Dithering/holograms (2026-10-31), voxel-debris triplanar (2026-10-31); `DECAL_CUTOUT` static decals and
+      screen-space decals are in; OIT is done
 - [x] Skinned characters: GPU compute deformation, GPU bone palette, skeleton/transforms, visibility output;
       character appears correctly posed and animates (third-person capture). First-person head hiding uses the
       game's per-material visibility flags.
 - [x] Voxel cells (consume game-meshed clipmap data), voxel materials with stock triplanar textures (always on); voxel shadows open
-- [ ] G-buffer **including motion vectors** (needed later for TAA/FSR/GI); forward sun lighting is done
+- [x] G-buffer **including motion vectors** (RG16F velocity attachment, 2026-10-30; used by TAA, ready for FSR)
 - [x] Persistent opaque part/material ranges + GPU LOD selection incl. static groups (first GPU-scene slice)
-- [ ] Frame graph + pipeline cache
+- [ ] Frame graph; [x] pipeline cache (persisted, 2026-10-31)
 - **Milestone:** load a world; grids, characters and planets render.
 
 ### Phase 3 — Lighting and shadows
@@ -822,44 +769,59 @@ Known gaps from Phase 0:
       auto-exposure is in (full histogram adaptation remains)
 - [~] Cascaded sun shadows with soft PCF, LOD0 casters and alpha-tested casters (opt-in, 2026-10-21); LOD1+
       visual verification, contact shadows and the spot shadow pool remain
-- [~] Dynamic point/spot lights (`CreateRenderLight`/`UpdateRenderLight` implemented; clustered light culling later)
-- [x] Dynamic environment probe + optional SSR (camera-centred 128-512² one-face-per-frame capture with current/target blend, live receiver-distance close/far mip blend, skinned actors, thruster/glow billboards, single-sample and shadow-sample-free captures); GGX prefiltering remains; SSR is off by default
-- [ ] SSAO / GTAO
+- [~] Dynamic point/spot lights (clustered 32x18x24, stock reflector masks, spot shadow maps 2026-10-31)
+- [x] Dynamic environment probe + optional SSR (camera-centred 128-512² one-face-per-frame capture with current/target blend, live receiver-distance close/far mip blend, skinned actors, thruster/glow billboards, single-sample and shadow-sample-free captures); lobe prefiltering of the mips done 2026-10-31; SSR is off by default
+- [~] SSAO (half-res horizon AO, `SsaoPass`, 2026-10-30; `VULKAN_NO_SSAO=1` disables); RTAO 2026-10-31 (Phase 6)
 - **Milestone:** lighting at least equal to stock.
 
 ### Phase 4 — Transparency and effects
 - [x] Weighted OIT and transparent models (glass); [~] billboards/particles (thruster flames and standard billboards done; additive glares, screen-space decals and foliage remain)
-- [~] GPU particles: stock `WM_*` weather effects on a GPU ring pool (orientation fixed and user-verified 2026-10-29; soft/OIT, particle lights and weather fog open)
-- [~] Atmosphere scattering and cloud layers done (capture-verified); weather fog open
-- [ ] Screen-space decals, foliage, highlights/outlines
+- [~] GPU particles: all stock effects since 2026-10-31 (sparks, explosions, smoke, dust; effect lifecycle and
+      `ParticleEffectRemoved` reporting); weather effects on the same GPU ring pool (orientation fixed and user-verified 2026-10-29; soft particles, particle lights and stock weighted OIT compositing done 2026-10-31; continuous trails beyond stock; depth-buffer collision done 2026-10-31; weather fog is the stock fog behind the Weather fog slider)
+- [x] Atmosphere scattering, cloud layers and stock weather fog / sky haze (Fog.sky on the skybox, Fog.atmo on the atmosphere, 2026-10-30)
+- [~] Screen-space decals (2026-10-31: opaque colour + normal decals, glass decals into OIT; glass crack brightness vs stock open), foliage;
+      [x] highlights/outlines (2026-10-31)
 - **Milestone:** visually feature-complete vs. stock.
 
 ### Phase 5 — Post-processing and upscaling
 - [x] First HDR bloom pass (bright pass + separable half-res blur + composite; `BloomScale` slider)
-- [~] Eye adaptation, tonemapping (stock-like / ACES / AgX), CA/vignette; full stock multi-scale bloom
-- [ ] TAA (jitter + motion vectors)
-- [ ] FSR 3 upscaling (replaces stock dynamic resolution)
+- [~] Stock histogram eye adaptation, grading and bloom bright pass/BloomMult done (2026-10-30); bloom blur size like
+      stock (quarter res, 2026-10-31 - stock is single-scale); ACES/AgX tonemapper option, stock chromatic aberration + vignette (2026-10-31)
+- [x] TAA (Halton jitter + velocity, 2026-10-30; `Config.Taa`, forces MSAA off)
+- [x] Temporal upscaling (own TAAU, Quality/Balanced/Performance) + CAS sharpening (2026-10-31); FSR 3 library
+      integration and dynamic resolution open
 - **Milestone:** better image quality and performance than stock.
 
 ### Phase 6 — Modern features
-- [ ] Acceleration structures (BLAS per mesh/LOD, voxel cell BLAS updates, TLAS per frame)
+- [~] Acceleration structures (BLAS per mesh/LOD, voxel cell BLAS updates, TLAS per frame) - 2026-10-31: device
+      features + BLAS-input buffer usage enabled; BLAS manager with compaction, per-frame TLAS from the actor
+      records + terrain cells (LOD <= 4, 3 km), ray-traced sun shadows on models and terrain (setting)
 - [ ] Global illumination: SSGI (all GPUs), DDGI probe GI (ray query)
-- [ ] RT shadows, RTAO, RT reflections
-- [ ] Volumetric lighting and fog
-- [ ] HDR10 output
+- [~] RT shadows (sun: Low/Medium/High with a reprojected per-pixel mask; 4 nearest shadow-casting point/spot
+      lights; alpha-tested casters, 2026-10-31), [~] RTAO (Low/Medium/High, combined with SSAO, 2026-10-31),
+      [~] RT reflections (glossy surfaces and glass, Low/Medium/High, 2026-10-31; paint and terrain materials at hits
+      done; emissive + lamps + AO at hits done, hit shading verified against the raster with split view 41)
+- [~] Volumetric lighting (sun shafts from the shadow maps in haze/fog + lamp halos/cones, Low/Medium/High,
+      2026-10-31); lamp shadows in the volume and local fog volumes open
+- [~] HDR10 output (2026-10-31: PQ/BT.2020 swapchain, paper white + peak settings; on-screen check by the user)
 - [ ] FSR 3 frame generation
 - **Milestone:** "up to date graphics" goal met, all scalable from the options menu.
 
 ### Phase 7 — Windows and completeness
 - [ ] Win32 surface, Windows test pass (code exists in `Win32WindowBridge`, untested)
 - [ ] Video playback (main-menu background)
-- [ ] Screenshots (`TakeScreenshot` → `ScreenshotTaken`; `FrameCapture` is a starting point), debug draw, profiler
+- [x] Screenshots (`TakeScreenshot` → `ScreenshotTaken`, 2026-10-31: F4, save/blueprint thumbnails); [ ] debug draw,
+      profiler
 - **Milestone:** same plugin release works on both platforms.
 
 ## Reference: game source map
 
-Decompiled source: `/run/media/sentorx/767E0D0A7E0CC4B9/Development/Development/Personal/SE Decompiled/SpaceEngineersDecompiled`
-(one folder per assembly; local to the user's machine). Shipped HLSL (reference only): `<game>/Content/Shaders`.
+Decompiled source: **`Reference/Decompiled/`** in this repo (ILSpy 11.2 `ilspycmd -p` of Sandbox.Game, VRage.Game,
+VRage.Render, VRage.Render11 from the installed game; git-ignored, never commit or redistribute; Pulsar compiles only
+`ClientPlugin/`). Regenerate/add assemblies with `dotnet tool install ilspycmd --tool-path <dir>` then
+`ilspycmd -p -o Reference/Decompiled/<Asm> <game>/Bin64/<Asm>.dll`. The older copy at
+`/run/media/sentorx/767E0D0A7E0CC4B9/.../SpaceEngineersDecompiled` (external drive) is not always mounted; the table
+paths below are relative to either. Shipped HLSL (reference only): `<game>/Content/Shaders`.
 Pulsar / LinuxCompat sources for reference: download GitHub archives (SpaceGT/Pulsar tag v2.4.3,
 CometWorks/linux-compat) into a scratch dir such as `/tmp/vk-research/`; never vendor them into this repo.
 
@@ -899,9 +861,1833 @@ CometWorks/linux-compat) into a scratch dir such as `/tmp/vk-research/`; never v
 - **Video playback** — stock uses DirectShow; needs a cross-platform decoder.
 - **Mods** — mod models/textures/LCD scripts must keep working through the same message boundary.
 - **Other plugins** that patch `VRage.Render11` will not affect (or may conflict with) our renderer.
-- **Validation** not yet run (layer not installed); expect fixes once someone runs with it.
+- **Validation**: the Khronos layer is not installed system-wide; use the local-package recipe in *How to build, run and test*. Last clean run: 2026-11-01 (no errors, only performance notes).
+
+## Dependency-ordered plan (2026-11-03, user: everything gets done; order follows dependencies)
+
+Rule: a feature starts only when everything it consumes exists. Items inside a phase are independent unless noted.
+
+**Phase A - baseline speed (nothing else depends on being slow; everything benefits).**
+- A1 (**done 2026-11-03**, see the session log; carry-overs noted there): skip re-culling when camera and actor state are unchanged (actor dirty flags + still-camera test; main, occlusion phase 2 and probe dispatches all visit ~50k actors); probe faces at coarser LOD or cached when the scene is still; TLAS instance emission parallel per instance (now one thread per actor); .NET 10 / C# 14 pass over hot loops found by `VULKAN_CPU_PROFILE` (Span, CollectionsMarshal, Vector256/512); spirv-opt trial on Slang output.
+- A2: per-grid merged BLAS (needs: stable grid identity + change tracking, build budget, compaction). Unlocks cheaper RT shadows/AO/reflections/GI and bigger RT ranges; required before RT GI probes (D3).
+- A3: opaque-pass triangle reduction (6.3M triangles / 8.4 ms in the dense ship view): meshoptimizer-style clusters, hierarchical/cluster culling, interior-block hiding; visibility buffer later. Needs A1's dirty tracking. Also feeds RT proxies for A2.
+- A4: async compute queue + frame graph (resource aliasing, overlap of RT/cull/skinning with raster). Required by frame generation (C) and useful for D.
+
+**Phase B - upscaling (needs a clean input contract first).**
+- B1 contract (no upscaler works without it): audit pass order so the upscaler sees HDR linear colour *before* tonemap/bloom/CA as vendors expect (today TAA sits after the composite); depth, per-object motion vectors (exist), exposure texture, reactive/transparency mask (OIT, particles, glass), camera jitter with the vendor's sequence and mip/LOD bias; **GUI/HUD rendered into its own target** composited after upscaling (also required by frame generation); render-resolution vs display-resolution resources (exist for the own TAAU).
+- B2 `IUpscaler` abstraction + capability query + settings rows greyed with a reason (needs B1). Implementation 0 = own TAAU.
+- B3 FSR upscaling + native-AA mode (testable on the dev AMD GPU) via the FidelityFX SDK; verify the Vulkan backend of the current SDK first, otherwise port from the MIT sources.
+- B4 DLSS Super Resolution + DLAA (DLAA = DLSS at 100 % render scale, free once SR works): NGX/Streamline Vulkan, NVIDIA GPUs only, Linux needs the driver's NGX library; needs an NVIDIA test machine. DLSS Ray Reconstruction later (needs denoiser inputs: albedo, normals, roughness, hit distance from the G-buffer; would replace our own GI/AO/reflection filters).
+- B5 XeSS Super Resolution (Intel licence is closed-source; low priority, Vulkan supports SR only).
+
+**Phase C - frame generation (needs B1 incl. separate HUD, A4 async compute, and present/pacing control).**
+- C0 present pacing: swapchain/present timing, frame-time smoothing, latency measurement (and a low-latency mode: Reflex-style on NVIDIA, anti-lag on AMD where the Vulkan extension exists).
+- C1 FSR 3 frame generation (all GPUs; testable on the dev GPU; check Vulkan backend). Needs motion vectors + depth + HUD-less colour from B1.
+- C2 DLSS frame generation (RTX 40/50, Streamline Vulkan is beta; verify). XeSS-FG: DX12 only, skip.
+
+**Phase D - global illumination (independent of B/C; D3 needs A2).**
+- D1 screen-space GI (no ray tracing; depth + previous frame colour, half resolution, reuses the history/clamp filter of RtGi/AO). For GPUs without ray queries and for fast/low settings.
+- D2 non-RT probe GI (irradiance probe grid fed by cube captures or voxelised grid blocks; world-space so it works off screen).
+- D3 RT GI upgrades: DDGI probes / ReSTIR GI on the merged BLAS (A2), spatial denoiser, GI on grass/decals.
+
+**Cross-cutting:** every option appears in Graphics > Vulkan Renderer with auto-configure presets per GPU class, capability detection (no ray queries, no NGX, no FG) and the adaptive governor as a safety net only (never a substitute for A). Each phase ends with a profile run, a noise check in lit AND dark/shadowed areas against an RT-off capture, and a roadmap update.
+
+## Agreed plan: beyond stock (2026-10-30)
+
+Goal (user): meet and exceed the stock 2013 DX11 visuals; ray tracing, global illumination, hard/soft emissive light
+bounces; every feature scalable from the in-game menu so 4-8 GB GPUs stay supported. Work unattended through the list;
+keep this section current. Status: [x] done, [~] in progress, [ ] open.
+
+**Step 1 - stop paying for invisible/unchanged work**
+- [x] Shadow caching: camera-centred cascades + cached static layer, dynamic casters per frame (shadows 8.6 -> 1.3 ms)
+- [x] Two-phase occlusion culling with a depth pyramid (only ~0.3 ms net at the user's grid view: grid render cells are
+      coarse; per-instance cube occlusion would gain more)
+- [x] Per-block occlusion for grid blocks (`Scene/CubeCull.slang`, `ModelCubeCull.cs`): two-phase at instance
+  granularity (phase 1: in-frustum blocks visible last frame; phase 2 after the depth pyramid: test, record
+  per-block visibility, append newly visible), compacted uint index lists drawn via `DrawData.instanceIndices`.
+  At the user's saved wide view of the cruiser it removes only ~8 % more block instances than the (now fixed)
+  actor-level occlusion and no measurable GPU time (see the 2026-10-30 depth-pyramid session entry; the first
+  "-49 % triangles" figure was wrong - it came from the mirrored pyramid test). `VULKAN_NO_CUBE_CULL=1` disables.
+- [ ] Virtual geometry (Nanite-style; user request 2026-10-30), in usable stages:
+  - [ ] Clusters: meshoptimizer (native, NativeLibrary) splits every model LOD into ~128-triangle meshlets at world
+    load, cached on disk per MWM (mods included); per-cluster frustum / normal-cone / Hi-Z culling in compute; mesh
+    shaders (VK_EXT_mesh_shader, RDNA2+) with an indirect vertex-pulling fallback. Builds on per-instance occlusion.
+  - [ ] Grid proxies (HLOD; agreed 2026-10-30 - grids are the main target): per-model cluster LOD cannot simplify
+    across blocks, so far grids get a merged, simplified proxy mesh per grid (or large section), rebuilt in the
+    background when blocks change and cross-faded with the real blocks; near grids use per-instance + per-cluster
+    culling (interiors and back-facing clusters dropped).
+  - [ ] Continuous LOD: cluster hierarchy (simplify + group/merge DAG) replacing stock discrete LODs per cluster -
+    no LOD pops on blocks and trees.
+  - [ ] Visibility buffer + material resolve; compute software rasterizer for sub-pixel clusters (64-bit atomics).
+  - Trees/environment items use the same path; grass stays procedural instancing (4-vertex blades - nothing to
+    virtualize; memory is placement data, already thinned/quantized).
+- [~] GPU-driven voxel drawing: main view done (`VoxelArena` shared vertex/index blocks, persistent part records
+  rebuilt on change, `Scene/VoxelCull.slang`, one `vkCmdDrawIndexedIndirectCount` per block; render-thread CPU
+  4.17 -> 2.17 ms at the terrain view). Open: probe/shadow/sky/terrain-shadow views (still CPU `RecordInternal`,
+  cheap today), Hi-Z occlusion for voxel parts, transparent parts in GPU buckets.
+**Step 2 - foundation**
+- [~] G-buffer + motion vectors: velocity target (RG16F, 4th scene attachment) with per-object motion from models
+  (`GpuSceneActor`/`DrawData` prevWorld rows), depth reprojection for the rest; previous view-projection, jitter and
+  camera delta in FrameConstants. Open: skinned bone motion, transparent/billboard/particle motion, voxel LOD morphs.
+- [x] TAA (user: edges must be clean at 4K; MSAA 4x + FXAA still shows jaggies/specular aliasing): `Post/Taa.slang`,
+  `TaaPass` (0.5 ms at 4K). Replaces MSAA while on (restart). Open: optional sharpening (CAS), reactive mask for
+  transparents/particles if they ghost.
+- [x] Temporal upscaling (2026-10-31): own TAAU in `Taa.slang` (Upscaling Quality/Balanced/Performance) + CAS
+  sharpening; FSR 3 itself (native FidelityFX library) stays optional/open, as does dynamic resolution.
+- [ ] Async compute queue (cull/SSAO/particles/grass generation overlapping shadows/depth); vendor-specific workgroup sizes
+**Step 3 - beyond stock (ray query, behind settings)**
+- [ ] Acceleration structures (BLAS per model LOD shared by instances, per voxel cell, incremental TLAS)
+- [ ] RT sun shadows (soft, contact-hardening) with cascade fallback; temporal denoiser
+- [ ] GI: probe-based (DDGI-style), later ReSTIR GI
+- [ ] Emissive surfaces as lights (ReSTIR DI): hard/soft emitted light and bounces
+- [ ] RT reflections with probe fallback
+**Other agreed work**
+- [x] Vulkan settings screen redesign (user mock-up): title; tabs General/Quality/Lighting/Testing/Info (from the
+      `[Separator(..., tab:)]` sections); scrolling options; details panel filled from the hovered option's
+      description; Auto configure (GPU type + VRAM -> Low/Medium/High/Ultra quality preset) | Save | Cancel (Cancel,
+      Escape and the close button restore the values from when the screen opened); "Plugin by SentorX"; Info tab
+      with capabilities, GPU readout, usage and performance tips. `Settings/SettingsScreen.cs`, `AutoConfigure.cs`,
+      `SettingsGenerator` rows. Test hook `VULKAN_TEST_SETTINGS=<tab>`. Hover details not verified by capture.
+- [x] ~~Both runtimes, both OSes~~ **Dropped (user, 2026-11-03): .NET Framework 4.8 / Pulsar Legacy is not supported.** The
+  plugin targets `net10.0` only (Pulsar Interim), `LangVersion` 14 (Pulsar's Compiler ships Roslyn 5.0.0, which supports
+  C# 14). New and touched code should use the .NET 10 / C# 14 forms without portability shims: `Span<T>`/`stackalloc`,
+  `CollectionsMarshal.AsSpan`, `params ReadOnlySpan<T>`, collection expressions, `field` keyword properties, extension
+  members, `System.Numerics`/`Vector128/256/512`, `NativeMemory`, `FrozenDictionary`, `SearchValues`. Do not add
+  `#if NET`/net48 fallbacks; the old "avoid net10-only API" caveat no longer applies.
+- [ ] CPU SIMD (user question 2026-10-30): the JIT already compiles for the running CPU (net10 uses AVX2/AVX-512 in
+  library code such as span copies and searches), but our hot loops (actor states, part uploads, matrix work in
+  VRageMath) are scalar. Plan: profile (`VULKAN_CPU_PROFILE`), move hot loops to System.Numerics
+  (`Vector4`/`Matrix4x4`/`Vector<T>`), extra Vector256/Vector512 paths
+  gated by `IsHardwareAccelerated` (Vector512 runs emulated on AVX2 machines, so correctness is
+  testable without AVX-512 hardware, only its speed is not). MMX is obsolete.
+- **CPU principle (user, 2026-10-30):** many players have 8-12 threads and SE physics already uses them, so the
+  renderer must not lean on extra CPU threads. Goal: minimum render-thread CPU per frame - move work to the GPU
+  (GPU-driven voxels ~3 ms, transparent parts into GPU buckets, GPU particles/billboards, async compute queues
+  instead of CPU worker threads), no per-frame work for unchanged data, zero per-frame allocations (GC pauses stop
+  every thread, physics included), SIMD for what must stay on the CPU. Background CPU jobs only for one-off work
+  (cluster/proxy builds, texture loads) and at low priority.
+- [~] World-load texture preload (user request 2026-10-30). Measured with `VULKAN_DEBUG_TEXTURE_LOADS=1` (logs each
+  first texture request with its time; compare with the log's `MyGuiScreenLoading ... UnloadContent` = loading
+  screen closed): 127 textures were first requested after the loading screen closed, 67 of them model textures
+  (armor skins, LCD defaults, IBL cube/BRDF LUT). Done: skin tables start their textures when converted (they
+  arrive with the grids during load), environment textures start on `UpdateRenderEnvironment`. Now 71 late, of
+  which 60 are HUD icons (stock on-demand GUI loads, kept) and ~10 model textures resolved at first draw. Open:
+  materials of all loaded models up front; modded transparent materials -> our shaders.
+- [ ] GPU capability/VRAM detection at startup driving presets; memory budgets and texture/material streaming
+      (prefetch/load/unload) for 4-8 GB cards: mip residency per texture within a VRAM budget, later virtual
+      texturing with GPU mip-request feedback; make memory-heavy features conditional (static shadow layers +256 MB,
+      terrain shadow map, grass buffers).
+- [~] Modded billboards (WeaponCore tracers/lasers etc.): all stock blend buckets are drawn now (2026-10-30:
+      Standard OIT; AdditiveBottom/AdditiveTop additive into the HDR scene after particles, Top without depth;
+      LDR/PostPP premultiplied over the tonemapped image after FXAA, depth-tested at the swapchain size) and the
+      persistent billboards (`AddPersistentBillboard`); `MyTriangleBillboard` and `CustomViewProjection` billboards
+      (rotation-hint cube) since 2026-10-31. Open: lit particles; mod transparent materials with custom shaders map
+      to the generic one.
+- [ ] Rocks/pebbles foliage; grass shadows on terrain cast by blades (optional).
+- Build note: Pulsar compiles the dev folder with `Profiles/Current.xml` `<DebugBuild>`; a debug build disables JIT
+  optimisation: render-thread CPU 6.3 ms (debug) vs 4.1 ms (release) at the user's grid view. Use DebugBuild=false
+  for normal play/benchmarks.
+
+## Handoff archive (historical)
+
+Verbatim copy of the former "Start here" section (handoffs and next-step lists through 2026-10-31). Superseded by
+[Start here](#start-here) wherever they disagree; kept for the reasoning and capture references.
+
+**Session handoff (2026-10-31, evening, 3-hour autonomous block):** Read the **User check list** ("New options" and
+"HDR output" entries). Done this session (session log, newest first): ray-traced reflections on glass + terrain
+materials + paint/emissive/lamps at hits, verified against the raster with split debug view 41; RTAO (setting,
+combined with SSAO); volumetric lighting (sun shafts + lamp halos, setting + strength); HDR10 output (setting,
+paper white/peak; on-screen check by the user); probe lobe prefiltering; tonemapper option (Stock/ACES/AgX,
+mid-grey matched); stock chromatic aberration + vignette; bloom size like stock (quarter res). Vanilla comparisons at
+the user's test spot found and fixed: tree LOD by actor origin (now by bounds, like stock), alpha-mask sampler, AO
+strength/application (power 2, fully in sunlight like stock), forward-pass ambient on deferred surfaces. The
+"Vanilla lamps at the fixture" option was built and removed at the user's request (light-block Offset is the
+player's setting). Open from the comparisons: grass ~15% brighter than stock by day; night ambient/probe reflection
+brighter than stock (probe ambient). Still open in the plan: GI, emissive lights, virtual geometry, async compute,
+FSR 3 FG, video playback (decoder decision), Windows test (user).
+
+**Session handoff (2026-10-31, fireworks):** User-reported fireworks issues, details in the newest session-log entry.
+(1) Particle emitter slots were assigned after the per-frame emitter table was sized, so every new effect threw
+IndexOutOfRange on its first frame (`update failed` warnings) and wrote no emitter data that frame; fixed (slots are
+assigned before sizing, writes are bounds-checked). The user's fireworks device loss was **not reproduced** by the new
+`VULKAN_TEST_FIREWORKS` hook (650+ rockets, old and new code); this slot bug is the best candidate, unproven - ask the
+user. (2) Missing firework bursts = the world's global safe-zone permissions lacked **Damage** (stock drops every
+explosion then, vanilla too); user enabled it and confirmed. (3) Distant rainbow bursts were red: stock per-particle
+**Hue var** was not ported; fixed and verified against a stock DX11 capture. (4) Particle pass colour barrier lacked
+COLOR_ATTACHMENT_READ for loadOp Load (validation hazard); fixed, validation run clean. The decompiled game is now in
+`Reference/Decompiled/` (git-ignored, see the source map). Open: the user's FPS drops with fireworks (our test: GPU
+5.8 ms / particles 0.3-0.4 ms, ~108-117 fps vs stock 120; likely the damage-enabled explosions - needs a profile from
+the user's scene).
+
+**Session handoff (2026-10-31, unattended):** Read the **User check list** first (new 2026-10-31 entry at its top).
+This session audited every render message against the handled set and closed most stock gaps (details in the
+session log, newest entries first): game screenshots/thumbnails, persistent pipeline cache, triangle +
+custom-projection billboards (rotation hints), temporal upscaling + CAS sharpening, object highlights (interaction
+outline), screen-space decals, spotlight shadows, **all particle effects** (only weather before) with stock effect
+lifetime + `ParticleEffectRemoved` (the game leaked finished effects before) and particle lights, voxel debris /
+ore floating objects, dithering + holograms, `PauseTimer`/`UnloadData`/`UnloadTexture`, and night lighting (ambient
+floor from the probe, planet occludes a set sun). Validation run with all of it active: no errors. Next candidates:
+glass-decal brightness calibration (night sky haze: resolved, see the night-sky re-check entry) (glass decals, particle depth collision and OIT order: done, see the evening entries),
+video playback (needs a decoder decision: own FFmpeg/Media Foundation or an API from LinuxCompat), HDR output, RT.
+
+**Session handoff (2026-10-30, end of day):** Read the **User check list** (below "Graphics features and options")
+first - it lists what the user still has to verify in game. This session (details in the session log, newest
+entries at the end): stock bloom bright pass/BloomMult, stock sky haze (Fog.sky/Fog.atmo), Exposure/Bloom defaults
+1.0 = vanilla, stock spotlight reflector masks + **Suit lamps** slider, per-tree occlusion, all stock billboard blend
+buckets + persistent billboards, glass SSR gated by the SSR setting, skin/environment texture preload, frame-spike
+fixes (sky-occlusion coarsest LOD, stock per-cascade shadow LODs, stock probe `Forward` lodding: GPU 9.4 -> 8.4 ms at
+the under-ship view), render-thread CPU 3.9 -> 2.5 ms (billboard texture cache, **GPU-driven transparent parts**,
+per-range part uploads), and the **render origin** fix for vibrating blocks on moving grids (GPU actor records were
+absolute floats, 3 cm steps at 280 km). Next candidates: user feedback on the check list, spot-light shadows,
+triangle billboards, near-cascade static shadow re-render cost (4.1 ms spike), FSR 3, async compute.
+
+**Session handoff (2026-10-29):** Weather particles: the root cause of “looking around changes the
+direction of the particles” was found and fixed; **the user confirmed the fix while watching the test run**. `ParticlePass.Row()` built the
+shader's projection rows from the *untransposed* `camera.ViewProjectionAt0`, while `ParticleRender.slang` computes
+`clip = (dot(p,row0), dot(p,row1), ...)` like every other pass (CameraState/DebugDrawPass transpose first). Every
+particle was therefore projected through VP^T (`clip.w = near * world z`), so particle positions and quad/streak
+directions warped as the camera rotated. All earlier orientation experiments (2026-10-24/25) were judged through that
+broken projection; the current model matches stock: world-fixed particles (camera-delta subtraction, as stock
+`cameraPositionDelta`), emitter rotation from local planet gravity (same as stock `CreateFromDir(m_gravityVector)`),
+and stock camera-up billboards. Verified by captures with the new renderer-side turning camera
+(`VULKAN_DEBUG_TURN=<yaw deg/s>,<pitch amplitude deg>[,<eye height m>]`): snow is evenly distributed at pitch
+-41..+43° and rain streaks over dark geometry follow planet-down plus the RainHeavy wind lean. Remaining weather work: soft-depth/OIT compositing (`VULKAN_SOFT_PARTICLES=1`,
+unverified), particle lights, weather fog (`UpdateFogSettings` / `UpdateCloudLayerFogFlag`), lightning verification,
+and the alive-list growth noted in the session log.
+
+**Current state (through 2026-10-25):** Phase 0 and Phase 1 done (menus, HUD, text, Vulkan settings dialog all
+verified by the user; world load/save/reload works). Phase 2 first slice is implemented, builds clean and is
+**verified in game by frame capture**: camera + environment state, actor registry, background MWM loader (LOD0),
+texture kinds (model CM/Extensions sRGB, normal maps and alphamasks linear), forward opaque model pass with sun +
+ambient, cube-grid instancing (2 instance buffers, 18 instances captured; astronaut, armor blocks, cockpit and grid
+geometry all render, log clean), and an early placeholder ACES tonemap (superseded by the exposure/bloom path
+below). The renderer now has IBL/eye adaptation, transparency/OIT, skinning, culling/LOD and the GPU-driven path;
+the dynamic reflection probe now updates **one face per frame** with a current/target blend and a distance-based
+close/far mip tier (see the newest 2026-10-24 entry); **voxel planets/asteroids are always enabled** and now use
+stock ColorMetal/NormalGloss/Extensions textures through a triplanar material buffer, with GPU budget,
+device-fault reporting and a crash-loop marker; the voxel draw cap is now **65,536** (the old 8,192 cap truncated
+distant cells and made terrain disappear/flicker while moving); **the tree-camera GPUVM page fault is fixed** (a skinned-actor
+visibility refresh re-enabled actors with a missing instance buffer, so instanced draws fetched the instance buffer
+at address 0; GPU culling now validates draw pointers/material slots and the vertex shaders reject null draw data);
+**environment trees now render through the generic-instance path** (the old tree pipeline) with per-instance
+matrices decoded in the model and shadow shaders, and the sector culling bounds are rebuilt from those instance
+matrices instead of the unreliable message AABB (see the newest 2026-10-24 entry); generic instances are now
+frustum-culled per instance and compacted each frame, and the instance rotation is decoded with the correct
+column/row convention (untilted lake views previously masked the transpose; trees no longer lie flat on tilted
+terrain) — see the newest 2026-10-24 entry; voxel cell swaps are batched like stock so LOD changes no longer leave
+gaps, and voxel culling now uses the five-plane infinite-projection frustum and a closest-point distance test;
+the diagnostics overlay now reports fixed-column tree/grass/voxel counts; offline testing helpers
+(admin/menu hotkeys and the offline-owner patch) and a debug-draw sphere pass for planet placement previews are in;
+**planet atmospheres and cloud layers are implemented** (stock scattering constants and cloud-layer shader ported;
+verified by capture), and **GPU weather particles** are now rendered from the game's own particle-effect data
+(`WM_Rain`, `WM_SnowSlow`, `WM_Hailstorm`, ...) with stock billboard/streak rendering and atlas textures; weather fog
+(`UpdateFogSettings`), soft/OIT particles and particle lights, foliage billboards/grass and voxel shadows remain;
+sun shadows are opt-in
+and validated below. **Monitor selection fixed and verified by the user across restarts** (2026-10-17): the adapter (game
+"Video Adapter", an adapter+output pair) is now forwarded on adapter changes too, and the SDL window targets the
+matching display so fullscreen lands on the selected monitor. The world correctness pass is also in: all MWM LODs
+load (SquarePlate 2, Cockpit 4, astronaut 3, EdgeStraight 3; zero warnings), per-actor LOD selection with the
+stock distance formula and 10% hysteresis, infinite far-plane frustum culling, `MaxViewDistance` culling, and
+D3D-matching clockwise front-face culling (`FrontFace=Clockwise`, back culling). Verified in game: 47-59 draws
+depending on view, 1 culled when looking away, solid blocks with no holes, clean log. **Static IBL is also in**:
+the `BackgroundCube` skybox is drawn as the depth-less background, `BackgroundCubeIndirect.dds` (10 prefiltered
+mips) provides diffuse irradiance and roughness-based sky reflections, and `ambient_brdf.dds` provides the
+split-sum BRDF; the game's 0.02 probe ambient floor is kept as a minimum. Verified by capture (stars/nebula,
+cockpit reflections, correct texture loading: IBL slot 1 with 10 mips, BRDF ready within 0.3 s). **Transparent
+materials are implemented and verified** (cockpit windows are visible; the stock material's `ColorAdd.a`
+contributes to transparency, which was the missing piece). **Character parenting is fixed** (`CreateManualCullObject`
+/ `SetParentCullObject` hierarchy; the camera now moves the character) and per-material visibility flags work.
+**GPU skinning is implemented**: the MWM skinned vertex buffer feeds a compute pass that deforms vertices with the
+per-actor bone palette (skin transforms built from `SetCharacterSkeleton` + `SetCharacterTransforms`) into the
+normal static vertex layout; the forward pass is unchanged. The critical missing link was **visibility output**:
+the game only calls `Render.Draw()` (and thus sends `SetCharacterTransforms`) for IDs in
+`MyRenderProxy.VisibleObjectsWrite`, so `ModelPass` now reports every visible actor with `SetVisibilityUpdates`.
+The character appears and is correctly posed/animates; the skinning position bug (dropped bone translations from
+row 3) is fixed. The bone palette is now also assembled on the GPU (`Scene/BonePalette.slang`); only the small
+input arrays are uploaded. `MetalnessColorable` now controls stock's metalness-based coloring reduction. **Cockpit/
+LCD texture changes** (`ChangeMaterialTexture` + generated offscreen textures +
+per-material Visible flags) are implemented; need an inside-cockpit check. **GPU-driven opaque rendering is in**:
+opaque non-skinned actors (including instanced cubes and static groups) are cached as **persistent part records**
+(material, vertex/index addresses, index range) and **LOD ranges**; the per-frame upload is only actor world/colour/
+bounds/visibility state. `Scene/Culling.slang` selects the LOD on the GPU with the stock distance formula and 10%
+hysteresis (per-actor LOD state lives in a persistent buffer), frustum/view-distance-culls the actor, then appends
+one indirect command + per-draw data per part into cull/no-cull buckets. The CPU issues two
+`vkCmdDrawIndirectCount` calls instead of one draw per part (captured scene: 3152 cached parts, 13 total draw calls,
+2 indirect). Instanced cube actors use the same buckets (the command carries the instance count and the draw data
+carries the instance pointer/range). Skinned actors and transparent parts keep the direct/OIT paths. **OIT is implemented**: transparent parts render order-independently into RGBA16F accumulation +
+R16F revealage targets (depth read-only), and the composite resolves them over the opaque HDR color; the CPU sort is
+gone. **Dynamic point/spot lights are implemented**: `CreateRenderLight`/`UpdateRenderLight` feed the 64 nearest
+camera-relative lights; block-local positions and directions are transformed through the parent cull object, and
+the forward shader applies each light's color/intensity, range, falloff, gloss/diffuse factors, point offset and
+spot cone. `AddRuntimeModel` (mod runtime meshes, material lookup by name, replacement alias), `UnloadTextures` and
+`DeprioritizeTextures` are handled too. **Exposure now follows the game's postprocess settings**: the constant/eye-
+adaptation formula from the shipped `CalculateExposure`, a sparse scene-luminance pass into a 1x1 exposure texture,
+Hable tonemapping with the world's white point, and world `BloomEmissiveness` (120 in the test world) multiplying
+emissive radiance, so battery/LED indicators stay bright in shadow. The test world's eye adaptation is enabled; a
+user `ExposureScale` multiplier remains until full histogram adaptation and stock multi-scale bloom are implemented. **LCD apps are fixed and verified**: the Linux platform's
+`GetMemoryBudgetForGeneratedTextures()` reports 0, so `MySessionComponentPanels` never counted any panel as visible
+and every working screen stayed on the Online texture. A Harmony patch sets the session component's budget to
+1 GiB; the game then creates the generated textures, renders sprites/text offscreen, and swaps `ScreenArea` to them
+(verified: "This Is A Test" text and the cockpit script screens). Fonts now load synchronously and offscreen jobs
+retry while a generated target is still being created. The persistent opaque part cache and GPU LOD selection are in
+place; skinned actors and transparent parts keep the direct/OIT paths, and the per-frame actor state is still
+uploaded from the CPU. **Automated tests** now work via
+`VULKAN_AUTOLOAD=<seconds>`; `VULKAN_DEBUG_LOOKAT=<model substring>` (or `*` for the nearest non-character mesh)
+frames the nearest matching actor for visual checks, with `VULKAN_DEBUG_DARK=1`, `VULKAN_DEBUG_TOP=1` and
+`VULKAN_DEBUG_DISTANCE=<m>`; `VULKAN_STOCK_SCREENSHOT=<path>` captures the active renderer for stock references.
+A first **HDR bloom pass** is in (half-resolution bright pass + separable blur +
+composite add; `BloomScale` slider); matching stock's multi-scale prefilter/cascaded blur remains. A dynamic scene probe now exists
+(**live** whole-cube capture every frame, 128-512², single-sample and no shadow sampling, with thruster/glow
+billboards); the hard sun terminator on the dark side still leans on the ambient floor until the probe is
+validated across more scenes.
+Never run git; the user commits. **2026-10-22 additions:** deferred G-buffer2 reflections with screen-space ship
+reflection (quality slider), stock Phong direct specular, restored stock normal mapping, 2x/4x/8x MSAA for opaque
+geometry, OIT-aware bloom, ion glow cores, and independent plugin exposure/LOD/VSync settings. The screen-space
+emission bounce was removed after it ghosted bright structure across the scene; it needs an emissive-only, blurred
+source before it can return. See the newest session-log entry for details and remaining verification.
+
+**Sun shadows: cascaded and LOD-stable (2026-10-21, quality-distance rework 2026-10-23).** Close-up feedback
+(blocky edges, LOD pop, dither) replaced the single 100 m map with cascaded reverse-Z shadows. The current version
+uses **four 4096² cascades** whose split ends and light-space extents are fitted to the camera frustum every frame.
+The earlier fixed `1.35 * split` extents wasted more than half of a typical map, which made a 15-40 m view step onto
+coarse texels and read as large blocks. The **Shadow distance** slider (50-1000 m, default 250 m) sets where shadows
+stop; the near cascade stays at 15 m and the two middle cascades are capped (70/300 m) so increasing the slider does
+not degrade close texels. A **separate GPU caster bucket uses LOD0 regardless of the forward LOD**, so a ship at LOD1+ keeps its
+shadow silhouette. Sampling is a **fixed 16-tap Poisson PCF with bilinear depth** (4/3.2/2.4-texel radius by
+cascade), slope-scaled bias and the **camera-oriented face normal** for offset/bias; per-pixel stochastic rotation
+was removed because without TAA it read as static. Casters are alpha-tested (`shadowFragment`), the main shadow
+pipeline back-face culls, and a no-cull variant handles two-sided parts. Matrices are texel-snapped.
+
+The **diamond/line on individual red panels** was bad model vertex normals: across the bevel they point away from
+the sun, so a large area read unlit. Diffuse, specular, IBL/ambient-specular and the shadow offset/bias now all use
+the camera-oriented triangle face normal; the normal map supplies Toksvig gloss only. The old two-sided
+geometric-normal flip is gone. An `albedo * 0.25 * AmbientScale` floor stands in for the missing dynamic probe and
+makes the **Ambient** slider effective. The two-sided front/back choice uses the face normal, so grazing angles no
+longer dither. Verified in `/tmp/vk_faceall.png`, `/tmp/vk_ambient25.png`, `/tmp/vk_shadowface.png`/`_off.png` and
+the final cascade capture `/tmp/vk_wide_restored.png`.
+
+Remaining: verify LOD1+ on the user's ship, contact shadows/SSAO for vertical junctions, near-cascade
+resolution/quality slider, skinned/transparent casters; RT shadows later. Captures: `/tmp/vk_fixed.png` and
+`/tmp/vk_fixed_shadows.png` (after the face-normal fix, shadows off/on), `/tmp/vk_facediffuse2.png` (same, with
+ambient floor), `/tmp/vk_ambient_same.png` (ambient proof), `/tmp/vk_faceall.png` (face normal for all lighting),
+`/tmp/vk_ambient25.png` (0.25 floor), `/tmp/vk_shadowface.png` / `_off.png` (face-normal shadow offset, shadows
+on/off), `/tmp/vk_twosided_geom.png` (cascaded close-up after the two-sided fix),
+`/tmp/vk_geomnormal_factor.png` (factor view), `/tmp/vk_lod60_factor.png` (60 m sun-side factor),
+`/tmp/vk_lod60_dark.png` (60 m dark side), `/tmp/vk_test_shadow_on.png` / `_off.png` (on/off),
+`/tmp/vk_shadow_side_sun3.png` (test platform), `/tmp/vk_wide.png` (first wide-extent capture) and
+`/tmp/vk_wide_restored.png` (same camera after restoring the extents).
+
+**Latest text/UI and diagnostics state (2026-10-18):** GPU text is live for HUD, chat, notifications and the
+diagnostics overlay; the overlay has a rolling 60 s history, GPU triangle/part/cull counts, device-local GPU
+memory with usage percent, GPU text counts and actual frame-generation time. `Config.FrameLimit` offers
+`Unlimited`, `Fps30`, `Fps60`, `Fps120` and `Fps240`; the observed 120 fps is VSync/FIFO at the monitor refresh,
+so higher/unlimited needs VSync off. Build and shader check are clean.
+
+**Async asset uploads are in (2026-10-19).** GPU copies now run on a **dedicated transfer queue**
+(RADV exposes family 1; the RX 7900 XTX uses it) with a timeline semaphore: the graphics submission
+waits on the batch value, so the copy engine overlaps the previous frame and the CPU never blocks on
+a transfer. Resources are created with concurrent sharing when the transfer family differs. Model GPU
+building (vertex/skinned/index packing, buffer allocation and worker-side staging) runs on up to three
+worker threads; the render thread only publishes the result and records the copies. Texture uploads
+are time-budgeted (4 ms/frame), model publishing/startup 2 ms, instance buffers coalesce to one upload
+per buffer per frame, and the persistent part cache waits for a quiet frame (rebuilds at most every
+0.75 s, forced after 1.5 s of continuous changes). Per-texture `ChangeMaterialTexture` logging was
+removed (it wrote hundreds of thousands of lines during a large paste). Verified in the user's world:
+9,728 actors / 130,779 GPU parts / 72,032 instances render correctly with the large grid loaded,
+no log errors, and the 60 s frame max dropped to ~50 ms (was a multi-second UI freeze). The remaining
+~50-123 ms cost is the full part-cache rebuild; incremental append is the next optimization.
+
+**Block paints and skins are verified (2026-10-18).** Space Engineers stores a block's paint as a
+`ColorMaskHSV` **delta**, not a final colour; stock `ColorizeGray` adds
+`TextureDebugMultipliers.ColorizeHSV = (0, 0.8, -0.1)` before converting HSV back to RGB. Our shader
+had omitted that conversion, so the user's applied colours collapsed to grey. With the stock conversion
+restored, the saved green world renders green (capture verified), and the user changed a battery to red
+in game and confirmed it displays correctly. `ChangeMaterialTexture` and `UpdateRenderEntity` updates
+that arrive before `CreateRenderEntity` are now held in pending state and applied at creation (skins
+included); the CarbonFibre skin pattern is visible. Slider values are GPU-resident in
+`GpuRenderSettings` (set 0 binding 3) and only uploaded when `Config.PropertyChanged` fires; slider tuning
+has no per-frame CPU reads or transfers. Frame-limit and diagnostics visibility are polled per frame.
+
+**Decals, seam and current focus (2026-10-18).** `DECAL_CUTOUT` parts (cockpit/battery `Paneling*`/`Decals`)
+now render through the opaque alpha-masked path with stock `clip(alphamask - 0.5)` and the stock `+0.0001`
+clip-space depth nudge (`MaterialFlags.Decal`); they are cached as normal `GpuScenePart`s, so the GPU-driven
+path handles them too. Verified by automated capture in the user's world (`/tmp/vk_decals.png`): the battery
+front's inset panel outline and screws, the respawn pod's white light strips/vents and the battery cylinder's
+`DANGER HIGH VOLTAGE` decal + grille now appear; 9 actors / 162 GPU parts / 12 draws, no log errors. The
+derivative-tangent path stays: the old centre seam is no longer visible on the battery front, though the
+respawn pod front is still in shadow in the current camera, so a lit-front capture is still desirable.
+The new stock reference is the user's `/tmp/ai-chat-custom-attachment-temp-file-3b729709-...png` (green
+respawn pod + green battery); the in-game red battery is intentional and correct. Remaining visual gap versus
+that reference: our unlit faces are much darker (no dynamic scene probe yet) and the provisional
+`ExposureScale=0.5` / `Specular=1` / `Reflection=1` defaults still read brighter and harsher than stock.
+
+**Two-sided per-block lighting fixed (2026-10-19).** The hangar door was fully direct-lit from the
+shadow side because the MWM normal belongs to the authored front face, while no-back-face-cull actors also
+draw the visible back face with that same normal. `Model.slang` now aligns the normal with the view vector
+after the normal map (`if (dot(n, toCamera) < 0) n = -n`) before evaluating sun/ambient lobes. This is
+per-visible-surface two-sided lighting, not a shadow pass: the side is chosen from the camera-oriented face normal, so
+normal-map detail cannot flicker the front/back decision; correctly authored front faces are unchanged.
+`FrontFace=Clockwise` is retained; a CCW experiment swapped every door face and was reverted. An IBL
+diffuse-ambient experiment washed the whole grid out and was reverted; the stock `AmbientForwardPass` /
+`AmbientMinClamp` floor (0.02) remains. Verified with the debug dark/sun-side cameras: direct-only hangar
+door is black from the dark side and bright red from the sun side; player capture shows the expected lit
+rims and dark visible faces. Frame ~2.9 ms CPU / 4.7 ms GPU during capture; build and shader check clean.
+Temporary lighting diagnostics and the flip env flags were removed. No shadow work and no git operations.
+
+**Immediate next steps:**
+- **Next (2026-10-30, late):** trees, grass, terrain lighting and long-range terrain shadows are in (see the newest
+  session-log entries). Work now follows **Agreed plan: beyond stock** (section below): TAA and motion vectors are
+  in (user should confirm edges at 4K); next the remaining step-1 items (per-instance cube occlusion, GPU-driven voxels) and RT (shadows, GGX specular, IBL, point lights instead of the
+  `* 0.18` Lambert) calibrated against a stock DX11 capture; then compact dead part-cache records. See the newest
+  session-log entry.
+0. **Next (2026-10-30 handoff):** SSAO is in; next calibrate grazing-angle reflection strength (dark deck 89 vs
+   stock 48), water reflection and paint saturation against
+   `stock_clear`-style captures (`VULKAN_TEST_WEATHER=Clear` + `VULKAN_STOCK_SCREENSHOT` with the config switched
+   to DirectX11 for one run). Performance: 47-50 fps vs stock ~76 in the large-grid view; opaque pass 9.5 ms
+   (~5 ms geometry for ~40 M triangles, ~4.5 ms fragment) is the largest item; see the 2026-10-30 log entries.
+1. **Weather follow-up** (orientation fixed and user-verified; dead list/ping-pong pool, depth-tested soft particles,
+   Weather fog slider and voxel + grid sky occlusion are in and verified in a cave and under a grid roof,
+   2026-10-29): next the agreed **hybrid** (including a deliberate distant rain/snow veil, see the log): our own procedural shader rain/snow for unmodified stock
+   weather (with realism work: soft/crystalline snow, rain splashes from the occlusion-map surface, wet surfaces,
+   better lightning), stock-data particles for modded effects, plus a Shader/Stock setting. Particle lights and OIT
+   for the stock-data path remain.
+2. Calibrate exposure/specular/reflection against the stock reference with a lit camera (ideally on the
+   respawn pod front), then set the defaults.
+3. **Shadow quality follow-up**: verify the new LOD0 caster bucket at LOD1+ on the user's ship; tune near-cascade
+   resolution/filter width; add contact shadows/SSAO for vertical junctions; then skinned/transparent casters and
+   a quality slider. The cascaded pass is opt-in and documented above.
+4. **Dynamic reflection probe follow-up**: validate one-face current/target blending and close/far mip quality at
+   the user's 4K viewpoint; add GGX prefiltering if box mips are too soft.
+5. Resume the larger roadmap items below.
+
+**Next tasks, in order:**
+1. **Lighting calibration** (above) against the stock reference, then validate the dynamic probe's contribution.
+2. **Finish the GPU-driven scene path**: persistent opaque parts, GPU LOD selection (stock hysteresis) and
+   static-group buckets are in. Remaining: make the part cache incremental (append new actors/ranges in place and
+   grow the host-visible buffers instead of rebuilding all 130k parts; the rebuild is now the largest load hitch at
+   ~50-123 ms), upload actor state only when it changes, move skinned actors and transparent parts into GPU buckets,
+   and keep the direct path only for unsupported techniques. Goal: no per-frame actor/part walk.
+3. **Voxel/foliage follow-up**: the tree-camera GPUVM fault is fixed (see the newest session entry). Continue with
+   foliage billboards/grass, atmosphere and voxel shadows; validate the new GPU draw/material validation in the
+   planet scene at 4K, and follow up on the validation-layer hazards listed in the newest entry.
+4. **G-buffer + motion vectors** (frame constants already carry the camera; add previous-frame matrices and the
+   MRT pass) so TAA/FSR/GI can build on it.
+5. Remaining Phase 2: static/merge groups, world sprites/particles; voxel ground textures are in (atmosphere, foliage billboards/grass and voxel shadows open); remaining Phase 1 odds: options
+   presets.
+6. When flying away, watch the LOD histogram in the diagnostics overlay to confirm LOD switching.
+
 
 ## Session log
+
+- **2026-11-04 (jagged lines = quarter-resolution RT GI)** - User (doorway screenshot, 4K): lines along bevels/grooves are jagged and
+  dashed, "I thought we dealt with this". TAA/FXAA were on (config: Taa true, Fxaa true; TAA verified active: 10 % of pixels differ from the
+  VULKAN_NO_TAA frame). Bisect at the user's saved view (character camera): `VULKAN_RT_SHADOWS=0`, `VULKAN_RT_REFLECTIONS=0`, no SSAO changed
+  nothing; **`VULKAN_RT_GI=0` removed the stair-steps** (and brightened the wall: the GI correction is -25 % of the ambient there); GI High
+  (half resolution) is clean. Cause: the Medium tier traced at quarter resolution (4x4 px texels at 4K), the correction (occlusion lines
+  along grooves) cannot be reconstructed from it. **Fix:** `RtGiPass`: Low = quarter 1 ray, Medium = half 1 ray, High = half 2 rays;
+  `sampleRtGi` is a plane-aware bilateral (expected depth from the screen derivatives); the light-mask bits and the sun mask are bilinear
+  depth-matched taps (`RtLightSamples`) instead of the nearest tap. Cost: Medium GI is ~2x the rays of before - re-measure with
+  `VULKAN_GPU_PROFILE=1` (not measured this session; the old overlay GPU time reads 0.0 ms). Vanilla at the same pose is blue-teal and
+  brighter than our grey wall: the GI negative term and ambient colour are the next fidelity item (see Start here).
+- **2026-11-04 (blocky curved blocks = flat facet N.L; test runs wrote the user's save)** - User: blockiness not fixed (suit, tanks,
+  rails), and the game opened with the debug camera on, unable to move. **(1) Save corruption by my test runs:** the game saves the world
+  when a run is ended, so every `VULKAN_TEST_POSE` run since 12:39 persisted `CameraController=SpectatorFixed` (and the 0.5 m test move) into
+  the user's world. Restored `Sandbox.sbc`, `Sandbox_config.sbc`, `SANDBOX_0_0_0_.sbs`, `.sbsB5` from the game's own backup
+  `Backup/2026-11-04 123214` (the user's saved position, normal camera; copy of the damaged files kept in the session scratchpad
+  `save_before_restore`). New rule in `Plugin.cs`: any run with `VULKAN_AUTOLOAD` sets `Settings.EnableSaving = false` ("Test run: world
+  saving disabled" in the log) - verified: the save's md5 is unchanged after runs. **(2) Blockiness root cause:** the dynamic-light loop in
+  `Common/Lighting.slang` used the flat facet normal (`cross(ddx(position), ddy(position))`) for N.L, so every triangle of a curved
+  low-poly mesh got its own brightness. Now N.L uses the smooth shading normal (as stock), the facet normal only fades light that
+  arrives from behind the flat facet (`smoothstep(-0.35, 0, dot(face, L))`). Verified at the user's close-up view (debug camera 1.1 m behind
+  the character): suit, tanks, rails and conveyor are smooth. The RT point-light shadow terminator bias (previous entry) stays.
+- **2026-11-04 (point-light shadows were the faceting / pop culprit)** - User: "lighting changes drastically 0.5 m forward", curved
+  blocks (tanks, handrails, conveyor) not smoothly round, "UseStereoRenderer=false" in the log (that is the game's own start-up line,
+  `UseStereoRendering: False`: its stereo/VR output mode, off, unrelated to this plugin). Test method fixed first: the new game-side hook
+  `VULKAN_TEST_POSE_AWAY=<m>` teleports the character away AFTER the spectator camera is placed, so the spectator camera sits exactly at
+  the character's eyes with no head mesh in view (the earlier poses were inside the head); `VULKAN_TEST_MOVE=<m>[,<delay>]` moves the
+  character along the view (clips into geometry, not useful). **Root cause:** every light with `CastShadows` (60 of the 64 uploaded
+  lamps here, all point lights) was ray-traced for shadows - but only 4 channels existed, assigned to the 4 nearest lights by camera
+  distance. (1) Moving made the ranking flip, so lamps switched between shadowed and unshadowed: the drastic jumps. (2) Shadow rays of a
+  polygonal curved mesh self-shadow on facets (shadow terminator): tanks, pipes and rails showed big flat dark patches and dark streaks
+  and the room read ~0.57x of vanilla. **Fix (user: point lights must keep casting RT shadows, correctly, independent of the
+  character):** all shadow-casting lights (point and spot) are traced per pixel into a per-light 64-bit mask (RGBA16 unorm, bit = light
+  slot, stable slots via `SceneLights.AssignSlots`; cluster mask + range + facing + cone tested first) instead of 4 distance-ranked
+  channels, so shadow state no longer depends on the camera-distance ranking. The shadow terminator of coarse curved meshes is handled
+  in `RtShadowMask.slang`: the ray origin is lifted along the normal by `clamp(0.15 + 25 * facet deviation, 0.15, 0.3)` m (facet normal
+  from depth neighbours vs the G-buffer normal) and a first hit in the origin's own tangent plane counts as lit
+  (`rtOccludedSkipSelf`); a 2 cm bias left flat dark facets on tanks/pipes/rails, 0.35 m everywhere removed them but also contact
+  shadows - 0.15 m keeps soft real shadows (arm over the tank) and a smooth tank. `VULKAN_RT_POINT_SHADOWS=0` disables point-light
+  shadows for A/B (without them the room is 0.7-0.8x of vanilla, with them lower: vanilla has no point-light shadows, so a darker
+  room is expected). `traceRadiance` also skips self-hits inside the origin's tangent plane (curved blocks).
+  Sweep 0.2-1.2 m forward (fixed exposure): +-5 % (eye adaptation alone gave +-10 %). **Open:** (0) contact shadows under objects within 15 cm of a surface are slightly lifted by the terminator bias (a per-triangle origin shift, Hanika style, would be exact). (1) only the 64 nearest of ~300 lights
+  in range are uploaded (cut at ~27 m here): lights pop at the far end of long corridors; needs index-list clustering beyond 64
+  (per-draw/cluster/volumetric masks are 64-bit). (2) ~0.75x vanilla brightness and weaker normal-map relief on white panels, no cyan
+  door glow. (3) AO on/off colour flip not re-checked. (4) stutter while walking not measured (no walk hook).
+- **2026-11-04 (lighting regression + stable ambient specular)** — User: from a new saved spot the lighting differed drastically from 3 m
+  forward, changed in steps while walking, "GI or something is not correct", and only the suit lamps lit the room. Vanilla at the same views
+  (character camera + 3 m debug pose) is cyan-lit by the ceiling lamps and consistent; ours had neutral grey fill, a red/blue floor wash and
+  almost no lamp light. **(1) Real bug (mine, from the A1 `SceneLights` sort rewrite):** `Build` kept a local reference to the candidate list;
+  `SortCandidatesByDistance` swaps the list fields, so the *unsorted* list was uploaded - the first 64 lights in dictionary order, not the 64
+  nearest (the debug log printed the sorted list, which hid it). Block lamps (cyan, 5-9 m away) mostly missed the upload; the suit lamps
+  happened to be in it. Fixed (`candidates = this.candidates` after the sort). Found by debug-viewing the light list in `Model.slang`
+  (nearest-light distance bands showed no surface near the "nearest" lights). **(2) Ambient specular:** bisect on the same views: GI off did not
+  remove the grey fill/red wash; `VULKAN_NO_REFLECTIONS=1` made the frame match vanilla. The live scene probe (captured at the camera, bright
+  and colourful inside a lit ship, wrong for near surfaces, refreshed one face per frame) was applied to every surface. Vanilla uses only the
+  static environment for ambient specular. `Composite.slang` now blends rough surfaces (gloss < ~0.7) to the static, position-independent
+  skybox cube (`FrameConstants.iblPad` = slot | mips << 24) and uses the live probe only for glossy surfaces (smoothstep 0.7-0.92).
+  Tried and dropped: raising the probe mip floor (no change: the floor is fairly glossy), blurred probe for rough surfaces (still red).
+  Measured vs vanilla (means, 960x540, floor / right wall): vanilla (18,49,82)/(6,39,57), ours (7,23,50)/(13,27,36) at the character spot -
+  same hue, about half the brightness; remaining gap is the known stronger blue ambient of vanilla's dark areas plus our GI/lamp response.
+  Not yet verified by walking (stutter): the unsorted/garbage light set changed as the nearest lights changed, the likely source of the steps.
+  **Debug aids kept:** `VULKAN_DEBUG_VIEW=7` (dynamic lights x10), `VULKAN_DEBUG_LIGHT_MARKERS=1`, `VULKAN_DEBUG_RT=1` (nearest lights).
+- **2026-11-04 (LCD reflections + desk grain)** — User (adaptive RT off, new saved position): (1) an LCD reflected another LCD showing the
+  placement-preview "arrows" image; (2) grain on the painted desk at the right. **(1)** RT hit shading read the model's own texture
+  (`RtGeometry.colorMetal`, one record set per BLAS = per model), ignoring per-actor `ChangeMaterialTexture` swaps (LCD/cockpit screens, skins).
+  Fix: `AccelerationStructures.ResolveVariant` gives an actor with swapped textures its own copy of the model's geometry records (32 B each,
+  TLAS instance custom index; the BLAS stays shared; skins share one variant per (table, model)); `ModelPass.RtGeometryFor` resolves it with
+  `ResolveTextures`, refreshed every 20 frames for screens created later. Bit 31 of the slot marks a generated screen target: alpha is not
+  metalness, mip 0, emissive scaled by `ScreenScale` (as the raster `Screen` flag). Verified: the reflected LCD now shows "ONLINE" mirrored.
+  **(2)** Not GI/AO/RT (debug views 46/3/2 smooth; `VULKAN_RT_REFLECTIONS=0` identical grain). Isolated in `Composite.slang` by outputting
+  the probe-reflection term alone (x4): it carried the whole grain. Bisect (one factor forced at a time): constant f0 / AO / direction did not
+  remove it, **constant gloss did**: painted armour's gloss channel has per-texel grain that steers the probe blur level and the BRDF weight.
+  (An earlier attempt - dead zone on the ddx(normal) specular-AA bias - was wrong to call the remainder "the paint texture": stock is smooth.)
+  Fixes: the ddx(normal) mip bias is removed (it jittered the blur level on normal-map grain); gloss is filtered over 8 neighbouring pixels of the
+  same surface (depth/normal agree), mirrors (gloss > ~0.9) keep texel detail. Verified on the same pose: desk smooth like stock.
+  **Regression caught by the user the same day:** a first version also looked the probe up along the *geometric* normal (depth derivatives)
+  on rough surfaces; on a curved conveyor tube (coarse mesh) that showed ~30 px flat facets (compared: the pre-session composite and
+  vanilla are smooth). Removed; do not use depth-derivative normals for shading curved blocks. Also: the
+  character-camera view (no `VULKAN_TEST_POSE`) is the user's view; `VULKAN_TEST_POSE` puts the spectator camera inside the helmet - use it
+  only for stock comparisons. **Open (user: after the speckle):** colour changes drastically with some options (AO off: desk teal instead of
+  grey; run-to-run grey/teal differences) - AO is applied in the composite (sepia/AO share) and GI adds a cyan bounce; investigate. Open: stock is far bluer/brighter in this room than ours (lamp/ambient colour, seen in the same-pose comparison).
+- **2026-11-03 (speckle: proper denoiser)** — User: a cheap filter is not the answer, the speckle is unresolved. Replaced the ad-hoc history
+  blend / 3x3 gather / firefly clamp of GI and AO by an SVGF-style denoiser (see Decisions, *RT noise*): `Denoise.slang`
+  (`temporalMain`: reprojection with depth+normal consistency, history length, moments, variance, firefly clamp;
+  `atrousMain`: variance-guided a-trous), `SvgfDenoiser.cs` (ping-pong history/moments/guide targets, 1 + N passes, per effect),
+  `RtGi.slang`/`Ssao.slang` now write the raw estimate only (centre pixel of the texel; R2 sequence; AO writes grey rgb),
+  `RtGiPass`/`SsaoPass` hand it to the denoiser (GI: quarter/half-res, 5 iterations, alphaMin 0.04; AO: half-res, 4 iterations,
+  alphaMin 0.06); removed `RtGiFilter.slang` and the filtered targets. Measured on a **fixed pose** (`VULKAN_TEST_POSE`, pose files
+  kept beside the captures): noise in lit blocks, tanks, floor, dark walls, ceiling equals the RT-off capture within +-5 %
+  (3x brightened crops smooth); camera turning (`VULKAN_DEBUG_TURN=15,0`): the coloured firefly dots are gone, 3 -> 5 iterations
+  removed the large blotches; what remains on a surface right at the lens is the GI's own teal tint plus faint fine specks. Costs
+  (4K): GI 4.45 -> 4.6 ms, AO 1.9 -> 2.4 ms; High levels GI 8 / AO 4 ms. Next if specks are still reported: more rays only for texels
+  without history (history length from the previous moments), a-trous on the reflections' half-resolution result.
+
+- **2026-11-03 (A1 completion round)** — User: finish A1 100 % before anything else, no asking, no laziness. **TLAS range 250 m**
+  (user decision; was 1500 m; 53,880 vs 62,076 instances, pass times unchanged within noise; terrain cells always stay).
+  **Probe**: faces skip actors that subtend < 0.012 rad (~4 texels of a 512 px face; `VULKAN_PROBE_MIN_ANGULAR`, 0 = off; not
+  applied to skinned actors or the sky-occlusion dispatch): largest face 3.55M triangles/41k parts -> 0.47M/3.9k, probe GPU 0.45 ->
+  0.38 ms, reflections unchanged (noise-level diff). **CPU**: `pre-frame` 0.50 -> 0.05 ms (the overlay's generic-instance count walked
+  every actor each frame; now twice a second); transform updates identical to the stored matrix (50 % of 272k per 5 s!) no longer
+  dirty the actor tree; `SceneLights.Build` (hasParent once instead of three 16-double identity compares, key/index sort instead of a
+  delegate sort of 100-byte tuples, C# 12 tuple alias) frame-lights 0.20 -> 0.17; span loops over the dirty lists. New diagnostics under
+  `VULKAN_DEBUG_ACTOR_DIRTY`: BuildActorState calls/time (0.38 us each, ~0.07 ms/frame), instance-revision rescans (0), transform
+  update redundancy. **Test-setup lesson (again)**: the user plays and saves in parallel, so "Continue Game" loads a different pose
+  each run; all comparisons from now on use `VULKAN_TEST_POSE=<pose>` (pose file kept next to the captures) - the captures taken
+  before this entry are only comparable among themselves.
+
+- **2026-11-03 (relevance culling: turrets, missiles, shadow re-bakes)** — User question: the character is enclosed in a grid, why is
+  the renderer working on missiles/fireworks outside? Found with `VULKAN_DEBUG_ACTOR_DIRTY=1` (now also lists the dirty models and the
+  throttle counters) and `VULKAN_TEST_NO_TURRETS=1` (measurement only): the ~455 records updated every frame are **turret parts**
+  (HeavyCalibreTurret body/barrels, Gatling, missile and medium-calibre turrets: idle auto-turrets sweep), not missiles; missiles
+  are created/removed every ~0.43 s. Removing turrets saved CPU only (dirty-states 0.25 -> 0.04 ms, frame 2.70 -> 2.50) because the GPU
+  already culls them (frustum, Hi-Z, cascade footprint). The bigger waste was **static shadow-layer re-renders every ~3 frames**:
+  creation of an actor, its removal, becoming dynamic and being demoted each invalidated static cascades (creation/removal even all
+  four). Fixed: actors created in a populated scene start as dynamic casters (no invalidation), removal invalidates only static
+  records' cascades, actors that become dynamic repeatedly (`MoveEpisodes >= 2`) stay dynamic, idle dynamic records no longer rewrite
+  their previous-world rows every frame. Re-bakes 70 -> 8 per 207 frames, shadow passes 1.57 -> 0.79 ms, frame 24.0 -> ~23.4 ms.
+  **Update throttle**: the camera frustum alone does not help (54k of 94k checks were "far and in the frustum" - the hull hides them),
+  so the GPU occlusion result is fed back: the visibility words are copied to a host-cached buffer after occlusion phase 2 and read
+  3 frames later (`ModelPass.ReadVisibilityFeedback`, `actorLastSeen`); eligible actors (plain model, no instance buffer/cube job,
+  not skinned/generic - block grids and instanced sectors do not maintain that flag in `Culling.slang`) update every 4th frame
+  while far and unseen. 70.7k of 94k checks were throttled in 5 s; actor upload 1,140 -> 550 records/frame; CPU frame 2.56 -> 2.43 ms;
+  images differ at noise level. `VULKAN_NO_UPDATE_THROTTLE=1` disables it. Bugs found on the way (both fixed): null `lastCullCamera`
+  on frame 1; the visibility buffer lacked `TransferSrc` (a native crash with no managed exception - invalid usage kills the
+  process on RADV, check usage flags first when a run ends without a log line).
+
+- **2026-11-03 (A1 round 3: persistent actor array, .NET 10 hot loops)** — User (rightly) objected to skipping a 0.28 ms item: *every*
+  measured cost is in scope, small ones included. Done: **persistent device-local actor array with delta uploads**
+  (`ActorStateBuffer`: by-ref indexer marks a record dirty, `Peek` reads without marking, `TakeDirtyRanges` merges runs;
+  `ModelPass.UploadActorStates` copies only dirty records from BAR staging with `vkCmdCopyBuffer` + barriers; `TransientAllocator`
+  allocations now expose buffer/offset and are `TransferSrc`; `VULKAN_FULL_ACTOR_UPLOAD=1` = old behaviour for A/B,
+  `VULKAN_DEBUG_ACTOR_DIRTY=1` logs dirty counts between the prepare steps, `Actor upload: n records in m regions` under
+  `VULKAN_GPU_PROFILE`). Before it, every frame copied all 21,946 records (~6 MB; ~12 MB at 43k) and the probe built a second
+  compacted copy per face; now ~730 records/frame (455 actors the game updates every frame + 263 generic sectors). The probe uses
+  the main array: records flagged `GpuSceneActor.Environment` (bit 64) are skipped in the cull shader (`CullParams.SkipEnvironment`
+  for probe and sky-occlusion dispatches; `VULKAN_PROBE_ENVIRONMENT=1` keeps vegetation). Two unconditional per-frame rewrites were
+  found by the dirty counter and fixed (skinned states: 5,600 identical records marked every frame; generic cull touched every
+  instanced actor incl. block grids). Measured: `prep-actor-copy` 0.28 -> 0.10 ms, `prep-skinned-states` 0.26 -> 0.11, `prep-tree-cull`
+  0.12 -> 0.06, CPU frame 3.4 -> 2.56 ms; delta vs full-upload screenshots differ at noise level (mean 0.41/255). **.NET 10 / C# 14**:
+  applied where the profile points (ref locals instead of 288-byte struct copies, `CollectionsMarshal.AsSpan` loops in the
+  skinned/generic/instance-job loops, `BitOperations`, span copies for the upload); the rest of the code base is modernised per file
+  when touched (rule: no `#if NET`, prefer spans/ref locals/collection expressions/`field` keyword in new code).
+  **A1 status: complete** except two carry-overs that depend on later phases: the probe's face geometry (0.45 ms avg, 1.5-3 ms on
+  face frames) needs A3's cluster/LOD work, and bucket/array right-sizing logs should be watched in other worlds (sudden dense
+  views truncate draws for up to 3 frames while a slot's buckets grow).
+
+- **2026-11-03 (A1 round 2, user present; governor off for every number)** — **Key finding: all CPU-written, GPU-hot buffers (actor
+  records, part/range/LOD records, transients, draw buckets, sprites) sat in system memory and were read/written across PCIe**
+  (`GpuBuffer.Create` documented "device local if available" but passed no preference; the log now prints
+  `Host-visible memory type 2: HostVisible, HostCoherent (system memory over PCIe)` and type 3 `DeviceLocal, HostVisible` = resizable
+  BAR exists on the dev GPU). New `deviceLocalPreferred` parameter (opt-in per buffer, **never** for CPU read-back buffers such as
+  screenshots/counters/dumps: reads of write-combined VRAM are very slow), budget `GpuMemory.HostVramBudget` = VRAM/6 in
+  [256 MB, 4 GB] with automatic fallback to system memory, `VULKAN_NO_DEVICE_LOCAL_HOST=1` for A/B. Measured (user config): cull
+  0.89 -> 0.21 ms, occlusion cull 0.60 -> 0.25, TLAS emit 0.42 -> 0.03, probe 0.82 -> 0.45, shadows -15..40 %, opaque 8.2 -> 7.7, frame
+  27.1 -> 24.0 ms (42 fps). **Draw buckets were sized for every cached part** (426k x 260 B x 8 buckets x 3 slots = 3 GB for ~2 % use):
+  `GpuSceneDraws.EnsureCapacity` now follows the measured demand (max bucket/cascade-list counter of the slot's previous use, the GPU
+  keeps counting past capacity) +50 % +2048, initial 65,536, growth x1.5, shrink after ~600 frames below 25 %; host-visible VRAM in
+  use 3.0 GB -> 0.7 GB, log `Draw buckets (slot n): capacity a -> b`. Also: TLAS capacity from last frames' demand instead of an
+  every-frame scan of all actor records, emissive state event-driven (`MarkMaterialDirty` -> BLAS table), `PrepareTlasInputs` CPU
+  1.33 -> 0.04 ms; probe builds its 13 MB actor copy only on face frames and regenerates mips/prefilter only after the last face
+  of a cycle (GPU 0.95 -> 0.85, CPU 0.69 -> 0.54); **GI**: still showed coloured fireflies in motion (history rejected on
+  disocclusion), fixed with a firefly-robust 5x5 depth-matched spatial filter pass (`Scene/RtGiFilter.slang`, the forward pass reads the
+  filtered copy, the accumulation history stays unfiltered), raw ray clamp 8 -> 3; a faint colour mottle remains in fast motion
+  (next step if needed: variance-guided second iteration). **spirv-opt trial: not usable** - `spirv-opt -O` (SPIRV-Tools v2026.1,
+  opt-in via `SPIRV_OPT=<path>` in `Tools/ShaderCompiler`) aborts on most of our shaders (buffer-device-address pointers) and grows
+  the modules it accepts (Voxel 92 -> 134 KB); slangc `-O3` stays. Culling shader loads were not the cost (pointer-loading the
+  visible flag first changed nothing); the cost was PCIe. **.NET 10 / C# 14 pass: not started** - the CPU frame is 3.2-3.6 ms vs
+  24 ms GPU, no single hot loop (messages 0.27, actor-copy 0.28, skinned-states 0.26, dirty-states 0.23, frame-lights 0.19); do it
+  when CPU becomes the limit or per file while touching it. **A1 is NOT finished**: open items are (a) persistent device-local actor
+  array with delta uploads (every frame copies ~12 MB of `GpuSceneActor` for the main view and again for each probe face),
+  (b) the .NET 10 pass, (c) the probe's geometry cost (~0.45 ms avg, up to 1.5-3 ms on face frames; depends on A3), (d) TLAS CPU
+  and cull are done. New env/diagnostics: `VULKAN_NO_GOVERNOR`, `VULKAN_NO_DEVICE_LOCAL_HOST`, `SPIRV_OPT`, `Host-visible VRAM in
+  use` line.
+
+- **2026-11-03 (later, A1 in progress; user: order A1 -> D3 approved)** — Measurement rule added after the user's question:
+  **never measure with the governor on** (it lowers passes mid-run and skews every total; use `VULKAN_NO_GOVERNOR=1` or
+  `<AdaptiveRayTracing>false</AdaptiveRayTracing>`; several early runs of this session had it on, only the TLAS timings were
+  unaffected). A1 done so far: (1) `PrepareTlasInputs` CPU 1.33 -> ~0.65 ms: emissive state cached per actor by the new
+  `SceneActor.MaterialRevision` (bumped in `MarkMaterialDirty`), bound/emissive loops fused over spans; (2) TLAS instance
+  emission parallel: `TlasInstances.slang` is now a plan pass (one thread per actor writes 64-instance chunk items, indirect
+  args in the work buffer) plus `emitMain` (one 64-thread group per chunk, indirect dispatch); GPU emit 0.98 -> 0.40 ms (TLAS
+  section 1.6 -> ~0.85 ms), instance count unchanged (62,080), image checked; per-kind/distance instance counters only with
+  `VULKAN_GPU_PROFILE=1`. Frame (user config, governor off): 28.0 -> 26.6 ms. New profiler marks: `tlas-terrain`, `tlas-inputs`
+  (CPU), `tlas-clear`, `tlas-emit` (GPU). Measured, not yet done: remaining CPU in `tlas-inputs` is the 43k-actor pointer chase
+  (13 MB of GpuSceneActor scanned per frame for the capacity bound; maintain the bound incrementally), the cull dispatches
+  (0.9 + 0.6 ms GPU) and the probe (~1 ms GPU, 3 ms spikes, 0.7 ms CPU) remain A1 items; the opaque pass (8.4 ms) is A3.
+
+- **2026-11-03 (performance and noise, user present)** — Reproduced the user's 7 fps (146 ms GPU, 4K and 2K alike) in the saved
+  ship-bridge view; config had RT reflections High / GI Medium / AO Medium / shadows Medium / volumetric Medium, ShadowDistance 1000,
+  ModelDetail 4 (shipped defaults: Low / Off / Low / Medium / Off, nothing debug-related enabled; Auto configure does not set RT
+  levels). Method: `VULKAN_GPU_PROFILE=1` per-pass times, cfg toggles and `VULKAN_RTAO/RT_GI/RT_REFLECTIONS/RT_SHADOWS` per run,
+  new log lines (`Scene counts`, `TLAS instances`, `Cull dispatches`), crops of identical captures. Findings: (1) same settings gave
+  39 / 74 / 120 / 146 ms in different runs because the TLAS held 112k-175k instances (blocks; ~50 % beyond 1.5 km; <= 150 m: 50k-76k)
+  - ray cost is superlinear in the near instance count; AO Medium on top of GI Medium inflated every other pass. (2) Reflections
+  traced ~every pixel (gloss >= 0.5): 62 ms; and made dull blocks mirror-like. (3) GI (quarter-res, 2 rays, single-texel history)
+  caused the coloured speckle; RT AO (2 rays/half-res px, no history) the remaining blotchy grain (with RT off the same crop is
+  smooth; an early guess that residual grain was surface texture was wrong). (4) The jumping triangle/culled counters were the
+  probe face and occlusion-phase dispatches summed into the main counters. Changes: see *Start here*; code in
+  `RtGovernor.cs` (new), `GpuProfiler.cs` (silent smoothed mode), `AccelerationStructures.cs` (range, counters, PreferFastTrace,
+  also fixed the size query flags), `Shaders/Scene/TlasInstances.slang`, `RtGi.slang`, `Post/Ssao.slang` + `SsaoPass.cs`
+  (ping-pong RG16F), `Post/Composite.slang`, `RtReflectionPass.cs`, `GpuSceneDraws.cs` (3 diagnostics buffers), overlay rows
+  (GPU time, RT instances, probe face, RT lowered). Results (user config, governor off, 4K): reflections 62 -> 1.6 ms,
+  shadow mask 11 -> 1.4, AO 24 -> 1.9, GI 26 -> 4.2, frame 146 -> 28 ms (36 fps); with the governor on the same scene reaches
+  62 fps by lowering everything. Dark regions (floor, hull sides, under consoles, ceiling) checked at 4x brightness: noise
+  equal to the RT-off capture; the shadow under a console shows soft low-frequency AO/GI mottling. Decisions: .NET Framework
+  dropped for good; C# 14 / .NET 10 APIs allowed everywhere (see Decisions). User ideas recorded: Epic's own source is off limits,
+  but upstream open-source tools (RRA/RGP, meshoptimizer, spirv-opt) are fair game; non-RT GI for weaker GPUs.
+  Not done: per-grid BLAS, cull skipping for still scenes, opaque-pass triangle reduction, TLAS emit parallelism, .NET 10 API
+  pass over hot loops, SSGI. `Vulkan.cfg` of the user was backed up/restored around every test run.
+
+- **2026-11-02 (player-view test setup)** — Prepared a "as a player sees it" run, no code changes: `Legacy/Profiles/Current.xml`
+  `<DebugBuild>` set to `false` (release/JIT-optimised compile; was `true`), `Vulkan.cfg` `<Diagnostics>` set to `false`
+  (overlay off; `Validation` already false). No `VULKAN_*` env vars may be set when launching
+  (`cd ~/.local/share/PulsarRelease && ./Interim.bin -sources`). Restore `DebugBuild=true` / `Diagnostics=true` for debugging.
+
+- **2026-11-01 (unattended, later: space-pose comparison, volumetric fix, ray-traced GI)** — **Skybox isolation test** (user's
+  idea): `VULKAN_TEST_POSE` takes an optional 10th value, a lift in metres along the local planet up (looks along the
+  horizontal tangent); 2000000 puts the camera outside every atmosphere, so stock and Vulkan can be compared on the
+  skybox alone. Result 1 (**bug, fixed**): Vulkan showed a washed-out 208-grey sky in space (stock: dark starfield 40/43/45).
+  Cause: `Post/Volumetric.slang` took the raw fog density (`fogParams.x`, 0.003 in space) as scattering density although
+  the fog multiplier (`fogParams.y`) is 0 there (stock fog = multiplier x (1 - exp(-d x density))), so sun light scattered
+  through vacuum. Now density = haze + fogShare x density x multiplier; space matches (27/29/29 vs 40/43/45, remaining
+  difference below). `VULKAN_NO_FOG=1` had hidden the cause (it zeroes `fogParams`); `VULKAN_DEBUG_FOG=1` logs every fog
+  update the game sends; the pose log line now also prints the game-side fog. The game's skybox fog (`FogSkybox`) is 0 here,
+  the sky is not hazed by it. Result 2: the star-like specks in the daytime sky are NOT skybox stars (identical with
+  `VULKAN_SKYBOX_SCALE=0`, unchanged with `VULKAN_NO_PARTICLES=1`, ~3x more with `VULKAN_NO_SHADER_WEATHER=1`): they come
+  from the weather/particle path, not yet identified (stock also has a few faint dots). Result 3: the space starfield layout
+  differs from stock at an identical camera pose (our renders repeat exactly, correlation 1.0), so the skybox orientation
+  is being checked with `VULKAN_SKY_VARIANT=1..8` (see below). **Ray-traced GI** (new, Off by default): Graphics > Vulkan
+  Renderer > Quality > *Ray-traced global illumination* (Low/Medium/High) + *Global illumination strength*; `VULKAN_RT_GI=0..3`,
+  `VULKAN_GI_STRENGTH=<x>`, debug views 46 (positive correction x4) / 47 (negative). Design: `Scene/RtGi.slang` after the opaque
+  pass traces cosine rays from each target texel (one random pixel of its 2x2/4x4 block per frame), shades the hit with
+  `traceRadiance` (sun with a shadow ray, ambient, emissive; no lamps), subtracts what the forward ambient already assumes
+  for that direction (stock ambient colour + probe at mip 2; misses add nothing) and accumulates over frames
+  (reprojection through the previous view-projection, depth-checked, blend 0.08-0.12). The NEXT frame's forward pass reads it
+  (`sampleRtGi` in `Common/Lighting.slang`, depth-weighted bilinear through `previousClip`, like the RT shadow mask) and adds
+  `albedo x correction x strength` to the ambient, never removing more than 75 % of it (`Model.slang` only so far: grids,
+  blocks, characters, trees; not terrain/grass/decals). Quality: Low = quarter-res/1 ray (2.3 ms at 4K), Medium =
+  quarter/2 rays (4.2 ms), High = half-res/1 ray (7.6 ms; the cost follows rays x hit shading, ~4 ns/ray - lamps at hits
+  were the first cost, removed). `RtGiPass`, targets in `SceneTargets.RtGi[4]`, `FrameConstants.rtGi/rtGiStrength`.
+  Verified: runs without validation errors in the log, debug views show the correction (grass-lit hulls and trees
+  positive, enclosed areas negative), the final image is clean (the speckle in debug view 46 is the x4 amplified noise).
+  Effect at the daylight pose is small (deck +8 %); it is meant for emissive/night scenes - NOT verified there (the night
+  test hook did not reach night at the capture delay). Not done: terrain/grass consumption, a spatial denoise,
+  night/emissive verification, Khronos validation of the new pass.
+  **Skybox orientation bug (fixed, verified):** `applySkyboxOrientation` applied the background orientation matrix transposed
+  (dot of the vector with the rows instead of the row-vector product stock does), so the whole starfield/nebula pointed in
+  the wrong direction and static-IBL reflections of it were rotated. Found with the space pose and `VULKAN_SKY_VARIANT=1..8`
+  (variant 3 = fixed lookup correlated 0.996 with the stock capture, the old one -0.28); after the fix the space image
+  matches stock (correlation 0.996, mean colour 40/43/45 = stock 40/43/45). Ground deck brightness moved 1.22 -> 1.11 of
+  stock. (`VULKAN_SKY_VARIANT` stays as a test hook; variant 1 reproduces the old lookup. Note: `BackgroundParams.Y/Z` are
+  overwritten with the render size by `VulkanRender`; the variant travels in `fogColor.w`.) **Atmosphere sky colour**
+  (ground pose, looking straight up / 45 deg / horizontal, nothing else in view; `VULKAN_TEST_POSE=...,30,1|2|0` = lift
+  metres, look mode up / 45 deg up / horizontal): stock 81..95/132..151/192..211 at 45 deg vs ours (8 steps) 96..107/132..155/
+  182..209: ours was ~+15 red / -10 blue (less saturated). The stock atmosphere integrates with 1/2/4 view steps (LQ/MQ/HQ,
+  `PASS_COUNT`, density LUT); `Atmosphere.slang VIEW_STEPS` 8 -> 4 (HQ) moved the horizon sky to stock (G 160 -> 169 vs 167,
+  B 207 -> 217 vs 222) and is cheaper; 2 steps overshoots near the horizon. A residual +10 red remains (candidates: the stock
+  density LUT's bilinear interpolation (GetOpticalDepthFromTexture), which we replace with direct integration, and the exact Mie
+  coefficients). The daytime star-like specks are stock particles (stock has ~2x more), not skybox.
+  **Stock atmosphere density LUT ported (verified):** at night, looking up, ours showed a blue twilight glow stock does not
+  have (16/31/45 vs 9/10/11; `VULKAN_NO_ATMOSPHERE=1` matched stock). Cause: we integrated the sun transmittance directly
+  (6 light steps + a soft planet-shadow test) while stock looks it up in a precomputed 512x128 R32G32_Float table
+  (`AtmospherePrecompute.hlsl`, 100-step `ComputeOpticalDepth`), whose generator has quirks (end point built with
+  `sinTheta = 1 - |cosTheta|`, start height not divided by the atmosphere scale, rays through the ground keep integrating
+  with negative heights) that black out the glow. `Render/Scene/AtmosphereLut.cs` reproduces the generator exactly (parallel
+  CPU compute on a background task when an atmosphere's parameters change, ~tens of ms), `AtmospherePass.Update()` (called
+  before the upload queue is recorded) uploads it, the slot travels in `push.aerial.y`, and `Atmosphere.slang` looks it up
+  like `GetUvFromPoints` (manual bilinear, no float-filter dependency); until it exists the old direct integration runs;
+  `VULKAN_NO_ATMOSPHERE_LUT=1` keeps the old path. Verified: night-up 20/21/21 + 8/9/10 vs stock 22/23/23 + 9/10/11; dusk
+  horizontal within 1 display value; day sky unchanged (~+12 red vs stock remains: horizontal 131/172/221 vs 118/167/222;
+  scattering constants were checked equal to stock's). Dusk 45 deg up is ~15-20 % darker than stock; night terrain is now
+  darker than stock (4/3/2 vs 9/8/2; before the skybox orientation fix it was brighter): open, probably the (now correctly
+  oriented) skybox ambient.
+  **More test hooks (renderer independent, game side):** `VULKAN_TEST_FIXED_EXPOSURE=<luminance>` (eye adaptation off, constant
+  exposure in both renderers), `VULKAN_TEST_NO_GRASS=1` (grass draw distance 0), `VULKAN_TEST_NO_SSAO=1` (stock HBAO off; no
+  visible effect on the stock grass), pose look modes (11th value 0 horizontal, 1 up, 2 up 45 deg, 3 down, 4 down 45 deg;
+  12th value: metres east). **Grass finding (open):** looking straight down at grass from 12 m with a fixed exposure,
+  terrain alone matches stock within 2 % (134/146/99 vs 131/143/95, identical shadow shapes), but with grass stock is 70/81/52
+  and ours 111/126/86 (display; ~2.8x in linear radiance). Ours is all direct sun (SunScale 0 -> 9/16/19, AmbientScale 0 -> no
+  change); AO power 8 + contact shadows only get to 83; Enhanced foliage off makes it brighter (117); stock has no blade
+  shadows (foliage is drawn only into the main G-buffer) and disabling stock HBAO changes nothing. Stock blades are dark
+  green with dark pockets; ours pale and flat. Not yet explained: candidates are the blade albedo/alpha texture
+  (stock `FoliageColorTextureArray` is COLOR_METAL BC7 sRGB), blade coverage/size, the stock deferred resolve of foliage.
+  **Planet spherize ported (verified on the limb):** stock's vertex shader pulls voxel vertices of a planet toward the planet
+  sphere with distance (`Geometry/VertexTemplateBase.hlsli`: `spherizeScale = clamp((distance - 30000) / 50000, 0, 0.8)`,
+  `position = lerp(position, center + normalize(position - center) * radius, scale)`); the create message carries
+  `SpherizeRadius`/`SpherizePosition` (world), which we ignored. Now `VoxelActor.SpherizeRadius/Center`, a per-frame
+  camera-relative table (`context.Transient`, `VoxelPass.PushConstants.Spherize`), the table slot in
+  `VoxelDrawRecord.TranslationLow.w` -> `VoxelDrawData.spherizeSlot`, and `Voxel.slang` applies stock's formula (GPU-driven main
+  draws only; the CPU draw paths used by probe/sky-map/shadow views are unchanged). Orbit view (`VULKAN_TEST_POSE=...,100000,3`:
+  100 km above the surface looking down): the ragged cloud/terrain bumps on the planet limb are gone and the disc matches
+  stock. **Open (orbit view):** a smooth/lumpy blue sphere (~22 deg across, angular distance ~36 deg from the planet) is drawn
+  that stock does not draw. It disappears with `VULKAN_NO_VOXEL=1`, exists on both the GPU-driven and the CPU draw path (it was
+  there before spherize), is NOT caused by LOD 9-10 cells (`VULKAN_DEBUG_VOXEL_MAXLOD=8` keeps it), the cell data projects
+  correctly (all LODs cluster around NDC (0,0..-0.6)), all cell geometry lies within the planet radius, and `VULKAN_DEBUG_VIEW=52`
+  (cell LOD as colour) shows the disc as LOD 10 and the blob as LOD ~7-8. Not yet explained. Test aids: `VULKAN_DEBUG_VOXEL_CELLS=1`
+  (per actor cell stats, LOD distances, CPU screen projection of cells, cells far outside the planet),
+  `VULKAN_DEBUG_VOXEL_MAXLOD=<n>`, debug views 51 (full spherize) and 52 (LOD colours), 48 (unlit terrain/blade albedo: blade
+  albedo is ~0.66 of terrain albedo in ours), 49 (no blade tilt: no effect), `VULKAN_DEBUG_FOG=1`, pose log of planets/voxel maps/
+  far plane (game far plane is 15 km in both poses; it is not what hides distant bodies in stock). The hard-edged cloud "shards" seen
+  at the limb in orbit views were terrain lumps cutting the cloud layer (the cloud shader equals stock's `Clouds.hlsl`); they are gone
+  with spherize. Ground view regression check after spherize: horizontal sky/terrain numbers unchanged.
+  **Orbit-view body, new data:** it only exists when the ray-tracing data is initialised (`VULKAN_RT=0` removes it; the LOD-colour view
+  with `VULKAN_RT=0` shows the disc as pure LOD 10 and no fine cells anywhere), the `VULKAN_DEBUG_VOXEL_MAXLOD` filter has no visible
+  effect in this view, and the data says fine cells project to the screen centre. So with RT initialised, fine (LOD <= 8) cells
+  are drawn at a wrong screen position; without RT they are not visible at all (hidden behind the coarse LOD 10 surface?).
+  Suspects not yet examined: `VoxelPass` BLAS enqueue/release paths (`EnqueueGeometry`, `ReleaseGeometry`, `AppendRtInstances`)
+  interacting with the arena allocation, or per-frame TLAS terrain instances.
+  Also checked: the blob persists with `VULKAN_RT_NO_TERRAIN=1` (no terrain instances in the TLAS) and 2 minutes after the jump, appears
+  with RT sun shadows alone or RT reflections alone, not with RTAO alone, not with the RT data built but nothing traced; so it needs
+  the RT shadow-mask or RT reflection *pass* to be recorded (both run between the opaque and the transparent pass). Unresolved.
+  **Sky and sun now match stock (verified):** pose mode 5 looks at the sun (`VULKAN_TEST_POSE=...,60,5`; modes 5/6 = towards/away
+  from the sun). Findings, in order: (1) the sun glow was ~2x too wide and bright because `Atmosphere.slang phaseMie` clamped
+  `g` to 0.999 while the game sends 0.99983 (the `1 - g^2` normalisation was ~6x too large): clamp now +-0.99999 (stock uses g
+  as is); (2) the skybox sun disc is stock's hard `step(SunDiscInnerDot, ...)` disc (it was a squared smoothstep ramp; no
+  visible change because the atmosphere glow dominates); (3) **volumetric lighting double counted the atmosphere on sky
+  pixels**: `Post/Volumetric.slang` integrated clear-air haze along sky rays although `Atmosphere.slang` already contains the sky's
+  in-scatter, which desaturated the daytime sky (+12 red) and widened the sun glow. Sky pixels now return no volumetric
+  in-scatter. Measured with the defaults (volumetric Low): horizontal sky 119/166/219 and 113/169/224 vs stock 118/167/222 and
+  116/172/227; 45 deg up within 1-2 units (before: +12 red); sun radial profile (255,252,246,241,234,227,218,210,204,201,199,197,
+  196) vs stock (255,253,249,244,237,230,221,212,206,202,200,198,197). Not done: stock's sun lens streak (the game's flare/glare
+  system with occlusion queries, `MyFlareRenderer`), distant terrain in the horizontal view is ~20 % darker than stock (aerial
+  perspective: now checked, it matches stock after the fixes (hills 166/154/150 vs 168/158/157).
+  **RTAO blacked out mid-distance terrain (fixed, verified):** with the same horizontal pose and the grass switched off in both
+  renderers (`VULKAN_TEST_NO_GRASS=1`) ours showed a large black patch over the terrain from ~110 m outward where stock is evenly
+  lit (also the dark fringe along the far field with grass). It survived every shadow switch (RT shadows off, view 22 = no
+  sun shadow sampling, no terrain shadow map, no voxel casters, no cache) and vanished with `VULKAN_RTAO=0`: the **ray-traced AO**
+  (default Low) treated the terrain as fully occluded. Cause: the terrain BLAS is built from coarser clipmap cells than the
+  rasterised terrain, so the visible surface lies below the BLAS mesh and every AO ray starts inside it and hits at once (the
+  origin offset was only 0.01 m + 0.02 % of the distance). `Post/Ssao.slang` now starts RTAO rays at
+  `TMin = min(0.02 x viewDistance, 0.6 x radius)`. After the fix the terrain-only and the grass views match stock (yellow field
+  191/173/113 vs 188/171/100; near grass 82/105/61 vs 60/83/39, still ~25 % brighter, trees paler than stock). The same BLAS/raster
+  mismatch can affect other ray-traced terms on terrain at distance (RT sun shadows, RT reflections, GI hit shading): not checked
+  yet (`VULKAN_DEBUG_VIEW=30` shows the RT sun visibility).
+  **Khronos validation (2026-11-01 17:30, local package, no GPU-AV):** clean, 0 VUIDs, only 4 performance notes, with RT GI High,
+  contact shadows, the atmosphere LUT upload and the spherize table active. **Night** views (clock +0.5 day) now match stock
+  within 1-2 display units (sky 9.3/10.1/10.6 vs 9.6/10.3/10.8; hills 16.8/11.6/5.8 vs 17.6/13.2/4.4); the earlier "night terrain
+  darker than stock" was pose/time noise. **Rain** (`VULKAN_TEST_WEATHER=RainLight`): stock shows heavy distance fog with a few bright
+  streaks, ours no fog (the *Weather fog* slider defaults to 0 at the user's request) and many thin streaks - by design.
+  **Volumetric lighting default changed to Off:** on geometry it adds in-scatter haze over everything (a milky veil on trees at 60-100 m;
+  tree mean 130 vs stock 64, 99 with it off; near grass 82/105/61 vs 71/97/46 off, stock 60/83/39) that stock does not have (stock
+  applies atmosphere only beyond 1 km). The feature stays available (light shafts, lamp halos) as an opt-in; a future version
+  should keep only the shadow-modulated part (shafts) and drop the uniform haze.
+  **Trees (open):** at 60-100 m stock's canopy is a dense dark mass, ours a sparser, lighter crown with visible branches and gaps; it is
+  not LOD (the user's `ModelDetail` 4 keeps LOD 0 longer; 1.0 is sparser still) and not the volumetric haze (it was darker without it).
+  Candidates: leaf alpha-mask sampling/coverage, leaf shading/AO inside the canopy.
+  **Default view vs stock with a constant exposure (`VULKAN_TEST_FIXED_EXPOSURE=0.3` in both; run at the plain start pose, no pose hook):**
+  lit surfaces now match (grass 72/98/46 vs 61/86/35, sky 140/190/232 vs 146/200/247, walkway 152/159/146 vs 131/141/121), shaded
+  ones do not: deck 78/86/91 vs 62/68/72, hull front 72/79/90 vs 67/72/59, dark right tree 71/84/69 vs 32/40/24, tree centre
+  76/87/72 vs 56/69/40 (ours brighter and bluer). Tried (fixed exposure): no probe (static IBL only) deck 70/73/74, tree 62/70/53 (closer
+  but hull front too dark 52/53/50); reflection scale 0 / specular 0: no real change; AO power 4 / RTAO High / power 8 + High: tree 69 / 70 / 62,
+  deck 75 / 78 / 66 (AO helps the deck, barely the trees); AmbientScale 0.5 made things *brighter* (not understood; do not use it while
+  testing). The close-up of the dark right tree shows the real difference: leaf colours are similar but stock's canopy is a dense mass
+  covering nearly all the sky while ours is sparser with bright sky gaps (all tree parts are drawn, LOD 0 leaf cards, `ModelDetail` has no
+  effect on trees, stock's `Texture` sampler has no LOD bias, our AO map is ~0.9 on canopies). So the shaded-tree gap is mostly canopy
+  coverage, the deck/hull gap is the dynamic probe ambient (brighter and bluer than stock's).
+  **Tree canopies fixed - leaf cards were back-face culled (verified):** stock draws the `ALPHA_MASKED` technique with the no-cull
+  rasteriser state (`MyGBufferRenderPass`: ALPHA_MASKED -> `NocullRasterizerState`, only `ALPHA_MASKED_SINGLE_SIDED` is culled),
+  but we chose the culling mode per actor from the `NoBackFaceCulling` render flag only, so every single-quad leaf/branch card seen
+  from its back side was dropped: canopies were sparse and see-through (the test ship was visible through a tree). Now
+  `GpuModel.HasTwoSidedMaskedPart` (any LOD part with technique ALPHA_MASKED) sets the actor's no-cull bucket (main, shadow
+  and CPU paths); `VULKAN_NO_TWO_SIDED_MASK=1` restores the old behaviour. The canopy crops now match stock's density (right tree
+  mean 66/79/51 vs stock 32/40/24, was 71/84/69 with sky gaps; the centre tree is dense like stock but ~1.5x brighter/yellower).
+  **Material AO now also scales the sun** (stock `lightAO = 1 - (1 - ao) * AODirLight`, AODirLight 1): `Model.slang` and
+  `Voxel.slang` (`VULKAN_DEBUG_VIEW=54` disables it for A/B); walkway 152 -> 144 (stock 131), trees ~-6 %. Shadow cascades and RT
+  shadows already handled leaf-on-leaf shadowing (debug view 6 shows a lit/shadowed mix inside the canopy). Debug view 53 lowers the
+  alpha-test cutoff to 0.25 (denser but not the explanation).
+  **Terrain in the reflection/ambient probe is now the default** (`VULKAN_VOXEL_PROBE=0` opts out; cost +0.1 ms at 4K, probe 2.01 -> 2.12 ms):
+  without terrain the probe's lower hemisphere was bright sky, so every shaded surface looked 1.3-1.9x too bright and too blue. With it
+  tree interiors moved from 88/103/67 to 65/78/49 (stock 56/69/40), the dark tree 62/75/48 -> 51/63/41 (stock 32/40/24). Whole-frame check
+  at the valid pose (8x6 region luminance ratios ours/stock, mean |ratio-1| = 0.157): sky/walkway/hull within +-10 %, the deck panels
+  and the far right trees +20..58 %, the sun-facing wall 0.73.
+  **Glass (open):** with `VULKAN_TEST_NO_TRANSPARENT=1` (new, stock draws no transparent materials) vs `VULKAN_NO_TRANSPARENT=1` the opaque
+  scenes agree; with glass on, stock's cockpit panes look like a dark green mirror of the grass (strong reflection of the ground), ours
+  are clearer (the walkway and grass are visible through them) - glass reflection/transmission balance not calibrated.
+
+- **2026-11-01 (unattended, second session: same-pose calibration + contact shadows)** — **Test hook** `VULKAN_TEST_POSE`
+  (`Plugin.cs`): `log` prints the main camera pose (position, look-at, up, FOV, aspect) every 5 s; nine numbers
+  `x,y,z,tx,ty,tz,upx,upy,upz` put the game's **spectator camera** there (`SpectatorFixed` + `SetTarget`), so stock DX11 and
+  Vulkan render the identical view (renderer independent, game side). Lessons (the first attempts were invalid): the pose must
+  be **away from the character** - at the character's eye the head mesh is in view and the floating/animated body bobs
+  between runs; the working pose is the character eye moved 2.5 m along the view direction. Always confirm from the log
+  that both runs report the same pose/FOV/aspect and look at both images before measuring. Helper recipe: copy
+  `Vulkan.cfg`, switch `<Renderer>` to DirectX11, run with `VULKAN_AUTOLOAD=5 VULKAN_TEST_POSE=... VULKAN_STOCK_SCREENSHOT=...
+  VULKAN_STOCK_SCREENSHOT_DELAY=40`, kill after ~90 s, restore the config (stock captures are 1920x1080, ours 3840x2160:
+  resize before comparing). Pose used: `215911.0936,175818.6251,-279879.1573,215901.8451,175724.6501,-279846.2459,
+  0.49532855,-0.330153,-0.80352265` (test world, daytime). Valid region means (stock / ours): grass right 67,95,40 /
+  81,107,54; grass low 64,83,42 / 75,99,50; sky 148,201,247 / 131,175,219; deck 65,71,75 / 78,82,87; walkway 134,145,123 /
+  149,157,142; hull front 68,73,60 / 63,68,74 (ours bluer: more sky reflection). So the ground is 10-20 % brighter and
+  the sky ~12 % darker than stock: not grass-specific; cause not yet found (candidates: stock sun/ambient on terrain
+  and decks, sky/atmosphere intensity, eye-adaptation target; stock exposure is not readable from outside, so the next
+  step is a stock-side exposure log or a luminance histogram comparison). No lighting constant was changed. **Sweep
+  results** (luminance ratio ours/stock, regions grassR/grassL/sky/hull/deck/walkway): baseline 1.20/1.27/0.87/0.95/1.17/1.10;
+  `AmbientScale` 0.8 identical; `SunScale` 0.85 1.13/1.20/0.87/0.92/1.12/1.06; `VULKAN_AO_POWER=4` 1.16/1.19/0.87/0.94/1.13/1.07;
+  `ExposureScale` 0.88 1.14/1.20/0.84/0.90/1.11/1.06 (eye adaptation absorbs most of a global scale); new test hook
+  `VULKAN_SKY_SCALE` 1.25 / 1.5: sky 0.91 / 0.95 while the ground stays at 1.20/1.27 (exposure does not react to the sky,
+  so the "dim sky raises the exposure" hypothesis is rejected). Run-to-run noise is about +-5 % (game clock).
+  **Contact shadows**: `contactShadow()` in `Post/Composite.slang` marches the full-resolution depth 12 steps (0.45-1.6 m,
+  per-pixel jitter averaged by TAA) towards the sun, thin-occluder test, and darkens the lit colour by strength x 0.85 x
+  sun visibility (scene alpha) x facing x distance fade (60-120 m); `Config.ContactShadows` (0-1, default 1) ->
+  `GpuRenderSettings.Post2.y`; `VULKAN_CONTACT` overrides; debug view 45 shows the occlusion. Measured at the pose: hull and
+  tower unchanged (ratio 1.00, cascades/RT shadows already cover them), grass 0.89. Cost (`VULKAN_GPU_PROFILE=1`, 4K, same pose, off/on): composite+gui 0.34/0.35 ms, taa 0.64/0.78, total 20.09/20.35 ms, i.e.
+  about +0.1-0.25 ms. Not done: Khronos validation run with the new shader (only build + shader check).
+
+- **2026-11-01 (unattended, documentation cleanup + baseline check)** — No renderer code changed. Baseline: `dotnet build`
+  0 warnings/0 errors, shader check current, game autoloads and renders (4K capture, ~55-60 fps in the saved view),
+  Khronos validation (`VULKAN_VALIDATION=1`, local package, no GPU-AV) clean apart from "vertex output without fragment
+  input" performance notes at pipeline creation. Calibration attempt: stock DX11 vs ours at the autoload spot, day and
+  `VULKAN_TEST_DAYTIME=0.5`. Findings: (1) the two renderers do **not** start from the same camera pose (stock sits a bit
+  higher/wider), so 4x3 region means only compare reliably for large uniform areas; (2) sunlit grass (bottom-right
+  region) stock 89/107/70 vs ours 109/127/88 with Enhanced foliage on and 111/131/90 with it off - the ~20 % grass gap
+  is real and independent of that option; (3) night: ours has a bluer, brighter sky (region 0,0: 28/43/51 vs 33/55/76)
+  and brighter shaded ground under the ship (2/3/4 vs 10/11/11); lamps and block emissives differ with the pose, so
+  these numbers are indicative only. No shader was changed because a fix could not be verified against an identical
+  view; next step is a renderer-side camera override that also works for stock (e.g. a game-side teleport/look-at hook)
+  so both renderers capture the same pose. Documentation: *Start here* rewritten into working status / last work /
+  prioritised remaining work / blocked items; the old handoff paragraphs moved verbatim to *Handoff archive*;
+  code map duplicates merged and the RT/volumetric/HDR/FXAA files added; stale statements fixed (validation "not run",
+  Exposure 0.5, Phase 2 status, Bloom row marked historical); README status summary, tab list and known gaps updated.
+  Housekeeping for the user: the repo root contains `CODE.zip` (2 MB), an empty `LinuxCompat-68cd6e19_hsdn5j2y.sa0,`
+  and an empty `VK_FORMAT_D32_SFLOAT_S8_UINT` that look accidental (not touched). The user's `Vulkan.cfg` was edited
+  temporarily by the capture script and restored (Renderer=Vulkan, EnhancedFoliage=true).
+
+- **2026-10-31 (night comparison against stock DX11, open findings)** — Same test spot, `VULKAN_TEST_DAYTIME=0.5`,
+  stock vs ours (sRGB region means): the deck lamp lights the lower catwalk in stock too (2/26/51 vs ours 8/28/52 -
+  confirms the light-block Offset explanation); deck matches (5/7/9 vs 4/6/10). OPEN: (1) our night ambient is
+  higher - grass 4/5/3 vs 15/17/16, tree crowns 1/2/1 vs 11/14/10 (the neutral-grey ambient floor in
+  `CameraState.BuildFrameConstants` does not drop at night like stock's probe ambient); (2) a warm reflection on the
+  glossy hull side near the catwalk: 2/3/2 in stock vs 22/19/14 ours, 33/32/26 with RT reflections off -> it comes
+  from the probe/IBL reflection (warm sky/space-skybox light kept at night), RT reflections already reduce it.
+  Next step: compare the probe cube and ambient floor against stock at night (stock env probe sees the darkened
+  atmosphere sky).
+  Follow-up the same evening: stock adds `forwardPassAmbient` (AmbientForwardPass/AmbientMinClamp) only in its
+  forward pass (Geometry/Passes/Forward/PixelStage.hlsli = the env-probe renders), never in the deferred lighting;
+  we added it to every surface. Now the main view leaves it out and the probe faces get it
+  (`CameraState.LastForwardAmbient`; `VULKAN_AMBIENT_FORWARD=1` restores the old behaviour). Night: grass 15 -> 12,
+  catwalk 8/28/52 -> 5/26/51 (stock 2/26/51), deck 3/5/9 (stock 5/7/9); daytime unchanged. Without the atmosphere
+  pass the night sky is darker than stock but grass/hull barely change, so the rest of the lift comes from the probe
+  ambient/reflection (`ambientFloor` = probe max mip) - still open. Final check of the session: build 0/0, shaders up
+  to date, validation with all defaults 0 errors, 4K frame 20.3 ms GPU at the test spot.
+  Narrowed down further (night, sRGB means, stock / ours / switch): with the dynamic probe off (`VULKAN_NO_PROBE=1`,
+  static sky IBL) grass 4/5/3 vs 3/4/3 and the hull 2/3/2 vs 2/2/2 MATCH stock (trees 6/8/8, deck 0/2/4 darker) -> the
+  excess is the live probe's captured content. Not the cause: the sun in probe faces (`VULKAN_PROBE_NO_SUN=1`, no
+  change), the forward ambient in probe faces (`VULKAN_PROBE_NO_AMBIENT=1`, no change), the atmosphere sky
+  (`VULKAN_NO_ATMOSPHERE=1`, little change). Stock AmbientDiffuse = last mip of its env cube x ambientDiffuseFactor x
+  AO - the same formula as ours (EnvAmbient.hlsli), so the cube contents differ. Next: dump/compare probe faces at
+  night (candidates: skybox/space background drawn in probe faces brighter than in the main view, probe feedback
+  through `ambientFloor` of the previous cube on terrain/foliage, lamp lights without clusters in probe faces).
+
+- **2026-10-31 (stock chromatic aberration + vignette)** — Stock MyRender11 runs Postprocess/ChromaticAberration
+  whenever the world's ChromaticFactor (Environment.sbc 0.02) or VignetteStart is non-zero: 3 spectrum-weighted
+  samples (ChromaticIterations 1) along a barrel offset growing with the squared distance from the centre, then
+  the vignette (1 - (dist * VignetteStart)^VignetteLength; stock start 0 = off). We had neither. Ported into the
+  FXAA pass on the linear post-TAA image (`Fxaa.slang`, values from the world postprocess data each frame); the
+  undistorted sample is the anti-aliased colour. Verified against the stock DX11 capture: the same strong fringing
+  in the screen corners (it is vanilla's look). Setting **Chromatic aberration** (default on = stock) to turn it
+  off. Validation 0 errors.
+
+- **2026-10-31 (tonemapper option)** — Setting **Tonemapper**: Stock (Hable with the world white point, default) /
+  ACES (Narkowicz fit) / AgX (Sobotka, minimal 6th-order fit); `VULKAN_TONEMAPPER=0/1/2`. Carried in the new
+  `renderSettings.post2.x` (`GpuRenderSettings` 48 -> 64 bytes). The game's exposure is calibrated for Hable, which
+  maps mid-grey much darker: without matching, ACES/AgX looked washed out. The composite scales the input so 0.18
+  lands where stock puts it (ACES: closed-form inverse; AgX: 16-step bisection on grey), so the option changes the
+  curve shape only. Image means at the test spot: stock 84/102/96, ACES 92/113/95, AgX 84/100/91. Composite cost
+  unchanged (0.35 ms incl. GUI).
+
+- **2026-10-31 (bloom size like stock)** — Stock MyBloom is not multi-scale: half-res bright pass (Init.hlsl), 2x2
+  downscale, then one separable Gaussian with BloomSize taps (Environment.sbc 4) at QUARTER resolution, i.e. ~16
+  full-res pixels of radius. Ours blurred at half resolution (~8 px, half as wide). `BloomPass` targets are now
+  quarter resolution; the bright pass's four bilinear taps at +-1 full-res texel cover the quarter texel's 4x4
+  footprint, so no sparkle. Cost 0.16 ms (exposure+bloom). Validation with all defaults: 0 errors.
+
+- **2026-10-31 (probe prefiltering; profiler marks)** — The live environment probe's mips >= 1 are now the radiance
+  convolved with the specular lobe of the gloss each mip stands for (composite: mip = (1 - gloss) * maxMip; stock
+  Phong exponent of that gloss), instead of box-filtered downsamples: `ProbePass.Prefilter` copies the box chain to
+  a scratch cube and renders every (mip, face) through its own 2D view with `Scene/ProbePrefilter.slang` (32 Phong
+  samples, filtered importance sampling - the source mip from each sample's solid angle). `VULKAN_NO_PROBE_PREFILTER=1`
+  keeps the box mips. Cost: probe 0.35 -> 0.42 ms at 4K; 5.7% of pixels change (rough hull reflections), no
+  artifacts; validation 0 errors. Also `GpuProfiler.MaxMarks` 32 -> 64: the Phase 6 passes had pushed the last marks
+  (composite+gui, probe) past the limit, so they were silently missing from the "GPU ms" log; a "probe" mark was added.
+
+- **2026-10-31 (volumetric lamps)** — The volumetric march also scatters point/spot lamp light (unshadowed): per
+  sample the screen-space light cluster of the pixel (samples lie on its view ray), stock attenuation window and
+  falloff, spot cone with a soft edge, HG g 0.3; every other sample beyond 60 m. Night + heavy fog: blue halos/cones
+  around the deck lamps and the red lights behind the tree (debug view 44), occluded by rails in front. Cost
+  unchanged (Medium 1.45 ms at 4K). Clear night air: barely visible (correct for 2e-4/m haze).
+
+- **2026-10-31 (AO calibrated against stock DX11)** — Region means at the test location (stock DX11 capture vs ours):
+  our vegetation was brighter (grass sunlit 125 vs 103, shaded 87 vs 66) while hull/deck matched. Stock lighting
+  (Lighting/LightDir.hlsl, GBuffer.hlsli): ao = min(material AO, HBAO) applied FULLY to sun and ambient
+  (Environment.sbc AODirLight = AOIndirectLight = 1, lamps 0.7), HBAO+ with PowerExponent 4. Ours applied only 35%
+  of the AO to sunlit pixels and had no exponent (grass AO measured 0.89). New: SSAO/RTAO exponent (`SsaoPass.Power`,
+  default 2, `VULKAN_AO_POWER`) and the sunlit share (`CompositePass.AoSunlitWeight`, default 1, `VULKAN_AO_SUNLIT`;
+  carried in `sepiaDark.w`). Measured (stock / before / power 2 / power 4): deck 52 / 57 / 52 / 49, hull 46 / 49 / 44
+  / 42, grass sunlit 103 / 125 / 119 / 116, grass shade 66 / 87 / 81 / 74 -> power 2 adopted. Enhanced foliage on/off
+  does not explain the grass gap (plain mode equally bright); the remaining ~15% grass difference is open (candidates:
+  stock ambient on foliage, HBAO+ strength on blades). The grass texture is sRGB-decoded like stock's.
+
+- **2026-10-31 (Phase 6: HDR10 output)** — Settings **HDR output (restart required)**, **HDR paper white** (80-400
+  nits, default 203 = BT.2408) and **HDR peak brightness** (400-4000, default 1000); `VULKAN_HDR=0/1` overrides.
+  `VK_EXT_swapchain_colorspace` is enabled when available; the surface formats are logged once (this KDE/Wayland
+  system offers HDR10_ST2084, scRGB, Display-P3, BT.2020 linear). HDR swapchain: A2B10G10R10/A2R10G10B10 +
+  HDR10_ST2084 (`VulkanSwapchain.PreferHdr/IsHdr`). The frame then renders into a linear RGBA16F **display image**
+  (`FrameLoop.Display`; it is the "backbuffer" for every pass, the GUI, captures and game screenshots - unchanged
+  code paths, `IsSrgb` treats it as a linear target) and `HdrOutputPass` (`Post/HdrOutput.slang`) converts BT.709 ->
+  BT.2020, scales paper white to nits, clamps to the peak and PQ-encodes into the swapchain. The composite target is
+  RGBA16F in HDR mode and expands highlights above the Hable white region towards peak/paper-white (Reinhard-style
+  roll-off on the scene luminance, applied to the graded SDR colour so hue/grading stay as in SDR; headroom passed in
+  `sepiaLight.w` - the composite push block is at the 128-byte limit, a 132-byte attempt was caught by validation).
+  Captures/screenshots in HDR mode read the display image and convert half floats to 8-bit sRGB (`HdrReadback`, no
+  System.Half for the .NET Framework runtime). Verified: HDR10 swapchain created, frame correct (capture mean within
+  1% of SDR), validation 0 errors in HDR and SDR. Not verifiable here: the on-screen HDR brightness (user check).
+
+- **2026-10-31 (vanilla comparison at the test location: tree LOD + leaf sampler; Phase 6 volumetric lighting)** —
+  The user asked to compare against vanilla. Stock DX11 capture (`VULKAN_STOCK_SCREENSHOT`, config backed up and
+  restored) vs ours at the saved spot: block textures identical; **trees much sparser in ours**. All tree parts are
+  drawn (new `VULKAN_DEBUG_MODEL=<name part>` logs a model's parts/techniques/drawn once); cause: GPU LOD selection
+  measured the distance to the actor ORIGIN - an environment sector (one actor, many generic tree instances) took
+  the LOD of its far origin, so near trees showed LOD2 (LeafTree branches 2,277 vs 11,136 indices at LOD0). Stock
+  `MyActor.CalculateCameraDistanceSquared` uses the actor's bounding box (0 inside); `Culling.slang selectLod` now
+  uses the distance to the record's bounding sphere surface. Trees are now dense like stock (remaining: stock
+  canopies are darker inside). Cost unchanged (opaque 5.4 ms). Also the model alpha test samples the alphamask with
+  the stock TextureSampler (s3: anisotropic, wrap) instead of linear clamp. **Volumetric lighting** (setting Off /
+  Low / Medium / High = 12/24/48 steps, default Low; "Volumetric strength" slider; `VULKAN_VOLUMETRIC=<0..3>`,
+  `VULKAN_VOLUMETRIC_STRENGTH=<x>`): `VolumetricPass` + `Post/Volumetric.slang`, half-res march to the scene depth
+  (max 200 m) jittered per frame, sun visibility from the cascaded + terrain shadow maps and planet occlusion,
+  Henyey-Greenstein g 0.6, density = Mie haze 2e-4/m at sea level (scale height 1200 m, none without a planet) +
+  half the stock fog density; added in the composite after the stock fog. Debug view **44**: the in-scattering x8.
+  Verified: shadow volumes behind catwalk, rails, turret and trees in view 44; clear-air result is a subtle haze;
+  under overcast heavy fog the dimmed sun gives (correctly) almost no shafts. Cost at 4K: Medium 1.48 ms.
+  Validation (volumetric High + RTAO): 0 errors.
+
+- **2026-10-31 (Phase 6: ray-traced ambient occlusion)** — Setting **Ray-traced ambient occlusion** (Off / Low /
+  Medium / High, default Low; `VULKAN_RTAO=<0..3>`; also makes the acceleration structures build). `SsaoRt` variant
+  of `Post/Ssao.slang`: per half-res pixel 1/2/4 cosine-distributed any-hit rays (alpha test) up to the stock HBAO
+  radius 2 m, pattern reseeded every frame from the TAA jitter; result = min(ray-traced, screen-space) so grass and
+  foliage cards (not in the acceleration structures) keep their screen-space AO. Same target, depth-aware blur and
+  composite as SSAO. Debug view **43**: the blurred AO as grey. Visual: crisp contact occlusion under the catwalk,
+  between deck plates, at railing feet and inside tree canopies, also from occluders off screen. Cost at 4K (AO pass
+  incl. SSAO, SSAO alone 0.4 ms): Low 1.46, Medium 2.43, High 4.36 ms (8 rays measured 3.76 ms without SSAO before
+  the rebalance). Validation (High): 0 errors.
+
+- **2026-10-31 (RT reflection hit shading verified against the raster)** — New split-screen debug view **41**
+  (left half: the scene shaded through the reflection hit code along primary rays, right half: the normal image -
+  same frame, camera and exposure; separate runs differ in camera and exposure and misled earlier comparisons);
+  37/38/39/40/42 = view 36 without lamps / without ambient colour / lamp light only x10 / hit normals / without
+  emissive. Found and fixed with it: (1) geometry records built while a part's ColorMetal/Extensions were still
+  loading kept slot 0 forever (whole armour decks reflected as flat unpainted grey/white, depending on load timing) -
+  `AccelerationStructures.lateTextures` re-resolves them each frame until ready; (2) an actor's emissive override
+  colour (e.g. a turret's green status light) tinted the whole actor - now only the glow; (3) lamps at hits with a
+  guessed gloss and metal F0 lit whole metal decks - lamps are diffuse-only at hits; (4) the composite-style
+  environment term overshot (reverted to the metal one-bounce term). After the fixes deck, hull, paint, glass,
+  catwalk and grass match the raster half closely; trees appear once their alpha-tested BLAS are built (~60-90 s
+  after load). The lamp-offset override (option "Vanilla lamps at the fixture") was built and tested (offset 3 m ->
+  block default 0.5 m) and then removed at the user's request: light block Offset stays the player's in-game
+  setting. Validation (High/High): 0 errors.
+
+- **2026-10-31 (night at the test location: lamp offset, lit reflections)** — User: a deck-edge lamp lights the lower
+  catwalk although it sits behind the ledge; "the light sources appear way too high". Instrumented
+  (`VULKAN_DEBUG_RT=1` now logs the 10 nearest lights with id, local position, PointOffset, direction, parent;
+  `VULKAN_DEBUG_LIGHT_MARKERS=1` draws a marker at each light's shading position, green = RT shadow channel):
+  the lamps' light blocks have **Offset = 3 m** (the terminal "Offset" slider, `MyLightingLogic.Offset` ->
+  `MyLight.PointLightOffset` -> `PointOffset`), so the point light sits 3 m out along the lamp's facing - stock does
+  the same (`MyLightComponent.WritePointlightConstants`). The ray-traced shadow is correct for that position (the
+  catwalk is in view of it); vanilla shows the same lighting without any shadow. Not changed (game data, user's
+  block setting). User's second report: the lamp is not reflected in the window - reflection hits had only sun +
+  ambient. Now (Common/RtReflect.slang): model hits add the Extensions emissive channel scaled by the actor's
+  emissive state (the TLAS instance data slot is 32 B: paint + emissive ColorMul/emissivity; per actor from
+  `ModelPass.ActorEmissive` - the strongest emissivity material override, else the actor's own; refreshed every
+  frame through the BLAS table), the actor ColorMul, the texture AO, the forward ambient colour, and all dynamic
+  lights unshadowed (`dynamicLightsShadowed(..., clustered: false)` - off-screen hit positions cannot use the
+  screen clusters); terrain hits add the lamps too. At this camera the lamp lies almost in the plane of the panes,
+  so it cannot appear in them; the lamp-lit catwalk does. Cost (4K, night, Medium): rt-reflections 1.2 ms.
+  Validation (High/High, night): 0 errors.
+
+- **2026-10-31 (test location: alpha test verified; RT reflections on glass and terrain)** — The user saved a test
+  position (ship on grass next to trees, catwalk grates, glass railing). Verified there: debug view 30 shows the
+  catwalk grates with holes and leafy tree shadows (not blobs); the catwalk/stair grates cast striped shadows on the
+  grass. User report: windows did not reflect the planet surface. Cause: glass is drawn by the transparent pass, which
+  only used the probe; RT reflections covered opaque surfaces only. Changes:
+  - `Common/RtReflect.slang` (new): the reflection trace + hit shading shared by `Scene/RtReflections.slang` and the
+    new `TransparentRt` variant (`Scene/Transparent.slang` with RAY_TRACING, used when the device has ray queries).
+    Glass traces one ray per front-face fragment (two-sided panes drew the same surface twice) when the
+    Ray-traced reflections setting is on and gloss >= 0.5.
+  - Glass weight with RT: Schlick, F0 = 0.04 (window glass, ~4% head-on); the stock weight
+    `(fresnel + reflectivity) * 0.5` was tuned for the dim probe and turned panes into mirrors (user: "these are
+    windows, not mirrors"). Strength still reads strongly at grazing angles over a dark tinted background - that is
+    the physical result (~20-30% at 70-75 degrees); open for user feedback.
+  - Terrain hits are now shaded from the real voxel material: TLAS terrain instances carry custom index 0xFFFFFF and
+    a per-cell `TerrainRecord` (vertices, indices, cell offset, LOD scale; `AccelerationStructures.ExtraInstanceData`,
+    transient per frame) in the instance data slot; the hit samples the ColorMetal + Extensions (AO) textures triplanar
+    at the stock distance scale/texture set, blends multi-material triangles by the corner weights, applies the stock
+    per-vertex ColorShift and metalness, sun (+ shadow ray on High) and ambient. Far3 colour only if not loaded.
+  - Debug views: 34 glass Fresnel weight (r), n.v (g), traced (b); 35 raw traced glass reflection; 36 primary camera
+    rays through the hit shading (compare with a normal capture). Measured with 36 at the test location: terrain hit
+    shading within 6-13% of the rasterised grass; model hits (leaves, white turret) ~1.5x too bright (no AO or
+    canopy self-shadowing at hits) - open. Metal hulls come out darker (no specular environment at hits) - open.
+  - Cost at 4K, Medium: rt-reflections ~0.8-1.5 ms, transparent pass ~1-2 ms (was ~0.9). Validation (High/High):
+    0 errors. Still to test at the location: lamp shadows at night, the distant ship.
+
+- **2026-10-31 (RT reflections: paint at hits; built, not yet tested in game)** — The TLAS instance shader also writes
+  each instance's `colorMaskHsv` into a per-slot buffer (`FrameConstants.rtInstanceColors`, instance slot =
+  `CommittedInstanceIndex`); geometry records carry the Extensions slot; reflection hits apply stock ColorizeGray
+  (`Common/Color.slang paintColorizeGray`: instance paint + global ColorizeHSV, Extensions .w coloring, metalness
+  removed) - painted ships should reflect in their paint colours instead of grey texture colour. Compiles, builds; paint
+  in a reflection not yet confirmed visually (blue in the test-location panes may be the deck seen through them);
+  in-game check pending (the user is preparing a test location with grates, trees, glass, glossy paint, a lamp and a
+  distant ship; testing waits for it - no game instance may be started while the user's session runs).
+
+- **2026-10-31 (Phase 6: ray-traced reflections)** — Setting **Ray-traced reflections** (Off / Low / Medium / High,
+  default Low; `VULKAN_RT_REFLECTIONS=<0..3>`). `RtReflectionPass` (`Scene/RtReflections.slang`, fullscreen after the
+  opaque pass) traces one closest-hit mirror ray per glossy pixel (gloss >= 0.5, Low >= 0.7) with the alpha test; hits
+  are shaded from the hit triangle's material through the geometry records (now written for EVERY model BLAS, plus the
+  part's ColorMetal slot; interpolated vertex normal via `CommittedObjectToWorld3x4`, ColorMetal at mip 2): sun (+ one
+  shadow ray on High), ambient floor, a cheap metal environment term; misses and terrain hits (no material records)
+  use the probe/skybox along the ray. The composite blends it over the prefiltered probe by `smoothstep(0.5, 0.8,
+  gloss)` (`FrameConstants.rtReflections`, former `rtPad0`). Cost at 4K (user's top-of-grid view): Low 0.94 ms (half
+  res), Medium 2.32 ms (half res), High 7.3 ms (full res + shadow rays; first full-res version 6.3 ms). Visual gain is
+  modest on SE's mostly rough armour (gloss < 0.5 keeps the probe); glass and glossy plates now reflect their real
+  surroundings. Known gaps: (paint colour: added in the next entry), ColorMetal of models not loaded at BLAS build time falls back to grey, terrain hits use the probe.
+  Validation (High): 0 errors.
+
+- **2026-10-31 (Phase 6: ray-traced alpha test)** — Alpha-tested parts (ALPHA_MASKED[_SINGLE_SIDED], FOLIAGE,
+  MESH_INSTANCED_GENERIC_MASKED: leaves, grates, cut-outs) are back in the BLAS as NON-opaque geometry; BLAS with such
+  geometry append per-geometry records (`RtGeometry`: vertex/index BDA, first index, alphamask slot; host-visible table
+  at `FrameConstants.rtGeometry`, append-only) and the TLAS instance custom index is the BLAS's first record (actor
+  table entries are now `{blas, geometryBase}`; actor instances no longer FORCE_OPAQUE, terrain still is). All shadow
+  rays go through `Lighting.slang rtOccluded`: a `Proceed()` loop that alpha-tests non-opaque candidates exactly like the
+  shadow pass (interpolated uv, `alphamask.r >= 0.5`) and commits the hit. A model whose alphamask is still loading is
+  re-queued instead of baked solid. Decals stay out (coplanar self-shadowing). Test world: 55 alpha-tested BLAS, 201
+  geometry records; validation 0 errors; ship view unchanged (no solid blobs). Open: visual check of tree leaf shadows
+  (debug look-at could not frame a loaded tree).
+
+- **2026-10-31 (Phase 6: ray-traced dynamic-light shadows)** — User asked whether RT covers lights. Now up to four
+  shadow-casting point/spot lights within 50 m (`SceneLights.AssignRtChannels`: nearest `CastShadows` lights, each on
+  a STABLE channel - the mask of frame N must mean the same light in frame N+1; a light new to a channel is traced
+  but not read until the next frame) get short shadow rays in the mask pass (`RtShadowMask.slang traceLights`, second
+  target RGBA8 `RtLightMask[Half]`, one light per channel, ray stops 0.1 m short of the lamp). Forward shading
+  (`dynamicLightsShadowed`, Model + Voxel) reads the channel from the same depth-matched texel as the sun
+  (`rtSunShadowAndLights`); a light with a ray-traced channel uses it instead of its spot shadow map. Frame constants:
+  `rtLights` (read), `rtLightsTrace`, `rtLightMask` appended. Night test at the user's view (helmet lamp on): 15-17
+  shadow-casting lights within 50 m, channels traced/read every frame; debug view 33 (channels 0-2 as rgb) shows real
+  light shadows near the deck lamps; cost High night +2.2 ms total; validation 0 errors. `VULKAN_DEBUG_RT=1` logs the
+  channel assignment every 300 frames. Emissive surfaces / bounce light = RT GI (later).
+
+- **2026-10-31 (Phase 6: terrain in the TLAS, terrain receives RT shadows)** — Terrain cells up to LOD 4 get a BLAS
+  (`AccelerationStructures.EnqueueGeometry`: built a few frames after upload from a resolver that returns the cell's
+  CURRENT arena allocation, or nothing when it changed - freed arena ranges can already hold another cell's mesh;
+  released on remesh/dispose; voxel arena buffers get the BLAS-input usage) and a CPU-written camera-relative TLAS
+  instance within 3 km (`VoxelPass.AppendRtInstances`, same cell world as the draw path), copied in by
+  `TlasInstances.slang` after the actor instances. Test view: 337 terrain BLAS, TLAS 94,432 instances, 1.3-1.4 ms.
+  `VoxelRt` variant: terrain shading applies `rtSunShadow` (now shared in `Common/Lighting.slang`; terrain's previous
+  clip = current camera-relative position + camera delta through `prevViewProj`). Alpha-tested, foliage and decal parts
+  are no longer BLAS input (as opaque triangles they cast solid shadows / self-shadowed their surfaces; the cascades
+  still alpha-test them) - RT alpha testing is a later step. Top-of-grid view: Off 12.74 ms, Medium 14.69 ms (opaque
+  +0.17, voxels +0.14, mask 1.69); turret/plate contact shadows visibly crisper; validation (High) 0 errors. Next:
+  replace the cascades by RT where possible (keep cascades for alpha-tested casters), RT alpha test, spot/point lights.
+
+- **2026-10-31 (Phase 6: ray-traced sun shadows with quality levels)** — Setting **Ray-traced shadows** (Quality tab;
+  Off / Low / Medium / High, default Medium; Off <-> on needs a restart because it decides whether the BLAS/TLAS are
+  built, the levels are live via `FrameConstants.rtShadowQuality` (former `shadowPad`); `VULKAN_RT=0/1` forces the
+  data off/on, `VULKAN_RT_SHADOWS=<0..4>` the level, 4 = diagnostic "mask only"). Low: rays only beyond the cascades
+  (distant shadows vanilla does not have). Medium: half-resolution ray-traced mask. High: full resolution with a soft
+  sun-disc penumbra (jittered per pixel/frame, TAA accumulates). Combined with the cascades as `min()` (terrain stays
+  on the cascades until voxels get a BLAS). **Performance path (measured at the user's saved views, 4K, RX 7900
+  XTX):** tracing inline in the forward pass cost +14 ms (rays per overdrawn fragment). Now `RtShadowMaskPass`
+  (`Scene/RtShadowMask.slang`, fullscreen after the opaque pass) traces one ray per visible pixel into an R16G16 mask
+  (visibility, view depth); the next frame's forward pass reprojects into it (TAA `previousClip`, 3x3 depth-matched
+  neighbourhood) and traces inline only where the previous frame saw sky/nothing. Lessons: (1) "trace on mismatch"
+  still cost +9-12 ms - a single lane tracing makes the whole wave wait, and mismatches sit on every block edge;
+  hidden/new-in-front fragments now keep the cascade value for one frame. (2) At night nothing is traced
+  (planet-occluded sun) - measure in daylight. Result: Off 12.68 ms total (TLAS 1.2 ms included), Medium 14.43 ms
+  (mask 1.54 ms), High 17.12 ms (mask 4.3 ms); opaque pass unchanged (5.2-5.4 ms). Validation: 0 errors. Visual: at
+  close range under a high sun only ~0.5 % of pixels change (the 4096^2 near cascade already resolves the ship); the
+  gain is beyond the shadow distance. Debug views: 30 RT visibility, 31 cascades vs RT, 32 mask reuse. **Next:** let
+  RT replace the cascades for grid-cast shadows (pixel-exact contact shadows) once voxels have a BLAS (terrain
+  shadows), then RT for point/spot lights (user asked: currently sun only), reflections, GI from emissives.
+
+- **2026-10-31 (Phase 6: TLAS + first ray queries, verified)** — Slang emits `OpConvertUToAccelerationStructureKHR`
+  for `RaytracingAccelerationStructure(uint64)` (checked in the SPIR-V), so the TLAS stays in the BDA style: its
+  address is `FrameConstants.tlas` (the former `clusterPad`). `Scene/TlasInstances.slang` (one thread per actor
+  record) writes camera-relative `VkAccelerationStructureInstanceKHR`s for plain actors, cube instances and generic
+  instances (transforms composed exactly like `Model.slang`: `m[r][c] = dot(R[c], world_r.xyz)`), flags
+  FORCE_OPAQUE | FACING_CULL_DISABLE, skipping invisible/skinned actors; `ModelPass.PrepareTlasInputs` provides the
+  per-record LOD0 BLAS table (cached on `cacheVersion` + `AccelerationStructures.Version`) and the instance upper
+  bound; `AccelerationStructures.RecordTlas` clears the instance buffer (zero slots = inactive instances), runs
+  the compute pass and builds the TLAS (PREFER_FAST_BUILD, every frame) right after the main culling dispatch.
+  Test world: 91,294 instances, TLAS build 1.22 ms GPU (validation layer active). Ray queries live only in the new
+  `ModelRt` shader variant (`Model.slang` with `RAY_TRACING`), used for the main-pass model pipelines when the device
+  has ray tracing, so other GPUs never load the RayQuery capability. Lesson: a single `public` declaration switches a
+  slang module from "everything visible" to "internal by default" - keep `Lighting.slang` free of `public` or mark
+  everything. `VULKAN_DEBUG_VIEW=30` = ray-traced sun visibility, `31` = red cascades / green RT: at noon on the
+  test ship they agree (yellow/black) except faces turned away from the sun (RT hits the own hull, cascades ignore
+  N.L - expected), which verifies the instance transforms. Still `VULKAN_RT=1` opt-in. Next: RT sun shadows in the
+  lighting (beyond the near cascade first, soft cone sampling + temporal accumulation), voxel BLAS for terrain.
+
+- **2026-10-31 (Phase 6: BLAS manager + compaction)** — `Render/Scene/AccelerationStructures.cs`: one BLAS per model
+  LOD0 from its opaque parts (one opaque triangle geometry per part: float3 positions at offset 0 of the 32 B vertex,
+  uint32 indices, `primitiveOffset = IndexStart * 4`; glass/holo/shield excluded, skinned models skipped for now).
+  `ModelCache.Published` queues a model; it is built `FramesInFlight + 2` frames later (its staged uploads are done),
+  in the frame command buffer right after `Uploads.Record`, budget 64 builds / 1.5 M triangles per frame, scratch
+  from a 64 MB arena per frame slot (`minAccelerationStructureScratchOffsetAlignment`), one-off scratch for larger
+  models, then an AS-build -> AS-read barrier. Compaction: compacted sizes are written to a per-slot query pool after
+  the builds and read back when the slot's fence passed; BLAS whose size drops by > 5 % are copied (compact mode) and
+  the originals released. Test world: 924 BLAS, 6.19 M triangles, 936 MB -> 614 MB after compaction, 0 validation
+  errors. **Opt-in for now: `VULKAN_RT=1`** (no feature consumes the BLAS yet; ~600 MB VRAM). `VULKAN_DEBUG_RT=1` logs
+  builds/compaction. Next: TLAS from the GPU actor records, then RT sun shadows.
+  **TLAS design (next session):** GPU LOD ranges index the per-actor part buffer, not models, so keep a persistent
+  `uint64 blasOf[actor]` table (LOD0 BLAS address per cached actor record, 0 = none; rebuilt with the part cache and
+  when a BLAS is built/compacted). A compute pass (`Scene/TlasInstances.slang`, one thread per actor, looping its
+  instance range) writes `VkAccelerationStructureInstanceKHR` (3x4 row-major transform relative to the render origin
+  - the records are already origin-relative -, mask 0xFF, flags TRIANGLE_FACING_CULL_DISABLE, BLAS address) for
+  plain actors, cube instances (decode the cube instance matrix exactly like `Model.slang`/`Culling.slang`) and
+  generic instances (trees); count via an atomic, capacity sized from the record/instance totals; then
+  `vkCmdBuildAccelerationStructuresKHR` with `primitiveCount` from an indirect build or a CPU upper bound
+  (`vkCmdBuildAccelerationStructuresIndirectKHR` needs the accelerationStructureIndirectBuild feature - check;
+  otherwise fill unused slots with BLAS address 0, which the spec treats as inactive instances). Rebuild every frame
+  first (PREFER_FAST_BUILD), refit/caching later. Shader access: check whether slang emits
+  `OpConvertUToAccelerationStructureKHR` for `RaytracingAccelerationStructure` from a uint64 address (keeps the BDA
+  style); otherwise add an ACCELERATION_STRUCTURE_KHR descriptor binding to the bindless set.
+
+- **2026-10-31 (Phase 6 start: ray tracing foundations)** — `VulkanDevice` now enables `VK_KHR_acceleration_structure`
+  + `VK_KHR_deferred_host_operations` + `VK_KHR_ray_query` with their feature structs when the GPU reports
+  `accelerationStructure` and `rayQuery` (`VulkanDevice.RayTracing`; log "Ray tracing: enabled ..."; RX 7900 XTX:
+  yes; `VULKAN_NO_RT=1` leaves it off). Model vertex/index buffers get `AccelerationStructureBuildInputReadOnlyKHR`
+  when RT is on (vertex positions are float4 at offset 0, stride 32; indices uint32 - directly usable as BLAS
+  input). Validation: 0 errors. **Plan (next sessions, in order):** (1) `AccelerationStructures` manager: one BLAS
+  per model LOD0 (opaque parts, built in the frame command buffer after the upload batch, budgeted per frame,
+  compaction, deferred release); (2) TLAS per frame from the GPU actor records (compute writes
+  `VkAccelerationStructureInstanceKHR` for actors and cube/generic instances, camera-relative like the records;
+  incremental rebuild/refit); (3) TLAS binding (descriptor type ACCELERATION_STRUCTURE_KHR in the bindless set, or
+  a device address if slang's SPIR-V path supports `OpConvertUToAccelerationStructureKHR`); (4) RT sun shadows in
+  Model/Voxel (`RayQuery` toward the sun beyond the near cascade, then replacing cascades; soft via cone
+  sampling + temporal accumulation), voxel cell BLAS later; (5) RT reflections / GI.
+
+- **2026-10-31 (night sky re-check)** — Clear-weather night captures, ours vs stock DX11 from the same save time
+  (`VULKAN_TEST_WEATHER=Clear`): the nebula is now clearly visible in ours (the open "night sky haze" item is
+  resolved by the earlier planet-shadow fix in `Atmosphere.slang`); ours keeps a blue twilight glow low in the sky
+  toward the set sun that stock does not show (physically plausible, kept). The nebula position looked different
+  between the shots, so the skybox orientation was checked: stock background `SkyboxColor(VSkybox)` with
+  `VSkybox = -viewDir` and our `-applySkyboxOrientation(viewDir)` both sample `(o.x, o.y, -o.z)` of the oriented
+  view direction (identical), and an image correlation of the blurred sky (ours vs stock 0.18, ours mirrored
+  horizontally -0.12, vertically 0.09) shows no mirror. Open (low priority): exact star alignment check with a
+  star-field cross-correlation if the user notices a difference.
+
+- **2026-10-31 (glass decals, one OIT weight for all writers)** — Stock transparent decals ported: `DecalPass.Prepare`
+  now collects decals before the transparent pass; when glass decals (decal material `Transparent`, e.g. RifleBullet
+  on Glass) are visible, `VulkanRender.RecordGlassDepth` renders the GPU transparent buckets depth-only
+  (`glass-depth` pipelines, nearest glass wins) into the new `SceneTargets.GlassDepth`, and `Decal.slang
+  fragmentGlass` projects the decal onto that layer (only where it is in front of the opaque depth - same result as
+  stock's copy of the opaque depth, without a copy) into the OIT targets. Stock lights glass decals as texture x
+  shadow + probe ambient; with our brighter interior probe ambient that made the cracks vanish, so they are lit like
+  the other decals (sun + shadow + ambient on a white diffuse crack); still subtler than the stock capture in the
+  test interior (stock: dark cracks) - open calibration item. **Found and fixed on the way:** our OIT writers used two
+  weight functions (glass and billboards the McGuire distance weight up to 3000, particles/decals the stock Cendos
+  weight <= 1), so glass swamped every particle, spark and decal layered with it in the weighted average. All
+  writers now use stock `WeightedOITCendos` through `Common/Oit.slang oitWeight` (a single glass layer resolves to
+  the same colour as before). Test hook `VULKAN_TEST_GLASS_DECALS=1`: finds the nearest window block within 300 m,
+  moves the character 4 m in front of it facing it (stock CanBePlaced only creates decals near the camera), fires 9
+  rifle hits that land on GLASS mesh sections, restores the position ~30 s later. Validation with glass decals,
+  debris collision and fireworks: 0 errors.
+
+- **2026-10-31 (particle depth collision)** — Stock `GPUParticles/Simulation.hlsli Collide` ported as a separate
+  compute pass (`ParticleSim.slang collideMain`, `ParticlePass.RecordCollide`) that runs after the transparent-models
+  pass, where the depth was just made readable for compute, and before the particle draw: particles of emitters with
+  `Collide` (EMITTERFLAG_COLLIDE; 178 stock effects: shell casings, material hits, drill dust, damage sparks,
+  footsteps, destructible debris) that end up behind the visible surface within 2 m reflect their velocity about the
+  depth-derived surface normal (stock reads the G-buffer), lose energy by `Bounciness`, replay their step, count
+  collisions (10 max, `CollisionCountToKill`) and keep the stock freshly-emitted bit. Before this, debris fell
+  through hulls and terrain. Verified with `MaterialExplosion_Destructible` dropped on the ice (chunks now rest on the
+  surface; `VULKAN_NO_PARTICLE_COLLISION=1` shows them falling through). Lesson: compute shaders must sample with
+  `sampleTextureLevel` - implicit-LOD `sampleTexture` makes slang declare ComputeDerivativeGroupLinear (validation
+  error, not enabled on the device). Validation run with collisions + fireworks: 0 errors. New test aids:
+  `VULKAN_TEST_PARTICLE=<effect>,<period>,<metres>` spawns on the local east tangent 1.5 m above the camera,
+  `VULKAN_DEBUG_PITCH=<deg>` fixes the `VULKAN_DEBUG_TURN` camera pitch.
+
+- **2026-10-31 (particles in OIT, continuous trails, Environment tab)** — (1) Particles now composite like stock:
+  `ParticleRender.slang fragmentOit` writes the weighted OIT targets (stock `WeightedOITCendos`: clip alpha < 0.0001,
+  fog on the un-premultiplied colour, weight `clamp(((1 + (z + 3) / 200) * a)^32, 0.01, 1) * OITWeightFactor`), drawn
+  by `ParticlePass.RecordOit` inside the billboard OIT scope, so sparks in front of glass stay in front, alpha-0 keys
+  no longer glow additively and overlapping bursts average instead of saturating white. `VULKAN_PARTICLE_BLEND=1`
+  keeps the old premultiplied blend over the scene. Verified: fireworks match the stock capture's look, stock-particle
+  snow renders, validation clean. (2) Trails: stock `Emit.hlsl` motion interpolation was missing (all of a frame's
+  particles at the emitter's current position): ported (`simFactor` spread along PositionDelta, camera delta and
+  motion inheritance pre-cancelled). The stock DX11 close-up (25 m) is itself dotted (trail particles are born at
+  intensity 150 and stock emits ~2-4 per frame), so beyond stock: a random sub-frame offset per particle and, for
+  motion-interpolated generations, at least `|delta| / (radius / 2)` particles per frame (max 64) - trails are now
+  continuous lines (`VULKAN_STOCK_TRAILS=1` = stock rate). (3) User request: new **Environment** tab (Weather
+  rendering, Weather density, Weather fog moved from Lighting) with **Particle weather density** (0.25-4, emission
+  multiplier for stock-particle/modded weather) and **Particle weather range** (0.1-1 of the stock 500 m scatter);
+  `VULKAN_DEBUG_WEATHER_DENSITY/RADIUS` still override them.
+
+- **2026-10-31 (fireworks: emitter slots, safe-zone damage, hue variation, particle barrier)** — User: crash while
+  testing fireworks (LargeFlareLauncher, rainbow ammo), no bursts, distant bursts red, FPS drops. Crash log:
+  `Particle effect '<name>' update failed: Index was outside the bounds of the array` for every new effect, then 20 s
+  of rockets later `GPU fault address 0: ReadInvalid 0xFFFF8000F45B4000` + ErrorDeviceLost (all draw buckets valid).
+  (1) `ParticlePass.RecordCompute` sized the transient emitter table from the slots in use **before**
+  `UpdateEffects`, which allocates slots lazily, so `span[emitter.Slot]` threw for each new effect (no emitter data
+  that frame; its first-frame burst lost). Slots are now assigned before sizing; span writes are bounds-checked. New
+  hook `VULKAN_TEST_FIREWORKS=<period s>[,<distance m>]` launches stock firework missiles (MyMissiles.Add,
+  LargeFlareLauncher + FireworksBox*, cycling colours) ahead of the camera; with it, 650+ rockets did **not** reproduce
+  the device loss (old and new code), so the slot bug is the best but unproven explanation. The hook makes test
+  explosions harmless (damage/voxel/deformation/decal flags stripped) so the save never changes. (2) No bursts:
+  `VULKAN_DEBUG_EXPLOSIONS=1` (Harmony log on MyMissile.ExecuteExplosion / MyExplosion.StartInternal /
+  GenerateExplosionParticles) showed ExecuteExplosion running but StartInternal never: `MyExplosions.AddExplosion`
+  returns early when the global safe-zone `AllowedActions` lacks Damage (the save had `Shooting Drilling Welding ...`
+  without Damage) - vanilla behaves the same; the user enabled Damage and confirmed the display. (3) Distant rainbow
+  bursts red (stock DX11 capture: multi-coloured): `Explosion_Firework_Rainbow` Streaks/Flares are red with
+  `Hue var` 50 (clamped to 1 by `FillDataComplete`); stock `GPUParticles/Render.hlsl` shifts the un-premultiplied hue
+  by `HueVar * variation` (saturated). Ported to `ParticleRender.slang` (own RgbToHsv/HsvToRgb); TAA was ruled out
+  first (`VULKAN_NO_TAA=1` capture still red). Verified: distant bursts now multi-coloured like stock. (4) Validation
+  (`VULKAN_VALIDATION=1`, also GPU-AV): READ_AFTER_WRITE hazard - the particle pass transitioned the scene colour with
+  only COLOR_ATTACHMENT_WRITE before a loadOp Load pass; now READ|WRITE. A validation run with ~400 rockets/explosions
+  was clean. Performance (our test, 150 m bursts): GPU 5.8 ms total, particles+weather 0.3-0.4 ms, render CPU 2.4 ms,
+  ~108-117 fps; stock DX11 120 fps (capped) in the same test; one 45 ms `DrawCommands` message hitch. The user's FPS
+  drops remain open (their scene had Damage on: voxel cuts/deformation are game-side work + voxel remeshing). Also:
+  rotation hints are off in the user's game config (`RotationHints=False`), which is the vanilla gate, not a renderer
+  gap. Removed an unused field warning (`ParticlePass.debugFrames`, hidden by incremental builds - use
+  `--no-incremental` to see all warnings). Decompiled game moved into `Reference/Decompiled/` (git-ignored).
+
+- **2026-10-31 (night lighting vs stock: ambient from the probe, planet occludes the sun)** — Stock DX11 vs ours at
+  the user's start view, clear weather (`VULKAN_TEST_WEATHER=Clear`, stock captured with the config switched to
+  DirectX11 for one run and restored). The save loads at night (sun 17.7 deg below the horizon; the game still
+  sends full sun colour). Ours: distant hills 66 vs stock 22 (sRGB mean), hull 9 vs 3, while the sky matched.
+  Cause: the forward shaders' constant `albedo x 0.25 x Ambient` floor (an early stand-in for the probe) keeps
+  everything lit at night; stock's `AmbientDiffuse` samples its environment probe's last mip (dark at night). New
+  `Lighting.slang ambientFloor`: `iblColor(normal, last mip) x AmbientDiffuseFactor` in Model/Voxel/Foliage/Decal
+  (`VULKAN_FLAT_AMBIENT=1` restores the constant). Result: night hills 27 (stock 22), hull 5 (3), near lake
+  matches; daylight unchanged (hills 161 vs old 166; stock 192 with vanilla Exposure 1.0 vs the user's saved 0.5).
+  Also `planetSunOcclusion` (new `FrameConstants.planetCenter`, nearest planet from `MyGamePruningStructure`):
+  direct sun x `smoothstep(-0.035, 0.035, dot(localUp, toSun))`, so slopes facing a set sun beyond the cascades /
+  terrain map are not sunlit (stock gets this from ground casters in its cascades). New test hooks:
+  `VULKAN_TEST_DAYTIME=<fraction>` (shifts the session clock by that fraction of a day after loading and restores
+  it ~40 s later; 0.5 = noon for this save), `VULKAN_NO_AERIAL=1`, `VULKAN_NO_ATMOSPHERE=1`,
+  `VULKAN_SKYBOX_SCALE=<x>`. Night sky: `VULKAN_NO_ATMOSPHERE=1` showed the haze is our atmosphere in-scatter, not
+  the skybox (x3 skybox brightness changed little). `Atmosphere.slang` now treats sample points whose sun ray hits
+  the planet as unlit (soft +-1.5 % of the ground radius; a hard test drew a sharp shadow line across the sky):
+  our 6-step light integral could step over a grazing ground intersection, which stock's finely integrated
+  transmittance LUT does not. Night sky stddev 7/11/17 (was 6/6/12; stock 22/28/38), daylight sky unchanged
+  (89/135/188). **Open:** stock's night sky still shows the nebula much more strongly; next suspects are stock's
+  per-pixel step count (`PASS_COUNT`/steps vs our 8) and the precomputed LUT's density, compare with a
+  RenderDoc capture of stock if available.
+
+- **2026-10-31 (dithering / holograms)** — `UpdateRenderEntity.Dithering` was ignored, so block placement previews
+  (+0.25) rendered fully opaque and projector blueprints (negative values) as solid blocks. Port of stock
+  `MyRenderableComponent.SetDithering` + `PixelUtils.Dither` / `PixelUtilsMaterials.Hologram`: the actor value travels
+  in `colorMaskHsv.w` of the actor record / direct push (kept through both instancing paths in `Model.slang`);
+  `applyDithering`: > 0 discards that fraction of the pixels with the 8x8 ordered pattern (stock shifted threshold),
+  < 0 is the hologram (screen-door at |value|, animated flicker x scanline overlay from the linearly filtered dither
+  pattern, x1.5 above -0.25, +0.05 emissive). Frame constants: `jitter.z` = animation seconds, `backgroundParams.yz`
+  = render resolution (both were unused). `VULKAN_DEBUG_DITHERING=1` logs value changes. Verified: build-mode
+  preview gets +0.25 and now shows the stock 75 % screen-door (dotted inner edges visible); `VULKAN_TEST_HOLOGRAM=<v>`
+  re-creates the terminal block nearest the view centre with that transparency like `MyProjectorBase.SetTransparency`
+  (-0.5: hologram screen-door with the interior visible through it - verified). Shadows ignore dithering (stock
+  projections have CastShadows off anyway).
+
+- **2026-10-31 (voxel debris / ore floating objects; message audit)** — Audited every `MyRenderMessageEnum` value
+  against the handled set. Found `CreateRenderVoxelDebris` ignored: it creates both explosion/drill voxel debris and
+  **every ore/stone floating object** (`MyRenderComponentFloatingObject`: dropped ore, drill output), so those were
+  invisible. Now a scene actor (`SceneActors.CreateVoxelDebris`) whose parts resolve to the voxel material's near
+  texture set (`ModelPass.ResolveTextures`: ColorMetal/NormalGloss/Ext XZnY, top ColorMetalY in the alphamask slot,
+  tile = `DistanceAndScale.x x 2` like `Voxel.slang`) with the new `DrawMaterial.VoxelDebris` flag: `Model.slang`
+  passes the object-space position/normal (tangent/uv slots) and samples triplanar in object space (stock
+  TriplanarDebris `position_scaled_untranslated`), vertex normals, the map's gloss, no paint/emissive. Test hook
+  `VULKAN_TEST_ORE=1` drops stone/iron/ice 1.5 m ahead: verified (textured stone, ice, iron under the interaction
+  highlight; the models are `Models\Debris\RockDebris04.mwm`). Other unhandled messages and their status: video
+  (`PlayVideo`/`UpdateVideo`/`DrawVideo`/`SetVideoVolume`: needs a decoder decision, see Phase 7), `DebugDraw*`
+  (debug/plugin tools only), `CreateLineBasedObject`/`UpdateLineBasedObject` (ropes, open), `SetLightShadowIgnore`
+  (spot shadows rely on the 0.5 m near plane instead), `UpdateOverlappingModelsForHighlight`, `SetDecalsBlacklist`,
+  settings tweaks (`UpdateShadowSettings`, `UpdateSSAOSettings`, `UpdateHBAO`, ...), `PauseTimer`, `UnloadData`
+  (stock resets its session state; we rely on per-object removal), `UnloadTexture` (singular), dev-only reloads.
+  Handled now: `UnloadTexture`, `PauseTimer` (particles freeze while the game is paused, like stock's zero frame
+  delta) and `UnloadData` (particle effects, decals and highlights dropped at session end).
+
+- **2026-10-31 (all particle effects, effect lifetime, leak fix)** — Found while reviewing open items: in this game
+  version every particle effect is a GPU generation simulated by the renderer (stock `MyRenderParticlesManager`), and
+  `ParticlePass` accepted only `WM_*` weather, so welding/grinding sparks, explosions, smoke, drill/impact dust,
+  damage sparks/fire, meteor trails etc. were never drawn. Worse, stock removes finished `Autodelete` effects and
+  reports them with the output message `ParticleEffectRemoved`, which the game needs to release its
+  `MyParticleEffect` (`MyParticlesManager.OnRemoved`); we never sent it, so one-shot effects accumulated on the game
+  side for the whole session. Now (ParticlePass): every enabled effect is created; stock lifecycle
+  (`UpdateState`: Dirty resets elapsed/loop time and refills the emitters, stop timer; `UpdateLife`: random
+  duration per loop, velocity, `IsStopped`) - a finished Autodelete effect fades out and `ParticleEffectRemoved` is
+  sent, others stop emitting; `RemoveRenderObject` of an effect removes it (instant or fade-out per `FadeOut`;
+  emitters freeze emission, then are marked dead for one frame so the simulation kills their particles, then the
+  slots are freed); stock emitter placement for non-weather effects (world matrix + generation offset x scale,
+  parent actor transform + `KeepXFramesAhead`, rotation parent^T x local^T, camera bias, motion interpolation,
+  gravity x `GravityFactor` refreshed every 1.5 s, `DistanceMaxSqr` freeze); `ParticlesPerFrame` bursts at their
+  key times (explosions); `FillData` only for time-animated emitters (stock `m_animatedTimeValues`) and the user
+  multipliers on a per-frame copy (they used to multiply the stored data every frame); emitter slots allocated
+  lazily. Weather keeps its planet-aligned path; the sky-occlusion map is gated on weather effects only.
+  Rendering is now premultiplied (One / OneMinusSrcAlpha, scene alpha untouched) like stock's OIT output - alpha-0
+  colours are additive (sparks, fire cores were invisible with straight alpha); soft fade and fog act on the
+  premultiplied colour. Test hook `VULKAN_TEST_PARTICLE=<effect>[,<period s>]` spawns a stock effect 8 m ahead every
+  period and logs the game-side live effect count: with `Explosion_Missile` every 2 s the count stays at 133 (the
+  world's ~130 looping effects, e.g. `ExhaustElectric` on the cruiser's thrusters). Captures show fireballs, streak
+  sparks, debris and smoke; eye adaptation darkens the scene during the blasts, as in stock (luminance is measured
+  after transparents there too). Cost: idle scene unchanged (0.17 ms); screen-filling explosions at 4K ~2 ms of
+  overdraw. **Particle lights** (stock `MyParticleLight`: explosion flashes, welding/grinding glow) are in too:
+  position/colour/range/intensity animated over the loop time with per-`VarianceTimeout` random offsets, parent
+  transform, gravity displacement, gloss 1 / diffuse 3.14; added to the next frame's light list with the thruster
+  lights (`ParticlePass.AppendLights`; one frame of latency because lights are built before the particle update).
+  Verified: an explosion inside the rock lights the slope. Open: depth-buffer collision (`EMITTERFLAG_COLLIDE`), OIT
+  sorting against glass, emissive texture array.
+
+- **2026-10-31 (spot-light shadows)** — Stock `MyShadows.PrepareSpotlights`: the nearest spot lights with
+  `CastShadows` get a depth map every frame (High: 4 maps of 1024^2, far = light range via
+  ReflectorShadowDistanceHigh 1.0, near 0.5 m). `Render/Scene/SpotShadowMaps.cs`: `SceneLights.Build` assigns maps
+  to the nearest shadow-casting spots among the frame's 64 lights and writes the map's bindless slot + 1 into the
+  light's free `direction.w`; after the sky-occlusion map, each map is a probe-bucket cull with the main view's LODs
+  (`ModelPass.DispatchDepthView`, lodMode 0; trees and skinned characters excluded like the probe) + the depth-only
+  `sky-occlusion-models` pipeline + voxel terrain (`VoxelPass.RecordShadowCascade` now takes the map size). The map is
+  a camera-relative reverse-Z perspective whose axes match the reflector-mask projection, so
+  `Lighting.slang spotShadowFactor` rebuilds it from the light record (no matrices uploaded): one-texel normal
+  offset, linear-depth compare, 8 Poisson taps. New **Spotlight shadows** option (Quality > Shadows, 0-8, default 4
+  = vanilla High); `VULKAN_SPOT_SHADOWS=<n>` overrides. `ModelPass.PrepareProbeActorStates` is now built once per
+  frame (keyed on the new `TransientAllocator.Frame`) instead of per probe-bucket view (it copies ~10k actor records;
+  the sky map and probe already called it twice per frame). Test aids: `VULKAN_DEBUG_SPOT_MAP=1` shows the first
+  spot map (verified: terrain from the helmet lamp), `VULKAN_DEBUG_SPOT_CAMERA=<m>` puts the render camera m metres
+  beside the first shadowed spot looking into its cone. Verified with the helmet lamp (`VULKAN_TEST_LIGHT=1`) on the
+  grid-roof slope: no acne/false shadowing, 0.23 ms for one map. Open: a clear occluder test (ship interior with
+  spotlights), per-light caching when light and casters are static, characters as casters.
+
+- **2026-10-31 (screen-space decals)** — Bullet holes / impact marks / tracks were never drawn (all `MyScreenDecals`
+  messages ignored). `Render/Scene/DecalPass.cs` ports the stock bookkeeping: `RegisterDecalsMaterials` texture
+  sets, `SetDecalGlobals` queue limits (high quality), decal + trail LRU queues with eviction, `RemoveDecal` 6 s fade
+  (or immediate), `TimeUntilLive` against `UpdateGameplayFrame` (trails), `CanBePlaced` (2x render distance), the
+  squared render-distance fade, deletion after 40 s off-screen, parent-bound decals (`MatrixCurrent x parent world`)
+  and world decals, `UpdateScreenDecal`, `ClearDecals`, decals of a removed actor dropped with it.
+  `Scene/Decal.slang` draws the decal boxes (stock index buffer; back faces, no depth attachment) after the billboard
+  OIT pass (scene depth readable; before particles/additive billboards, which also draw into the colour) and
+  reconstructs the surface from the depth: box test, stock `|dot(decal normal, surface normal)| >= 0.33`, uv
+  `-local.xy + 0.5`, alphamask x fade x depth-border fade. Stock blends the decal material into the G-buffer
+  before its deferred lighting; we light in the forward pass and keep no albedo buffer, so **colour decals** light
+  their own material (sun + cascaded shadow, clustered dynamic lights, the stock forward ambient, emissive, decal
+  normal map in the box tangent frame) and blend premultiplied (RGB only; the colour alpha keeps the shadow factor),
+  and **normal-only decals** (rock/stone/wood dents) multiply the colour by lit(decal normal)/lit(surface normal)
+  including stock `ComputeAmbientOcclusionBestEffort` (dot^4, distance boost). Not ported: `Transparent` decals
+  (glass hits go into OIT in stock; skipped), skinned (bone-weighted) decal motion, G-buffer normal/gloss for the
+  composite's reflections. Test hooks: `VULKAN_TEST_DECALS=<n>` (n x n rifle-bullet hits around the view centre
+  through `MyDecals.HandleAddDecal`; grid hits as `Metal` with `MyCubeGridHitInfo`, `CubePartIndex = -1` because
+  the game's `MyCubeGridRenderCell.AddCubePartDecal` dereferences a null per-part set otherwise),
+  `VULKAN_TEST_DECALS_PITCH=<deg>` (tilt the pattern), `VULKAN_DEBUG_DECAL_CAMERA=<m>` (renderer camera frames the
+  newest decal), `VULKAN_DEBUG_DECALS=1/2/3` (counts / coverage tint / normal-decal AO view), `VULKAN_NO_DECALS=1`.
+  Verified: 144 rock decals on the grid-roof slope (coverage view exact; dents subtle in that dim ambient light) and
+  36 metal decals on the roof underside (bare-metal scrape + pits); GPU 0.02 ms.
+
+- **2026-10-31 (object highlights / interaction outlines)** — `UpdateModelHighlight` was ignored, so the outline
+  on the block/section the player aims at (doors, button panels, terminals; red when access is denied), tool and
+  mod highlights (`MyHighlightSystem`, `MyVisualScriptLogicProvider.SetHighlight`) never showed. Port of stock
+  `MyHighlight` (`Render/Scene/HighlightPass.cs`, `ModelHighlight.cs`, `Post/Highlight.slang`,
+  `Model.slang fragmentHighlight`): per actor a set of (section, colour, thickness, pulse, instance), subpart actors
+  get the whole model, removal per section; the LOD0 parts (or only the named MWM sections) are drawn without depth
+  test as solid colour into an RGBA16F mask at the output size (alpha = colour alpha + 1 marks coverage, so A = 0
+  edge highlights still work), blurred separably with the stock exponential kernel (`0.25 * exp(-0.25 x)`, x =
+  1..round(thickness), centre excluded) and blended before the GUI with premultiplied One/OneMinusSrcAlpha:
+  additive glow outside the silhouette, colour x blurred alpha inside (stock BlendAdditive/BlendTransparent with the
+  64/0 stencil refs). Stock sepia fade and pulse (`cos^2`) included. **MWM sections** are now loaded
+  (`MwmLoader.ReadSections`: mesh start indices are relative to the part with the same material, like stock
+  `MyMeshes.CreateSections`) into `GpuLod.Sections`. Not ported: the "overlapping models" stencil exclusion. Test hook
+  `VULKAN_TEST_HIGHLIGHT=1` highlights the terminal block nearest the view centre through `MyHighlightSystem` with
+  the environment's contour colour/thickness: verified (merge block outline + tint, through the hull as in stock).
+
+- **2026-10-31 (temporal upscaling + CAS sharpening)** — New Quality options **Upscaling** (Off / Quality 67 % /
+  Balanced 59 % / Performance 50 % per axis, FSR 2 ratios; needs TAA, live) and **Sharpening** (0-1, default 0).
+  Shader-only TAAU, so it runs on every GPU (no vendor library): with upscaling the scene targets *and the composite*
+  stay at the render size (`compositeExtent` in `RecordFrame`), and `Taa.slang` reconstructs each output pixel from
+  the 3x3 jittered render samples around it (Gaussian ~ Blackman-Harris, sample positions from `frame.jitter`), takes
+  the clamp statistics from the same samples and scales the current-frame weight by the nearest sample's distance
+  in output pixels (floor 0.15). The Halton sequence grows with the area ratio (8 x ratio^2, 8..32 phases). Material
+  textures get a mip bias of log2(scale) on the anisotropic sampler (immutable sampler: read at startup, so a new
+  level's texture sharpness needs a restart; logged as "Material texture LOD bias"). Sharpening is AMD CAS (5-tap)
+  added as a delta in the final FXAA/copy pass. Auto configure: Low tier = Quality + 0.4 sharpening, others off.
+  Test overrides (not saved): `VULKAN_UPSCALING=<0..3>`, `VULKAN_SHARPENING=<0..1>`. Measured at the user's cruiser
+  view (4K, geometry-bound: ~26 M triangles): GPU total 9.8 ms native -> 8.2 ms Quality -> 7.4 ms Performance (opaque
+  4.3 -> 3.5 ms, TAA 0.5 -> 0.3 ms); fill-bound views (terrain, fog, many lights) gain more. Static captures keep the
+  hull text/panel detail at Quality and Performance; while turning (10 deg/s) Performance is softer but without
+  ghosting, and Sharpening 0.5 restores most of it. Open: dynamic resolution (scale from GPU time), reactive mask for
+  particles/transparents if they ghost.
+
+- **2026-10-31 (unattended: game screenshots, pipeline cache, triangle + custom-projection billboards)** — Status
+  check first: build 0 warnings, shader check current, baseline in-game capture correct (GPU 8.2 ms, render-thread
+  CPU 2.9 ms at the user's cruiser view). Then four completeness items, each verified in game by capture:
+  (1) **Game screenshots** (`MyRenderMessageTakeScreenshot` was ignored): F4, world-save thumbnails (0.5x),
+  blueprint/grid thumbnails and visual-script screenshots now work. `Render/GameScreenshot.cs`: IgnoreSprites
+  captures between the LDR billboards and the GUI (the main rendering pass is split there for that frame), otherwise
+  after the GUI; no path = `<UserData>/Screenshots/<date>.png` like stock `MyScreenshot`; format from the extension
+  (png/jpg/bmp); SizeMultiplier resamples the presented frame (Lanczos3; stock re-renders at that size, 16384 limit
+  kept); the encode runs on a worker and `MyRenderProxy.ScreenshotTaken` (HUD notification, blueprint screen) is
+  posted from the render thread when it finishes, after dropping a cached texture of that file (stock
+  `UnloadTexture`). Test: `VULKAN_STOCK_SCREENSHOT=<file> VULKAN_STOCK_SCREENSHOT_THUMB=1` (thumbnail variant:
+  verified 1920x1080 JPG without HUD from a 4K frame). (2) **Pipeline cache** (`Render/Vulkan/PipelineCache.cs`,
+  owned by `VulkanDevice`, used by all 18 pipeline creation sites): loaded from
+  `Storage/VulkanPipelineCache.bin`, saved every 20 s when it grew (LinuxCompat kills the process, so dispose-time
+  saving alone would never run) via temp file + rename, and on dispose. The driver validates the header (other
+  GPU/driver = empty cache). `VULKAN_NO_PIPELINE_CACHE=1` disables. Verified: second start "364 KB accepted". On RADV
+  Mesa's own shader disk cache already hides most compile time; the gain is for drivers without one.
+  (3) **Triangle billboards** (`MyTriangleBillboard`, mod API e.g. weapon/shield mods) were skipped: now drawn with
+  their explicit UVs (packed into UvRect + P0.w/P1.w, flag 64; stock repeats P0 as the 4th corner). Test hook
+  `VULKAN_TEST_TRIANGLE=1` draws an "Arrow" quad from two triangles next to the same material as an oriented
+  billboard: identical. (4) **Custom view-projection billboards** (`CustomViewProjection`, stock
+  `TransferDataCustomProjections`): the block builder's rotation-hint cube in the top-right corner. Clip positions
+  are computed on the CPU (`ViewAtZero * Projection * viewport remap`, Y flipped for Vulkan; flag 128 = clip space,
+  no depth test). Test hook `VULKAN_TEST_BUILD=1` activates the block builder with a light armor block and turns on
+  rotation hints + HUD hint mode in memory (restored after ~40 s; the user's config has Rotation hints off, so the
+  cube is not shown there unless enabled in the game options). `VULKAN_DEBUG_BILLBOARDS=1` now also counts
+  custom-view billboards.
+
+- **2026-10-30 (bloom = stock, hidden glows)** — The user's "flames through the hull" turned out to be yellow
+  emissive tube lights glowing far more than in vanilla (stock capture of the same spot). Cause: our bloom used a
+  fixed 1.0 threshold on unexposed colour and the plugin slider (0.6) as strength; this world's stock bloom is
+  BloomMult 0.02, BloomLumaThreshold 5 (exposed), BloomExposure 5.05, BloomEmissiveness 120 (default 1). Ported
+  stock `Bloom/Init.hlsl BrightPass2`: 4 taps around the half-res texel, amount = saturate((exposed luminance -
+  threshold) / 2) multiplied across the taps, composite adds `bloom * BloomMult * slider` (slider default now 1.0
+  = vanilla; the user's saved 0.6 = 60 % of stock). Not ported: stock depth falloff, G-buffer emissive mask,
+  multi-scale blur. Result: tube lights small/crisp like vanilla. Also on the way: billboards now use stock soft
+  particles (separate OIT sub-pass without depth attachment; manual depth test + `CalcSoftParticle` fade with
+  `SoftParticleDistanceScale`; depth layout now tracked and readable from the billboard pass on); thruster nozzle
+  glows are dropped when the scene is nearer than the nozzle at its centre (3x3 depth probe, stand-in for stock's
+  per-flame occlusion query; long line flames still depth-tested per pixel so they show past the hull);
+  `ModelPass.OcclusionVisibility` (valid after phase 2); per-block visibility reset is now 0 (test in phase 2)
+  instead of 1 (drew every hidden block on a rebuild). Debug: `VULKAN_DEBUG_THRUSTERS=1` (magenta = nozzle
+  visible, cyan = occluded, positions logged). Line flames carry no occlusion record (a long flame from a hidden
+  thruster still shows past the hull, per the user). **Exposure default 0.5 -> 1.0**: vanilla vs ours at the same
+  view measured ~1.6x brighter everywhere incl. sky; 1.0 matches (0.5 predated the stock eye-adaptation port;
+  the user's saved 0.5 is left alone). **Sky haze fixed**: stock applies `lerp(sky, Fog.color, Fog.sky)` to the
+  skybox only (`LightDir.hlsl`), then adds the atmosphere attenuated by `Fog(color, 0, depth, Fog.atmo)`
+  (`AtmosphereCommon.hlsli`); we lerped the finished sky (atmosphere included) in the composite, giving a flat
+  grey sky under weather. Now `Skybox.slang` applies the sky fog (main pass only, push `skyFog`), the composite no
+  longer does, and both atmosphere passes (sky + aerial, probe too) apply the atmo fog. Sky under SnowLight:
+  ours 182,195,215 vs vanilla 178,192,208. Remaining difference at that view is the weather distance fog, which
+  is off by default (user request). Validation clean. Open: overlay value jitter (likely static shadow re-renders
+  counted in triangles; user to confirm with VULKAN_SHADOW_CACHE=0).
+- **2026-10-30 (spot reflector masks)** — User: light sources close up show a hard-edged circle. The helmet lamp
+  (and every spot) lit a uniform cone clipped at `ApertureCos`; stock `LightSpot.hlsl` multiplies by the light's
+  `ReflectorTexture` (character: `Textures\Lights\dual_reflector_2.png`, the two-lobe ring pattern; blocks:
+  `reflector_large.dds` etc.) projected through `MyLightComponent` view-projection (`CreateLookAt(pos, pos +
+  forward, up)`, square perspective, FOV = 2 acos(ApertureCos), `ClipspaceToTexture`). Ported in
+  `Common/Lighting.slang dynamicLights`; `GpuLight` grew to 80 B (`mask`: xyz spot up, w reflector slot + 1;
+  `LightSphere` copies in Culling/VoxelCull updated). Masks load via `TextureCache` kind `Data` (file format as-is,
+  like stock CUSTOM) without blocking; until ready the cone stays hard. Capture vs vanilla: same two soft lobes and
+  rings. Validation clean. Not ported: spot shadow maps (stock `SHADOWS` variant).
+  **Suit lamps slider** (user request; Lighting tab, `SuitLightScale` 0-4, default 1 = vanilla, live): scales the
+  spot colour of character suit lamps, identified by the reflector texture stock `MyRenderComponentCharacter.
+  InitLight` hard-codes (`Textures\Lights\dual_reflector_2.png`; the light messages carry no owner). 0 drops the
+  light; verified by capture (beam gone, ship lights unchanged).
+- **2026-10-30 (per-tree occlusion)** — User: under the ship's hull the overlay showed 6,400 trees drawn. Tree
+  sectors are one actor each and were only frustum-culled per instance (`InstanceCull.slang`); the sector sphere
+  passes the actor-level HiZ test. Added two-phase per-tree occlusion (`ModelTreeCull.cs`): pass 1 (the frustum
+  cull) also lists kept trees visible last frame, pass 2 (`occlusionMain`, after the depth pyramid, same
+  `occludedByHiZ` as CubeCull) tests every kept tree, records visibility and lists newly visible ones. Drawn via
+  the per-block list path: tree sectors carry `CubeJob = job | TreeJobFlag` (bit 31) with `CubeIndexOffset` =
+  output offset; `CullParams.TreeIndices/TreeCounts`; Culling.slang `cubeCulled` picks cube or tree lists; forward
+  only (shadows/probe keep the frustum list). Visibility persists per source instance (region per instance
+  buffer id, 0 = test in pass 2, so a reset never hides a tree). Block-job carry/rebuild ignore tree jobs.
+  "Trees drawn" now counts the lists. Results: under the hull 6,407 -> 0; on top of the ship facing the hills
+  6,394 -> 7 trees, 164k -> 79k triangles, 3.43 -> 3.17 ms, image identical. Validation clean.
+  `VULKAN_NO_TREE_OCCLUSION=1` disables.
+- **2026-10-30 (late texture loads)** — Unattended. New `VULKAN_DEBUG_TEXTURE_LOADS=1`. After the loading screen
+  closed, 127 textures were still first requested (67 model textures: ~55 armor-skin textures 0-2 s late, so
+  skinned blocks popped from plain to skinned; IBL cube + BRDF LUT on the first world frame). Skin tables now
+  preload all their textures when `SceneActors.ConvertChanges` converts them (same normalisation/kinds as
+  `ModelPass.GetChangedTexture`; only skins in use), and `UpdateRenderEnvironment` starts skybox/IBL/BRDF. Late
+  model textures 67 -> 11. Also removed a per-frame `Path.Combine` + `FileExists` in `PrepareFrameConstants`
+  (now resolved once per skybox name).
+- **2026-10-30 (billboard blend buckets)** — Unattended. `BillboardPass.Append` dropped every billboard that was not
+  `BlendTypeEnum.Standard`, so stock AdditiveBottom (character/reflector/searchlight/rifle light cones), AdditiveTop
+  (grid), LDR (cube builder placement + rotation hints, clipboard, voxel-hand brushes) and PostPP (character) were
+  never drawn, nor were persistent billboards. Ported stock `MyBillboardRenderer` buckets: `fragmentDirect` (stock
+  CalculateColor: texture x colour x soft fade, cutout), `billboard-additive` (One/One into the resolved scene
+  colour after the particles; AdditiveTop = flag 32, no depth test) and `billboard-ldr` (One/OneMinusSrcAlpha in the
+  swapchain pass after FXAA, per swapchain format, sRGB-encoded in the shader for UNORM swapchains, depth scaled for
+  supersampling). Persistent billboards through a cached delegate (no per-frame allocation). Pipelines are now all
+  destroyed on dispose (the probe pipeline leaked). Test hooks: `VULKAN_TEST_LIGHT=1` (helmet lamp on),
+  `VULKAN_DEBUG_BILLBOARDS=1` (bucket counts). Verified: lamp on -> 4 additive billboards per frame, image matches
+  vanilla; validation clean.
+- **2026-10-30 (glass SSR)** — The cyan strips with ragged black edges in our ship windows (vanilla: dark glass) were
+  `Transparent.slang glassScreenSpaceReflection`, which ran regardless of the SSR setting. Stock
+  `Glass/Pixel.hlsl` reflects only the environment probe (`AmbientSpecular`). The glass ray march now follows the
+  SSR option (`renderSettings.post.z < 0` = off, the default) like opaque surfaces. Verified by capture: windows show
+  only the probe reflection.
+- **2026-10-30 (frame spikes)** — `VULKAN_GPU_PROFILE=1` now also lists sections whose worst frame is >3x their average
+  ("spikes (max)"). At the under-ship view (9.4 ms average) periodic work produced 4-5 ms spikes: sky-occlusion map
+  5.2 ms every 8th frame, static shadow layers ~4.1 ms per cascade, probe 4.3 ms. (Likely the overlay "jitter" the
+  user saw.) Sky-occlusion map: the probe-style cull read the main view's LODs, so the nearby cruiser went in at
+  LOD0; new `LodUpdate = 2` (coarsest LOD, no state change) for that dispatch -> spike 5.2 -> 1.35 ms, average 0.62
+  -> 0.15 ms, map footprint verified by dump. Far shadow cascades now use the stock per-cascade lodding
+  (`Environment.sbc CascadeDepths` via MyNewLoddingSettings, stock MyPreparePass formula: min(max(MinLod, lod +
+  (main-view visible ? LodShiftVisible : LodShift)), last)); the near cascades keep LOD0 (user feedback 2026-10-21).
+  Cascade 2/3 spikes 4.1 -> 2.65 ms; captures identical. `VULKAN_NO_SHADOW_LOD_SHIFT=1` restores the old LODs.
+  Reflection probe: stock probes render with the `Forward` pass lodding (all presets: MinLod/LodShift 10 = the
+  coarsest LOD); ours used the main view's LODs. New `LodUpdate = 3` (stock shift formula with `PassLodShift` /
+  `PassMinLod`) fed with `lodding.Forward` -> probe average 0.38 -> 0.15 ms, spike 4.3 -> 1.5 ms; GPU total at the
+  view 9.4 -> 8.4 ms; reflections A/B equivalent. `VULKAN_PROBE_FULL_LOD=1` restores the main-view LODs.
+- **2026-10-30 (render-thread CPU 3.9 -> 2.9 ms)** — Unattended. (1) Billboard textures: `BillboardPass.GetTexture`
+  rebuilt the normalised path (two `string.Replace`) per billboard per frame -> cached per material (allocations
+  62 -> 16 KB/frame). (2) **GPU-driven transparent parts** (`ModelTransparentGpu.cs`): the transparent path looped
+  over ~900 actors on the CPU (frustum + LOD) and recorded ~745 direct draws per frame (0.45 + 0.62 ms), without
+  occlusion. Now part records (`GpuTransparentPart`, 128 B, `DrawTransparentMaterial` inline so the record address
+  is the material pointer) and per-actor LOD ranges (`GpuSceneActor.TransparentRange` = base + 1, the former
+  `CubePad`) live in GPU buffers rebuilt only when the transparent set, its parts/texture changes or texture
+  readiness change (throttled to 30 frames). `Culling.slang` appends an actor's transparent parts with exactly its
+  opaque-part decision (LOD, frustum, both occlusion phases, per-block lists) to four buckets ([phase 1|2] x
+  [culled|two-sided], `TransparentDraw` 96 B); `Transparent.slang` reads them via `SV_DrawIndex`
+  (`vkCmdDrawIndexedIndirectCount`, shared index pool). Skinned/generic-instanced actors are excluded as before; not
+  in shadows/probe as before. A/B capture identical except the overlay; validation clean. Pitfall found on the way:
+  `RefreshActorMaterial` runs every frame for status lights/screens - the records are only marked dirty when the
+  actor's transparent part list or texture-change table changed. `VULKAN_CPU_TRANSPARENT=1` = old path,
+  `VULKAN_DEBUG_TRANSPARENT=1` logs the old path's counts. CPU sections `prep-gpu-begin`,
+  `prep-publish-visibility` and `transparent-models` added to the CPU profile.
+
+- **2026-10-30 (open: hidden thruster flames)** — User: hydrogen thruster flames behind the ship flicker faintly
+  into view (flames, not the blocks). Checked: flames are billboards in the OIT pass, depth-tested
+  (GreaterOrEqual) against the complete resolved scene depth (phase-2 draws included); GPU particles depth-test in
+  the fragment (`nearPlane` set); a 10-frame flicker map at the saved view (probe on/off) shows only snow, the
+  blinking red light and clouds - not reproduced from a still view. Candidates to test with the user: the
+  reflection probe (`VULKAN_NO_PROBE=1`), TAA (`VULKAN_NO_TAA=1`), occlusion (`VULKAN_NO_OCCLUSION=1`), or thruster
+  point lights shining through the hull (lights have no shadows, stock too).
+
+- **2026-10-30 (clustered lights, shadow early-out)** — Model fragment cost at the user's close grid view
+  (debug views 20/21/22): shading 3.65 of 6.34 ms, of which dynamic lights 1.93 ms (per-actor masks are coarse:
+  render cells overlap most ship lights) and sun shadows 1.18 ms. (1) Clustered lights: `Scene/LightClusters.slang`
+  + `LightClusters.cs`, 32x18 tiles x 24 exponential depth slices (0.5 m .. light distance), one 64-bit mask per
+  cluster from light-sphere vs cluster-box tests each frame (0.03 ms); `Common/Lighting.slang clusterLightMask`
+  finds the cluster from the camera-relative position (projection + `cameraForward` depth), `dynamicLights` ANDs it
+  with the actor/cell mask and iterates set bits only. New FrameConstants: ClusterGrid, ClusterDepth,
+  CameraForward, LightClusters (probe faces set 0 = all lights). Opaque 5.92 -> 4.87 ms, frame 12.35 -> 11.18 ms,
+  image identical (x8 difference shows only TAA/particles). `VULKAN_NO_LIGHT_CLUSTERS=1`. (2) Shadow early-out:
+  tap order puts four spread rim taps and the centre tap first; when the 5 agree the other 11 are skipped
+  (penumbra pixels unchanged); terrain map 4 of 8. Opaque 4.87 -> 4.52 ms, voxels 1.36 -> 1.33 ms; images match
+  (the only difference was the grid's blinking red light, confirmed by the user). Frame at this view: 13.0 -> 10.9 ms.
+
+- **2026-10-30 (voxel shading cost)** — Before clusters, measured where the GPU goes at the user's grid view
+  (`VULKAN_DEBUG_VIEW=20` = flat fragment, now also in `Voxel.slang`): opaque models ~2.4 of 5 ms are fragment
+  shading (clusters could only cut part of the geometry half), voxels 2.6 of 2.78 ms are fragment shading.
+  (1) `Voxel.slang`: anti-tiling taps computed once per projection axis and shared by colour/normal/extension
+  (`tiledTaps`/`sampleTaps`/`sampleTriplanarSet`), the second tap skipped when its blend weight is exactly 0 or 1 -
+  identical output, voxels 2.78 -> 2.59 ms. (2) The dynamic-light loop ran over every light for every terrain pixel
+  (debug view 21: 1.15 ms of voxel time at that view); `VoxelCull.slang` now writes per-cell light masks (light
+  sphere vs cell box, like the per-actor masks) into `VoxelDrawData`, the fragment loop tests only those - identical
+  output, at the user's new closer view voxels 1.87 -> 1.59 ms (CPU-path voxels for probe/sky map still test all).
+  Per-block culling at the close view: +0.2 ms compute, -0.34 ms opaque (net small gain). Next GPU targets at this
+  view: opaque model fragment shading (6.3 ms close-up), actor cull compute 0.86 ms, sky-occlusion 0.4 ms.
+
+- **2026-10-30 (depth-pyramid mirror fix)** — User: the ship disappeared while moving the camera up and down.
+  Reproduced intermittently (most of the cruiser missing in one still capture); not caused by per-block culling
+  (it happens with `VULKAN_NO_CUBE_CULL=1` too). Root cause in the existing two-phase occlusion: the pyramid test
+  projects with `CullingViewProjection`, the stock D3D matrix without the render Y flip, but the pyramid is built
+  from the flipped scene depth - the lookup read the vertically mirrored screen position, so visibility depended on
+  what was mirrored across the screen centre (sky -> kept, near water -> hidden). Also explains the earlier turret
+  barrel flicker. Fix: `uv.y = 0.5 - ndc.y * 0.5` in `Culling.slang` and `CubeCull.slang`. Verified with a
+  turning/pitching burst (`VULKAN_DEBUG_TURN=30,20`, 12 frames) against a no-occlusion reference: identical, ship
+  complete. At the user's saved wide view: no occlusion 28.5 M tris / opaque 6.13 ms / 69 fps; actor-level occlusion
+  21.4 M / 5.01 ms / 80 fps; + per-block 21.3 M / 4.97 ms / 79 fps (block instances 123k -> 113k). Debug aids:
+  `VULKAN_CUBE_CULL_DEBUG` (1 no pyramid test, 2 no tests, 3 position check, any: job rebuild log).
+
+- **2026-10-30 (per-block occlusion)** — Grid blocks are cube instances of block-model actors; the actor-level
+  occlusion only gained ~0.3 ms because render cells are coarse. New per-block two-phase culling: jobs (one per
+  block actor record, rebuilt only when a block actor's instance range changes or an actor dies - so moving ships
+  do not rebuild them; job fields carried across `BuildActorState`), persistent per-block visibility (reset to
+  visible on rebuild), compacted instance indices (phase 1 list | phase 2 list) and per-job counts. Culling.slang:
+  forward draws of block-culled actors use the phase list and count (`makeDrawData(..., forward)`; shadows and the
+  probe keep all instances), bypassing the actor-level visibility; Model.slang maps instance N through
+  `instanceIndices`. Structs grew: SceneActor +16 B (cube job fields), DrawData 232 -> 240 B (index pointer),
+  CullParams + index/count addresses. Test: teleport to the user's cruiser (`VULKAN_TEST_TELEPORT`) framed with
+  `VULKAN_DEBUG_LOOKAT=Cubes`: triangles 56.6 M -> 28.8 M (-49 %), instances 259k -> 119k, parts 91.8k -> 42.1k,
+  image unchanged, validation clean. The framed close-up is fill-bound (opaque 2.34 -> 2.29 ms); the gain shows
+  where geometry dominates (wide grid views).
+
+- **2026-10-30 (clouds)** — User: "shouldn't we see clouds?". The four cloud layers were present and drawn (new
+  `VULKAN_DEBUG_CLOUDS=1` logs each layer's settings/textures/distance; `=2` draws them solid red with 4x alpha to
+  check coverage), textures, blend (stock BlendTransparent), matrix and shader matched stock. Missing: stock
+  multiplies the layer colour by `Environment.Planet.CloudsIntensityMultiplier` (MyPlanetProperties default 40),
+  so our clouds were 40x too dim and only their faint translucency showed. `CloudPass.IntensityMultiplier` now
+  comes from `UpdatePlanetSettings`. Verified against a stock capture of the same save (same layers and shapes).
+  Note: stock `MyFileTexture` converts every type except normal maps to sRGB (alpha masks included), so sRGB
+  decoding of the cloud alpha mask is correct.
+
+- **2026-10-30 (daytime stars)** — Stars and the Milky Way showed through the daytime sky (not particles:
+  `VULKAN_NO_PARTICLES=1` kept them). Stock's background is `SkyboxColor * frame_.Light.skyboxBrightness`
+  (`SkyboxBrightness`, 1); `Skybox.slang` used `skyboxParams.x` = `EnvSkyboxBrightness` (3, environment lighting),
+  so the starfield was 3x too bright. New `FrameConstants.BackgroundParams.x` = `SkyboxBrightness`; the skybox
+  uses it. Stock's atmosphere is additive (dst x srcAlpha 1) and does not hide the sky itself.
+
+- **2026-10-30 (per-frame allocations)** — Render-thread allocations 99 -> 15 KB/frame (GC pauses stop every thread,
+  physics included). `CpuProfiler` now reports bytes per section and, via `MessageQueueProcessor.
+  TakeAllocationReport`, per message type. Sources fixed: `SceneLights`/`ThrusterEffects` built new light lists
+  every frame (70 KB with a large grid's lights) - now reused fields; per-frame `Environment.GetEnvironmentVariable`
+  calls (light debug, NO_TRANSPARENT, NO_SHADER_WEATHER) - now cached statics; `TextureCache.Get` allocated two
+  closures per GUI sprite even on cache hits (C# allocates a capturing lambda's closure when the captured scope is
+  entered) - now `TryGetValue` first, static lambdas with state, cached "kind:name" keys and a separate spin-wait
+  method. Remaining ~15 KB: GUI message handling (~5), SSAO span (~4), sky occlusion, opaque models.
+
+- **2026-10-30 (settings screen)** — Built the user's settings layout (see the checklist item). Fixed on the way:
+  multiline text boxes must be positioned by their centre (a top origin set after construction misplaces the text),
+  `FORCED` button highlight needs `Selected`, tab buttons must not take keyboard focus (the first tab looked
+  active). Verified by captures of the Quality, Lighting and Info tabs (`VULKAN_TEST_SETTINGS`).
+
+- **2026-10-30 (enhanced foliage option)** — User: grass "still not very realistic"; wanted improvements as a user
+  option. New `Config.EnhancedFoliage` (default on, live): `Foliage.slang` adds forward-scattering translucency
+  (blades glow when looking into the sun; tinted by albedo twice, stronger at tips, shadowed), root darkening
+  (self-occlusion), per-blade brightness/dry-lush tint and gloss variation (hashed from the stored position bits, so
+  stable across regeneration) and world-fixed colour patches (3D value noise on a 32 m lattice using the new
+  `FrameConstants.CameraWrapped` = camera position mod 4096 m, seamless). Off = stock grass shading. Cost +0.35 ms
+  GPU (grass 2.28 -> 2.63 ms at the user's sun view). Next: settings screen rework (user reminder).
+
+- **2026-10-30 (world postprocess settings, stock eye adaptation)** — User at high sun: grass very reflective,
+  whole scene very bright, dark band at the grass horizon. Measured against a stock DX11 capture of the same save:
+  ours ~ stock + a uniform +41..53 sRGB veil; reflections, shader weather, bloom (`VULKAN_NO_BLOOM`), fog
+  (`VULKAN_NO_FOG`), TAA and grading order were each ruled out by capture. Root cause: `postprocessSettings` was
+  stored from `UpdatePostprocessSettings` but never used - exposure, white point, emissive scale and grading all
+  read `MyPostprocessSettings.Default`. This world: eye adaptation ON (histogram -6..6, filter 25..98 %, sky 0.25,
+  centre priority, brightness log -5..5), LuminanceExposure 0 (default 1), WhitePoint 11.2 (default 6), BloomMult
+  0.02, Vibrance 0.2. Now: all four use the world's settings; `Post/Exposure.slang` is a compute port of stock
+  UpdateHistogram + EyeAdaptation (64-bin log2 histogram over a 160x90 grid, integer weights incl. the stock
+  truncation of the sky factor, arithmetic mean of the filtered band, CalculateExposure/Cendos, temporal adaptation
+  with EyeAdaptationSpeedUp/Down) with persistent state; a 4-byte copy feeds the composite's 1x1 exposure image.
+  Result: grass (109,117,84) vs stock (116,125,90), was (169,177,143); sky/hills now slightly darker than stock
+  (atmosphere calibration). `VULKAN_DEBUG_EXPOSURE=1` logs exposure and the world's settings. Open: stock multi-scale bloom with BloomMult, `ExposureScale` default 0.5 is
+  now a plain user multiplier (re-check after the atmosphere calibration), grass realism beyond stock.
+
+- **2026-10-30 (GPU-driven voxels, main view)** — CPU profile at the user's terrain view: the main-view voxel loop
+  was 1.78 of 4.17 ms render-thread CPU (~2,700 draws, per-cell matrix/bounds/frustum + push constants). User's
+  principle: players have 8-12 threads mostly used by physics, so cut render-thread work instead of adding threads.
+  (1) `VoxelArena`: cells sub-allocate vertices/indices from shared blocks (1M vertices + 3M indices = 36 MB each,
+  first-fit ranges with coalescing, frees deferred via `GpuContext.Release`); indices stay cell-local, draws use the
+  vertex base as vertexOffset; mesh staging arrays now come from `ArrayPool`. Foliage generation and the CPU path
+  read the arena addresses. (2) `VoxelGpuDraws`: one 128-byte record per visible part (cell matrix with LOD scale,
+  absolute translation split high/low floats for precision, bounds, offsets, arena ranges), rebuilt only when
+  `StaticRevision`/actor move/visibility change; host-visible ring of 3; `VoxelCull.slang` does distance + 5-plane
+  frustum tests and appends commands + 80-byte draw data per block; `Voxel.slang` reads `drawData[drawBase +
+  SV_DrawIndex]` (vertex) and the slot for the normal rotation (fragment). Verified: image identical to the CPU path
+  (mean difference 0.8/255, from wind/particles), validation clean, render-thread frame 4.17 -> 2.17 ms (debug JIT).
+  `VULKAN_VOXEL_CPU_DRAW=1` keeps the CPU path for comparison.
+
+- **2026-10-30 (voxel ground squares)** — User, looking straight down: individual squares on the ground that stock
+  does not show. Without grass the near ground texture was a mosaic of single-colour squares; the stock DX11
+  capture shows detailed straw/leaf litter. Cause: our voxel vertex shader added the cell offset (`voxelOffset`,
+  tens of km on a planet) to the triplanar texture coordinate, and float precision then snapped near lookups into
+  multi-texel blocks on the anti-tiling lattice. Stock passes `position_scaled_untranslated` ("translation causes
+  artifacts") and adds `voxel_offset` in the pixel shader only for the farther texture scales
+  (`pixelizationMultiplier = step(near distance, distance)`). Ported exactly: `sampleDistance` takes the offset,
+  near scale uses it only beyond `distanceAndScale.y`. Verified against the stock capture (with and without grass).
+
+- **2026-10-30 (grass memory)** — User asked for less grass memory ("latest engines have better techniques").
+  Textures and blade geometry were already shared; the memory is per-blade placement. (1) Thinning-aware
+  generation: stock distance thinning (`getSkip`, now in `Common/Foliage.slang`) is monotonic in the band, so a
+  cell stores only blades kept at its nearest point x 0.75 (`ThinPart`, scaling distance = stock
+  GrassGeometryScalingFarDistance 350 x 0.4 = 140 m, LOD multiplier); the RNG sequence is still consumed per blade so
+  placement is unchanged. When the camera enters a lower band the cell is regenerated (new stream replaces the old
+  one in the same frame; its blades are a superset at the same positions). Capacity = estimate x kept fraction x 1.1.
+  (2) `FoliagePoint` 20 -> 12 bytes: 16-bit position in a uniform per-stream box (scale/offset folded into the draw
+  matrix; `quantScale` push field for the wind phase), 8:8 octahedral normal. Result at the user's grass spot
+  (5000 m, density 7.9): 161 MB for the full distance (was > 1 GB and budget-capped at ~770 m), grass GPU 3.1 ->
+  2.3 ms, close-up density unchanged. Rejected for now: fully per-frame procedural generation (no persistent
+  memory) - at 5 km it would push millions of triangles through compute every frame; revisit with a GPU-driven
+  voxel path. Not verified in motion: band regeneration while walking (user to check).
+
+- **2026-10-30 (grass budget/fade, third-person suit)** — User: close-up grass vanished and never came back;
+  grass popped per cell on LOD changes; after loading only the suit's thruster flames showed until zooming out.
+  **Grass**: the user's settings (grass distance 5000 m, density 7.9) filled the fixed 256 MB point budget with far
+  cells, generated in arbitrary order; every new near cell (cells are replaced while moving) was refused silently.
+  Now: candidates are generated nearest first (12/frame), a nearer cell evicts the farthest streams, the budget is
+  VRAM/16 (128 MB-1 GB) and a log line (every 30 s) says how far grass reaches (~770 m of 5000 m here at 1 GB).
+  LOD switches: per-cell `FoliageFade` (0.6 s); a blade shows when its hashed seed is below the fade and grows in;
+  hidden cells keep drawing while fading out, re-meshed/removed cells hand their stream to `retiredFoliage`
+  (absolute matrix) which fades out and is then freed. Overlay grass row shows cells and memory (it was hard-coded
+  0). Verified: close-up grass while moving at 76 m/s; the fade itself still needs the user's eye in motion.
+  Grass costs 3.1 ms GPU at these settings. **Suit**: occlusion phase 2 runs with `shadowCulling = 0`, which the
+  cull shader's probe-only "skip the self character within 0.5 m" rule also matched, so the character (not visible
+  last frame -> not drawn by phase 1) was dropped by phase 2 before its visibility was recorded; it stayed hidden
+  until the camera zoomed out past the margin. The rule now requires `occlusionPhase == 0`. Verified with the new
+  `VULKAN_TEST_THIRD_PERSON=1` hook (suit missing before, `VULKAN_NO_OCCLUSION=1` showed it, fixed after).
+
+- **2026-10-30 (TAA)** — The user saw jagged edges at 4K with MSAA 4x + FXAA. **TAA**: Halton(2,3) x 8 projection
+  jitter (`CameraState.Jitter`, applied to the frame view-projection and its inverse; culling/shadows unjittered,
+  `JitteredViewProjectionAt0` for debug draw/weather/particles which build their own matrices). Velocity target RG16F as
+  the 4th main-scene attachment (`SceneTargets.MainColorFormats`; all main-pass pipelines declare it, non-model ones
+  with writes masked; probe faces stay at 3 and models use a `fragmentProbe` entry there), cleared to -100 =
+  "reproject from depth". Models write NDC motion from `prevWorld0..2` (`GpuSceneActor` 240 B, `DrawData` 232 B; set in
+  `BuildActorState` from the old record, reset to current in `DemoteStillActors` for actors that did not move) and
+  `FrameConstants` prevViewProj/cameraDelta. `Post/Taa.slang` runs after the composite at output resolution: 3x3 YCoCg
+  variance clipping, 5-tap Catmull-Rom history, luminance-weighted 10% blend, history reset on resize/teleport
+  (> 100 m). FXAA reads the TAA result. TAA forces a single-sample scene (MSAA ignored; restart). Verified: motion
+  vectors measured during `VULKAN_DEBUG_TURN=20,0` - model pixels match the depth reprojection of their neighbours
+  (8.3/8.3, 11.8/11.8 px); no ghosting while turning; 72 fps vs 64 with MSAA 4x at the grid view; TAA 0.50 ms GPU.
+  Fixes found on the way: `SkyboxPass` chose its probe pipeline by sample count (wrong once the main scene is
+  single-sample) - now an explicit flag; the occlusion split now has a colour-attachment memory dependency between
+  its two halves. Validation clean (pipelines are logged by name and handle when `VULKAN_VALIDATION=1`).
+
+- **2026-10-30 (shadow caching, occlusion culling, validation fixes)** — At the user's large-grid view (4K, MSAA 4x,
+  shadows on). **Shadow caching** (`ModelPass`, `ShadowMap.BuildStableViewProjection`, `Culling.slang`): cascades are
+  camera-centred squares (half-extent = split x 1.3, rotation-independent; cascade choice is radial already) with a
+  static layer per cascade (+4 x 64 MB) re-rendered only when the camera leaves the margin, the sun turns > ~0.26 deg,
+  or the static scene changes (cache adds/removals, cube instance buffers, shadow-relevant material changes - visibility
+  or alpha mask only; status-light colour/emissive updates every frame no longer count -, voxel `StaticRevision`,
+  actors switching dynamic/static, invalidated per overlapping cascade). Optional re-renders are spread to one
+  cascade per frame. Every frame: copy static -> sampled map, draw dynamic casters (moved within 120 frames, skinned,
+  environment instances) from 16 cascade-list regions (kind + 2 = dynamic). Shadows 8.6 -> 1.3 ms, cull 1.9 -> 0.7 ms,
+  37 -> 64 fps, frame max 22 ms. `VULKAN_SHADOW_CACHE=0` disables, `VULKAN_SHADOW_STATS=1` logs renders and
+  invalidation sources. **Occlusion culling** (`HiZ.slang`, `Culling.slang` occlusionPhase, `GpuSceneDraws.
+  DispatchOcclusion`, buckets 6/7, `ModelPass` visibility buffer): the scene pass is split after models+voxels (MSAA
+  colour stored unresolved, depth resolved), a min-depth pyramid is built into a plain buffer, phase 2 re-tests
+  frustum-visible records and draws the newly visible; net ~0.3 ms here. The user saw a turret barrel flicker: the
+  pyramid barrier missed the MSAA depth resolve (colour-attachment-output write) - fixed. `VULKAN_NO_OCCLUSION=1`.
+  **Validation** (local layer package, `VULKAN_VALIDATION=1`): enabled the missing core features (shaderInt64,
+  independentBlend, descriptorBindingUpdateUnusedWhilePending, scalarBlockLayout - all shaders use scalar layout -,
+  shaderDemoteToHelperInvocation; now required in `DeviceCapabilities`), probe billboard pipeline now declares the
+  probe pass's three attachments. Remaining: one performance note (unused vertex output). No sync hazards reported.
+  **CPU:** release vs debug compile measured (see plan). No git operations.
+
+- **2026-10-30 (CPU review: profiler + first CPU->GPU moves)** — New `VULKAN_CPU_PROFILE=1` (`Render/CpuProfiler.cs`):
+  render-thread CPU ms per section (same mark names as `VULKAN_GPU_PROFILE`, plus message/texture/model/instance
+  sub-steps and `prep-*` marks inside `ModelPass.RecordPrepare`), avg/max every 5 s. Measured at the user's saved
+  large-grid view (37 fps, **GPU-bound: GPU 25 ms** - opaque 9.0, shadows 8.6 (cascade 1 alone 4.0), cull 1.9,
+  voxels 1.5, transparent 1.4; CPU 12.7 ms). Moved/fixed: (1) **environment instance culling on the GPU**
+  (`Scene/InstanceCull.slang`): the CPU now only rejects whole sectors and builds one job per sector; one thread per
+  instance compacts visible trees/bushes into the frame buffer and counts straight into the GPU actor record
+  (`Culling.slang` skips generic actors with 0 visible). prep-tree-cull 2.17 -> 0.15 ms, identical 4,353 instances
+  drawn. (2) Probe actor upload no longer runs three string searches per actor per frame (cached
+  `CachedActor.Environment`): probe CPU 1.97 -> 0.85 ms. (3) Skinned-state refresh walks a skinned index list
+  instead of all ~11k records. CPU frame 12.7 -> 9.7 ms. **Remaining CPU items (in order):** voxel draw recording
+  ~1.7 ms main view + ~1.5 ms for the shadow cascades/sky map (per-cell CPU cull + one draw per part, repeated per
+  view) -> GPU-driven voxels (shared vertex/index arenas, persistent part records, compute cull per view,
+  `vkCmdDrawIndexedIndirectCount`); transparent CPU loop + direct OIT draws 0.8 + 1.25 ms -> GPU buckets like
+  opaque; prep-part-upload 0.7 ms (material-refresh dirty ranges while textures stream); skinning 0.37 ms;
+  ssao mark 0.67 ms (mostly diagnostics/text layout before it). No git operations.
+
+- **2026-10-30 (grass, terrain lighting and long-range terrain shadows)** — **Grass/foliage** (stock
+  MyFoliageComponent/GeneratingPass/RenderingPass, GPU-driven, `VoxelFoliage.cs`, `Scene/FoliageGenerate.slang`,
+  `Scene/Foliage.slang`, `Common/Foliage.slang`): cells up to LOD 4 within 1.2x the user grass distance with grass
+  materials get one compute dispatch (one thread per triangle, stock density x blend weight x area, bit-exact stock
+  RNG/seeds, stock skipGrass rule) appending 20-byte blades into a device-local buffer sized with the stock estimate;
+  the append counter is the instanceCount of the cell's `vkCmdDrawIndirect` (no readback). The vertex shader expands
+  each blade (strip quad) with the stock GrassFoliage geometry-shader logic (scale variation, random rotation,
+  distance thinning/scaling, camera tilt, wind from `WindAzimuth/WindStrength`); budget 256 MB, 6 generations per
+  frame, released beyond the cached distance or on mesh change; `VULKAN_NO_FOLIAGE=1`. Rocks/pebbles not yet.
+  **Shader tool bug fixed:** slangc names the SPIR-V entry point `main` for single-entry modules, while
+  `ShaderBytecode` used the reflection name (`generateMain`) -> RADV segfault in vkCreateComputePipelines; the
+  compiler now passes `-fvk-use-entrypoint-name`. The smoke test gained `--foliage` and `--compute <spv> <entry>`.
+  **Shared lighting** (`Common/Lighting.slang`): stock Phong specular, cascaded sun shadows and the dynamic light
+  loop extracted from `Model.slang` unchanged (A/B within run-to-run noise); voxels and grass now use it instead of
+  the old Lambert-only `* 0.18` sun (stock diffuse/specular factors, shadow receiving, point/spot lights, model
+  ambient floor, shadow factor in alpha for the deferred reflections). Voxels **cast** into the detail cascades
+  (`ModelPass.RecordShadow` extraCasters -> `VoxelPass.RecordShadowCascade`; `VULKAN_NO_VOXEL_SHADOWS=1`).
+  **Long-range terrain shadows** (`TerrainShadowMap.cs`): stock High shadows reach 27 km with casters 40 km towards
+  the sun (Environment.sbc ShadowSettings), which is why stock showed the user's slope dark at a 3-4 degree sun behind
+  10-degree mountains while ours was lit. One extra 4096² voxel-only map, 12 km wide (~3 m texels), 40 km caster
+  range, re-rendered after 400 m camera movement / 0.6 degree sun change / 240 frames and shifted with the camera
+  in between; sampled with an 8 m depth bias (terrain-scale occluders only) and combined with the cascades by min();
+  `VULKAN_NO_TERRAIN_SHADOW=1`. Result at the user's tree spot now matches the stock capture (shadowed slope, lit
+  valley). Grass shadow/lights are evaluated per blade in the vertex shader (per-pixel cost 6.0 ms -> 2.5 ms).
+  GPU at that view: voxels 2.4 ms, grass 2.5 ms, total 9.0 ms. Shadows remain opt-in (without them terrain is
+  unshadowed). No git operations.
+
+- **2026-10-30 (load hitches, voxel materials, tree orientation)** — All measured in the user's 10.9k-actor world.
+  **Load:** (1) the part cache no longer blocks one frame on a world load: `EnsureCache` used to defer 1.5 s with
+  all incremental processing stopped, then rebuild synchronously (0.8-1.7 s). A world change/first use now resets the
+  cache and re-adds every actor through the budgeted created-actor path (8 ms/frame while >1000 are queued; logs
+  "Part cache reset"/"incremental build finished", ~2 s); only a forced rebuild is still synchronous. Part/range/
+  LOD-state uploads copy only appended records and dirty ranges (material refreshes used to re-copy ~17 MB per
+  frame), slot buffers grow with 50% headroom. (2) `ChangeMaterialTexture`: grid cells send the skin definition's
+  shared `SkinTextureChanges` (every skin material) per cell; copying it per actor cost 622 ms + 227 ms GC in one
+  frame. Converted tables are now shared copy-on-write per source dictionary (snapshot-validated, `SceneActors.
+  ConvertChanges`): that message batch 1100 -> 147 ms, 86 -> 15 MB allocated. (3) Ghost-actor fix: an actor
+  removed before the budgeted created list reached it was still cached (and blocked ID reuse); `SceneActor.Removed`
+  now guards every add path. `SceneActors.Remove` unparents via the children map (was a scan of all actors) and
+  skips `List.Remove` when the dirty flags say the actor is not listed. Changed-texture lookups are memoized
+  (`ModelPass.GetChangedTexture`, also used by the transparent pass every frame). Hitch log now names the slowest
+  message types with GC pause per type and splits `prepare`. SSAO no longer applies a stale target on skipped
+  frames. Remaining load hitches: `CreateFont` 18x ~350 ms at startup (synchronous font load), `CollectGarbage`
+  ~245 ms (stock behaviour), first-frame `msg` spikes. Still open: dead part records are never compacted.
+  **Voxels** (user: black smears on mountains, hard biome edges): `Voxel.slang` is now a port of stock
+  TriplanarSingle/Multi + `TriplanarSampling.hlsli` (high quality): per-vertex material indices/one-hot weights
+  from the vertex stream (multi-material parts blend; previously every part used `Materials.I0`), distance-tiered
+  tiling from `DistanceAndScale` x (2,2,2,4) with the 75% near/far crossfade, far texture sets 1/2 and flat
+  Far3Color, the `SampleTiled` anti-tiling offsets (64x64 random texture replaced by hashed value noise),
+  triplanar normal mapping (`TriplanarTangentSpace`) and the per-vertex colour shift. **Root cause of the smears:**
+  we used `1/TilingScale` (20-24, the anti-tiling lookup scale) as the texture scale, so every material tiled at a
+  fixed 24 m and dark crack details were stretched ~10x. `VoxelMaterialGpu` now carries all three texture sets plus
+  the raw stock `TilingSetup` (offsets verified in SPIR-V). Voxel GPU 1.3 -> 1.8 ms. Captures confirm: smears gone,
+  cliff relief, soft grass/rock and biome transitions. Voxel lighting is still the old simple Lambert (`* 0.18`
+  sun, no shadows/specular/IBL/point lights) — next step: share the model lighting and calibrate against stock.
+  **Trees:** `VULKAN_DEBUG_INSTANCES=1` now logs "Tree tilt" (decoded instance up vs planet up): 0.0 deg for every
+  tree. The shader's re-levelling of instance up to the *camera* up (main and shadow paths) was therefore what
+  tilted trees whenever the camera up differed (pitching, distant trees on the curve); removed.
+  **Root cause of misplaced/leaning/missing trees (fixed, verified against a stock DX11 capture at the user's
+  saved spot):** `Culling.slang makeDrawData` set `GenericInstanced` (1024) on the draw material and then
+  overwrote the whole material with `part.material`, so every GPU-driven environment draw decoded 64-byte
+  `MyInstanceData` as `MyCubeInstanceData`: translation came from rotation components (all instances within ~1 m
+  of the sector origin) and orientation from a bogus packed direction. This also undid the skinned branch's clearing
+  of the instancing flags (part of the earlier GPUVM-fault fix). The material is now copied first. After the fix the
+  crest tree stands upright at its data position as in stock, and distant trees fill the valley/ridges. Tools added
+  (all env-gated, kept): `VULKAN_DEBUG_TREE_MARKERS=1` (rings at instance origins from game data, blue = sector
+  origin), `VULKAN_DEBUG_VIEW=24` (red generic / green cube / blue non-instanced materials),
+  `VULKAN_DEBUG_INSTANCES=1` also logs instances near the camera at capture time (game data and GPU records),
+  `VULKAN_NO_GENERIC_CULL=1` (skip the per-instance compaction), and the MWM loader logs materials using stock
+  `Facing` (none in this world). `VULKAN_DEBUG_LOOKAT` now uses planet up. Still missing vs stock here: grass/foliage.
+  No git operations.
+
+- **2026-10-30 (review only, no code changes)** — Read docs and reviewed the tree. `dotnet build` 0 warnings/0
+  errors; shader `--check` current. Last game log (06:31): no errors/device loss, but (1) **part-cache rebuild took
+  1139 ms** at load (10,822 actors / 212,859 parts), far above the 50-123 ms noted on 2026-10-19, so the incremental
+  part cache is now the top load-hitch item; (2) 163 CPU frame hitches >20 ms over ~6 min of play, typically
+  `prepare` 3-10 ms, `transparent` up to 12 ms and `probe` 2-5 ms per frame, plus 650-1100 ms `msg` spikes
+  (CollectGarbage 255 ms); (3) the voxel crash marker reported an unclean previous session. Code notes:
+  `OfflineAdminPatch` is applied unconditionally (gameplay change for every offline player; should be env-gated
+  like the other test hooks); `SsaoPass.Slot` is not cleared on frames it skips, so the composite can apply the
+  previous frame's AO; per-model index buffers are still kept alongside `ModelIndexPool` (memory duplication).
+  Code map now lists the passes added since 2026-10-24; Phase 3 SSAO marked [~]. No git operations.
 
 - **2026-10-30 (visual quality vs stock, clear-weather comparison)** — New tools: `VULKAN_TEST_WEATHER=Clear`
   (stock `RemoveWeather` at the camera) and a fixed `VULKAN_STOCK_SCREENSHOT` (its `Timer` was a local and was
@@ -2096,3 +3882,20 @@ CometWorks/linux-compat) into a scratch dir such as `/tmp/vk-research/`; never v
   Widened the extents to **23/55/200 m** (near ~2.2 cm/texel, mid ~5.4 cm, far ~19.5 cm). The shadow now continues
   across each split and the diagonal/diamond is gone in `/tmp/vk_wide.png` and `/tmp/vk_wide_restored.png` (same
   camera as `/tmp/vk_new.png`). Build, shader check and `VulkanSmokeTest --shadow` pass. Remaining unchanged.
+- **2026-10-30 (render origin: vibrating blocks on moving grids)** — User: "when I make a grid and fly it around all
+  blocks kind of vibrate in place". Cause: the GPU-driven path stored absolute world translations as floats in the
+  actor records (`BuildAbsoluteWorld`) and the shaders subtracted a float camera position; at the user's planet
+  (~280 km from the origin) a float steps in 1/32 m, so a moving grid (camera following it) landed on different
+  3 cm steps every frame. The direct/skinning paths already built camera-relative matrices in double, voxels use a
+  high/low split. Fix: `ModelPass.RenderOrigin` (double, re-centred on the camera beyond 8 km = float steps < 0.5 mm);
+  `BuildActorState` builds translations as `(world - origin)` in double, and every camera position handed to the GPU
+  culling/record consumers (main/occlusion/probe/sky-occlusion dispatches, CubeCull, tree cull, the CPU transparent
+  path) is `camera - origin`. A re-centre rebuilds all records once (logged with its time) and zeroes TAA motion for
+  that frame. Precision no longer depends on the distance from the universe origin (user: players travel several
+  light seconds out; doubles step ~0.06 um at 3e8 m), as long as every path subtracts the camera/origin in double.
+  Audited: shadow cascade snapping (double), voxels (high/low split), billboards/lights/sky map/particles (double,
+  camera-relative), `CameraWrapped` (wrapped in double), cull dispatches (origin-relative). Rule for new code: never
+  convert an absolute position to float; subtract `RenderOrigin`/camera in double first.
+  A/B vs `VULKAN_ABSOLUTE_RECORDS=1`: only sub-pixel edge shifts on the grid (the removed rounding);
+  validation clean. Also this round: per-range dirty part uploads (a single min..max span re-copied up to ~16 MB per
+  frame when status lights at opposite ends of a ship changed) -> render-thread CPU frame 2.9 -> 2.5 ms.

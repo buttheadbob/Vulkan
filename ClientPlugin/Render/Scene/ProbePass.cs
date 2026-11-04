@@ -1,5 +1,7 @@
 using System;
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using ClientPlugin.Render.Shaders;
 using ClientPlugin.Render.Vulkan;
 using Vortice.Vulkan;
 using VRageMath;
@@ -61,6 +63,27 @@ internal sealed unsafe class ProbePass : IDisposable
         ? (cycling ? Math.Min(timeBlend, completedFaces / 6f) : 1f)
         : 1f;
 
+    // GGX/Phong prefiltering of mips >= 1 (Shaders/Scene/ProbePrefilter.slang): a box-filtered copy of the cube is the
+    // source, each (mip, face) of the target is rendered through its own 2D view. VULKAN_NO_PROBE_PREFILTER=1: box mips.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PrefilterPush
+    {
+        public uint Source;
+        public uint Face;
+        public uint Mip;
+        public uint SampleCount;
+        public float SpecExp;
+        public float Resolution;
+        public float SourceMips;
+        public float Pad;
+    }
+
+    private static readonly bool noPrefilter = Environment.GetEnvironmentVariable("VULKAN_NO_PROBE_PREFILTER") == "1";
+    private GpuImage prefilterSource;
+    private uint prefilterSourceSlot;
+    private VkPipeline prefilterPipeline;
+    private VkImageView[,,] prefilterViews; // [cube, mip, face]
+
     // CPU time spent recording the most recent one-face update (0 on frames without a capture).
     public double LastCpuMs { get; private set; }
 
@@ -83,10 +106,48 @@ internal sealed unsafe class ProbePass : IDisposable
         {
             cubes[i] = GpuImage.Create2D(context, Resolution, Resolution, MipLevels, 6,
                 SceneTargets.ColorFormat,
-                VkImageUsageFlags.Sampled | VkImageUsageFlags.TransferSrc | VkImageUsageFlags.TransferDst,
+                VkImageUsageFlags.Sampled | VkImageUsageFlags.TransferSrc | VkImageUsageFlags.TransferDst |
+                VkImageUsageFlags.ColorAttachment, // prefiltered mips are rendered (ProbePrefilter)
                 isCube: true);
             cubeSlots[i] = context.Bindless.AllocateCubeSlot();
             context.Bindless.WriteCube(cubeSlots[i], cubes[i].View);
+        }
+
+        if (!noPrefilter)
+        {
+            prefilterSource = GpuImage.Create2D(context, Resolution, Resolution, MipLevels, 6, SceneTargets.ColorFormat,
+                VkImageUsageFlags.Sampled | VkImageUsageFlags.TransferDst, isCube: true);
+            prefilterSourceSlot = context.Bindless.AllocateCubeSlot();
+            context.Bindless.WriteCube(prefilterSourceSlot, prefilterSource.View);
+            prefilterViews = new VkImageView[2, MipLevels, 6];
+            for (var c = 0; c < 2; c++)
+            for (var mip = 1u; mip < MipLevels; mip++)
+            for (var face = 0u; face < 6; face++)
+            {
+                var viewInfo = new VkImageViewCreateInfo
+                {
+                    image = cubes[c].Handle,
+                    viewType = VkImageViewType.Image2D,
+                    format = SceneTargets.ColorFormat,
+                    subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, mip, 1, face, 1),
+                };
+                VkImageView view;
+                context.Device.Api.vkCreateImageView(&viewInfo, null, &view).CheckResult("vkCreateImageView");
+                prefilterViews[c, mip, face] = view;
+            }
+            prefilterPipeline = new GraphicsPipelineBuilder
+            {
+                Code = ShaderBytecode.ProbePrefilter.Code.ToArray(),
+                VertexEntry = ShaderBytecode.ProbePrefilter.VertexMain,
+                FragmentEntry = ShaderBytecode.ProbePrefilter.FragmentMain,
+                ColorFormats = [SceneTargets.ColorFormat],
+                DepthFormat = VkFormat.Undefined,
+                Topology = VkPrimitiveTopology.TriangleList,
+                CullMode = VkCullModeFlags.None,
+                DepthTest = false,
+                DepthWrite = false,
+                Samples = VkSampleCountFlags.Count1,
+            }.Build(context, "probe prefilter");
         }
     }
 
@@ -126,9 +187,16 @@ internal sealed unsafe class ProbePass : IDisposable
         {
             capturePosition = camera.Position;
 
-            var actorsAddress = modelPass.PrepareProbeActorStates(frameSlot, out var actorCount);
-            if (actorCount == 0)
-                return;
+            // The probe's actor list is a copy of every actor state (~13 MB for a big ship): build it only on frames
+            // that actually capture a face (the cube is idle for most of each blend window), not every frame.
+            var actorsAddress = 0ul;
+            var actorCount = 0u;
+            if (currentCube < 0 || needCubeCopy || completedFaces < 6)
+            {
+                actorsAddress = modelPass.PrepareProbeActorStates(frameSlot, out actorCount);
+                if (actorCount == 0)
+                    return;
+            }
 
             EnsureFaceMatrices(camera);
             var skinnedOffset = (Vector3)(camera.Position - capturePosition);
@@ -176,7 +244,14 @@ internal sealed unsafe class ProbePass : IDisposable
                     skinnedOffset, source, sharedData, thrusterEffects, staticIblSlot, staticIblMips);
                 nextFace = (nextFace + 1) % faces.Length;
                 completedFaces++;
-                GenerateMips(commands);
+                // The mip chain and the roughness prefilter cover the whole cube (all six faces, every mip): doing them
+                // after every face repeated that work six times per cycle for one changed face. Only the last face of
+                // the cycle regenerates them; earlier faces just hand the cube back to the sampler (higher mips of the
+                // incoming cube keep the previous cycle's filtered content until the cycle completes).
+                if (completedFaces == 6)
+                    GenerateMips(commands);
+                else
+                    ReleaseCubeToSampler(commands);
             }
 
             if (completedFaces == 6 && timeBlend >= 1f)
@@ -252,7 +327,7 @@ internal sealed unsafe class ProbePass : IDisposable
         };
 
         api.vkCmdBeginRendering(commands, &renderingInfo);
-        skybox.Record(commands, targets, allocation.Address);
+        skybox.Record(commands, targets, allocation.Address, probe: true);
         modelPass.RecordProbe(commands, targets, allocation.Address);
         modelPass.RecordProbeActors(commands, targets, probeCamera, camera, actors, lodding,
             allocation.Address);
@@ -461,11 +536,129 @@ internal sealed unsafe class ProbePass : IDisposable
             cubes[targetCube].Handle, VkImageLayout.TransferDstOptimal, 1, &region);
     }
 
+    private void ReleaseCubeToSampler(VkCommandBuffer commands)
+    {
+        TransitionCube(commands, targetCube, 0, MipLevels, 0, 6,
+            VkImageLayout.TransferDstOptimal, VkImageLayout.ShaderReadOnlyOptimal,
+            VkPipelineStageFlags2.Transfer, VkAccessFlags2.TransferWrite,
+            VkPipelineStageFlags2.AllCommands, VkAccessFlags2.ShaderSampledRead);
+        cubeLayouts[targetCube] = VkImageLayout.ShaderReadOnlyOptimal;
+    }
+
     private void GenerateMips(VkCommandBuffer commands)
     {
         var cube = cubes[targetCube];
         MipGenerator.Record(context.Device.Api, commands, cube,
             VkImageLayout.TransferDstOptimal, VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite);
+        cubeLayouts[targetCube] = VkImageLayout.ShaderReadOnlyOptimal;
+        if (prefilterSource != null)
+            Prefilter(commands);
+    }
+
+    private void ImageBarrier(VkCommandBuffer commands, GpuImage image, uint baseMip, uint mipCount,
+        VkImageLayout oldLayout, VkImageLayout newLayout, VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess,
+        VkPipelineStageFlags2 dstStage, VkAccessFlags2 dstAccess)
+    {
+        var barrier = new VkImageMemoryBarrier2
+        {
+            srcStageMask = srcStage,
+            srcAccessMask = srcAccess,
+            dstStageMask = dstStage,
+            dstAccessMask = dstAccess,
+            oldLayout = oldLayout,
+            newLayout = newLayout,
+            image = image.Handle,
+            subresourceRange = new VkImageSubresourceRange(VkImageAspectFlags.Color, baseMip, mipCount, 0, 6),
+            srcQueueFamilyIndex = uint.MaxValue,
+            dstQueueFamilyIndex = uint.MaxValue,
+        };
+        var info = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &barrier };
+        context.Device.Api.vkCmdPipelineBarrier2(commands, &info);
+    }
+
+    // The target cube holds the box-filtered chain (ShaderReadOnly): copy it to the prefilter source, then render
+    // every mip >= 1 of the target from it with the lobe of that mip's gloss.
+    private void Prefilter(VkCommandBuffer commands)
+    {
+        var api = context.Device.Api;
+        var cube = cubes[targetCube];
+        ImageBarrier(commands, cube, 0, MipLevels, VkImageLayout.ShaderReadOnlyOptimal, VkImageLayout.TransferSrcOptimal,
+            VkPipelineStageFlags2.AllCommands, VkAccessFlags2.TransferWrite | VkAccessFlags2.ShaderSampledRead,
+            VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferRead);
+        ImageBarrier(commands, prefilterSource, 0, MipLevels, VkImageLayout.Undefined, VkImageLayout.TransferDstOptimal,
+            VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead,
+            VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite);
+        for (var mip = 0u; mip < MipLevels; mip++)
+        {
+            var size = Math.Max(1u, Resolution >> (int)mip);
+            var region = new VkImageCopy
+            {
+                srcSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, mip, 0, 6),
+                dstSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Color, mip, 0, 6),
+                extent = new VkExtent3D(size, size, 1),
+            };
+            api.vkCmdCopyImage(commands, cube.Handle, VkImageLayout.TransferSrcOptimal, prefilterSource.Handle,
+                VkImageLayout.TransferDstOptimal, 1, &region);
+        }
+        ImageBarrier(commands, prefilterSource, 0, MipLevels, VkImageLayout.TransferDstOptimal,
+            VkImageLayout.ShaderReadOnlyOptimal, VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferWrite,
+            VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead);
+        ImageBarrier(commands, cube, 0, 1, VkImageLayout.TransferSrcOptimal, VkImageLayout.ShaderReadOnlyOptimal,
+            VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferRead,
+            VkPipelineStageFlags2.AllCommands, VkAccessFlags2.ShaderSampledRead);
+        ImageBarrier(commands, cube, 1, MipLevels - 1, VkImageLayout.TransferSrcOptimal,
+            VkImageLayout.ColorAttachmentOptimal, VkPipelineStageFlags2.Copy, VkAccessFlags2.TransferRead,
+            VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite);
+
+        api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics, prefilterPipeline);
+        context.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
+        var maxMip = MipLevels - 1;
+        for (var mip = 1u; mip < MipLevels; mip++)
+        {
+            var size = Math.Max(1u, Resolution >> (int)mip);
+            // Composite: mip = (1 - gloss) * maxMip -> this mip's gloss; stock Phong exponent of that gloss.
+            var gloss = Math.Clamp(1f - mip / (float)maxMip, 0f, 0.995f);
+            var root = -10f / MathF.Log2(gloss * 0.968f + 0.03f);
+            var push = new PrefilterPush
+            {
+                Source = prefilterSourceSlot,
+                Mip = mip,
+                SampleCount = 32,
+                SpecExp = root * root,
+                Resolution = Resolution,
+                SourceMips = MipLevels,
+            };
+            for (var face = 0u; face < 6; face++)
+            {
+                var attachment = new VkRenderingAttachmentInfo
+                {
+                    imageView = prefilterViews[targetCube, mip, face],
+                    imageLayout = VkImageLayout.ColorAttachmentOptimal,
+                    loadOp = VkAttachmentLoadOp.DontCare,
+                    storeOp = VkAttachmentStoreOp.Store,
+                };
+                var info = new VkRenderingInfo
+                {
+                    renderArea = new VkRect2D(0, 0, size, size),
+                    layerCount = 1,
+                    colorAttachmentCount = 1,
+                    pColorAttachments = &attachment,
+                };
+                api.vkCmdBeginRendering(commands, &info);
+                var viewport = new VkViewport(0, 0, size, size, 0, 1);
+                var scissor = new VkRect2D(0, 0, size, size);
+                api.vkCmdSetViewport(commands, 0, 1, &viewport);
+                api.vkCmdSetScissor(commands, 0, 1, &scissor);
+                push.Face = face;
+                api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0,
+                    (uint)sizeof(PrefilterPush), &push);
+                api.vkCmdDraw(commands, 3, 1, 0, 0);
+                api.vkCmdEndRendering(commands);
+            }
+        }
+        ImageBarrier(commands, cube, 1, MipLevels - 1, VkImageLayout.ColorAttachmentOptimal,
+            VkImageLayout.ShaderReadOnlyOptimal, VkPipelineStageFlags2.ColorAttachmentOutput,
+            VkAccessFlags2.ColorAttachmentWrite, VkPipelineStageFlags2.AllCommands, VkAccessFlags2.ShaderSampledRead);
         cubeLayouts[targetCube] = VkImageLayout.ShaderReadOnlyOptimal;
     }
 
@@ -497,6 +690,20 @@ internal sealed unsafe class ProbePass : IDisposable
 
     public void Dispose()
     {
+        if (prefilterViews != null)
+        {
+            var views = prefilterViews;
+            var pipeline = prefilterPipeline;
+            context.Release(() =>
+            {
+                foreach (var view in views)
+                    if (view.IsNotNull)
+                        context.Device.Api.vkDestroyImageView(view, null);
+                context.Device.Api.vkDestroyPipeline(pipeline, null);
+            });
+            prefilterSource?.Dispose();
+            context.Bindless.FreeCubeSlot(prefilterSourceSlot);
+        }
         foreach (var face in faces)
             face.Dispose();
         foreach (var cube in cubes)

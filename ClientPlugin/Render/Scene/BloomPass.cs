@@ -6,12 +6,14 @@ using Vortice.Vulkan;
 
 namespace ClientPlugin.Render.Scene;
 
-// Half-resolution HDR bloom: bright pass, separable blur, then the composite adds it. The scene color
+// Quarter-resolution HDR bloom (stock MyBloom size): bright pass, separable blur, then the composite adds it. The scene color
 // is already in ShaderReadOnlyOptimal when this runs (end of RecordScene).
 internal sealed unsafe class BloomPass : IDisposable
 {
     private const VkFormat Format = VkFormat.R16G16B16A16Sfloat;
-    private const float Threshold = 1.0f;
+    private const float Threshold = 1.0f; // blur passes (unused there)
+    private float threshold = 5f;
+    private uint exposureSlot;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PushConstants
@@ -22,6 +24,7 @@ internal sealed unsafe class BloomPass : IDisposable
         public float DirectionY;
         public uint OitAccum;
         public uint OitReveal;
+        public uint ExposureTexture;
     }
 
     private readonly GpuContext context;
@@ -56,8 +59,11 @@ internal sealed unsafe class BloomPass : IDisposable
 
     private void EnsureSize(VkExtent2D full)
     {
-        var width = Math.Max(1u, full.width / 2);
-        var height = Math.Max(1u, full.height / 2);
+        // Quarter resolution like stock MyBloom (half-res bright pass, 2x2 downscale, BloomSize-tap Gaussian at quarter
+        // res): the 9-tap kernel then spans ~16 full-res pixels like stock's BloomSize 4. The bright pass's four
+        // bilinear taps at +-1 full-res texel cover a quarter-res texel's 4x4 footprint exactly.
+        var width = Math.Max(1u, full.width / 4);
+        var height = Math.Max(1u, full.height / 4);
         if (a != null && extent.width == width && extent.height == height)
             return;
 
@@ -79,10 +85,13 @@ internal sealed unsafe class BloomPass : IDisposable
         layoutB = VkImageLayout.Undefined;
     }
 
+    // lumaThreshold: the world's BloomLumaThreshold (exposed luminance); exposureTexture: Post/Exposure result.
     public void Record(VkCommandBuffer commands, uint sceneTexture, uint oitAccum, uint oitReveal,
-        VkExtent2D fullExtent)
+        VkExtent2D fullExtent, float lumaThreshold, uint exposureTexture)
     {
         EnsureSize(fullExtent);
+        threshold = lumaThreshold;
+        exposureSlot = exposureTexture;
         Prefilter(commands, sceneTexture, oitAccum, oitReveal);
 
         var dx = 1f / extent.width;
@@ -117,9 +126,10 @@ internal sealed unsafe class BloomPass : IDisposable
         Bind(commands, prefilter, new PushConstants
         {
             Source = sceneTexture,
-            Threshold = Threshold,
+            Threshold = threshold,
             OitAccum = oitAccum,
             OitReveal = oitReveal,
+            ExposureTexture = exposureSlot,
             DirectionX = 0f,
             DirectionY = 0f,
         });

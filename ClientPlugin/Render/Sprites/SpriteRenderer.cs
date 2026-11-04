@@ -147,7 +147,8 @@ internal sealed unsafe class SpriteRenderer : IDisposable
         {
             var capacity = Math.Max(Math.Max(bytes, (buffer?.Size ?? 0) * 2), 256ul * 1024);
             buffer?.Dispose();
-            buffer = GpuBuffer.Create(context, capacity, VkBufferUsageFlags.StorageBuffer, hostVisible: true);
+            buffer = GpuBuffer.Create(context, capacity, VkBufferUsageFlags.StorageBuffer, hostVisible: true,
+                deviceLocalPreferred: true);
             instanceBuffers[frameSlot] = buffer;
             instanceOffset = 0;
         }
@@ -231,7 +232,7 @@ internal sealed unsafe class SpriteRenderer : IDisposable
             };
 
             VkPipeline result;
-            api.vkCreateGraphicsPipelines(VkPipelineCache.Null, 1, &createInfo, null, &result).CheckResult("vkCreateGraphicsPipelines (sprites)");
+            api.vkCreateGraphicsPipelines(context.Device.PipelineCache, 1, &createInfo, null, &result).CheckResult("vkCreateGraphicsPipelines (sprites)");
             return result;
         }
         finally

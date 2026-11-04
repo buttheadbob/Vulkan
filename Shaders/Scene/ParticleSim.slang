@@ -4,6 +4,8 @@
 // ping-ponged: this frame's simulation output is the next frame's input (the CPU swaps the
 // pointers), so only live particles are simulated.
 
+import Common.Bindless;
+import Common.Environment;
 import Common.Particles;
 
 struct PushConstants
@@ -103,7 +105,17 @@ void emitMain(uint3 id : SV_DispatchThreadID)
 
     float3 localPos = particleDirection * emitter.EmitterSize;
     float3 emitterPos = mul(localPos, emitter.RotationMatrix) + emitter.Position;
-    pa.Position = emitterPos;
+    // Stock Emit.hlsl motion interpolation: this frame's particles are spread evenly back along the emitter's
+    // movement (PositionDelta is non-zero only for "Motion interpolation" generations), so a fast emitter (firework
+    // trail, missile smoke) leaves a continuous trail instead of one clump per frame. The camera delta and motion
+    // inheritance pre-cancel what simulateMain applies to the new particles in this same frame.
+    // Beyond stock: a random sub-frame offset within each particle's slot (stock uses i / N), so at high frame rates,
+    // where a trail emits ~1 particle per frame, the particles still fill the segment instead of forming one clump
+    // per frame step.
+    float simFactor = ((float(id.x) + Rand(seed + 6u)) / float(max(emitter.NumParticlesToEmitThisFrame, 1))) *
+                      (1.0 - emitter.MotionInheritance);
+    pa.Position = emitterPos + state.cameraDelta - emitter.PositionDelta * emitter.MotionInheritance -
+                  emitter.PositionDelta * simFactor;
 
     pa.VelocityDir = normalize(mul(particleDirection, emitter.RotationMatrix));
     pa.VelocityLen = (emitter.Velocity + (Rand(seed + 5u) * 2.0 - 1.0) * emitter.VelocityVariance) *
@@ -226,4 +238,101 @@ void simulateMain(uint3 id : SV_DispatchThreadID)
         state.particles[particleIndex] = pa;
         Release(state, particleIndex);
     }
+}
+
+// Stock depth-buffer collision (GPUParticles/Simulation.hlsli Collide), as a separate pass after the opaque scene
+// (this frame's depth) over the simulated alive list, before the particles are drawn. A particle of a colliding
+// emitter that ends up behind the visible surface (within COLLISION_THICKNESS) reflects its velocity about the
+// surface normal, loses energy by Bounciness and replays its step along the reflected velocity. Normals come from
+// the depth buffer (stock reads the G-buffer). Freshly emitted particles (bit 31 clear) do not bounce until they
+// first leave a surface, like stock; CollisionCountToKill ends a particle's life.
+static const float COLLISION_THICKNESS = 2.0;
+static const uint MAX_PARTICLE_COLLISIONS = 10;
+
+float3 ParticleSurfacePosition(FrameConstants frame, float2 uv, float depth)
+{
+    float4 ndc = float4(uv * 2.0 - 1.0, depth, 1.0);
+    float4 p = float4(dot(ndc, frame.invViewProj0), dot(ndc, frame.invViewProj1),
+                      dot(ndc, frame.invViewProj2), dot(ndc, frame.invViewProj3));
+    return p.xyz / max(p.w, 1e-6);
+}
+
+[shader("compute")]
+[numthreads(256, 1, 1)]
+void collideMain(uint3 id : SV_DispatchThreadID)
+{
+    ParticleState state = *push.state;
+    if (state.nearPlane <= 0.0 || state.depthTexture == 0u)
+        return;
+    uint index = id.x;
+    if (index >= min(*state.aliveOutputCount, state.maxParticles))
+        return;
+    uint particleIndex = state.aliveOutput[index];
+    if (particleIndex >= state.maxParticles)
+        return;
+    Particle pa = state.particles[particleIndex];
+    uint emitterIndex = GetEmitterIndex(pa.Data);
+    if (pa.Age <= 0.0 || emitterIndex >= state.emitterCount)
+        return;
+    EmittersStructuredBuffer emitter = state.emitters[emitterIndex];
+    if ((emitter.Flags & EMITTERFLAG_COLLIDE) == 0 || (emitter.Flags & EMITTERFLAG_DONOTSIMULATE) != 0)
+        return;
+
+    float4 p = float4(pa.Position, 1.0);
+    float4 clip = float4(dot(p, state.viewProj0), dot(p, state.viewProj1), dot(p, state.viewProj2),
+                         dot(p, state.viewProj3));
+    bool colliding = false;
+    if (clip.w > 1e-3)
+    {
+        float2 ndc = clip.xy / clip.w;
+        if (all(abs(ndc) < 1.0))
+        {
+            float2 uv = ndc * 0.5 + 0.5;
+            float2 texel = 1.0 / max(state.resolution, float2(1.0, 1.0));
+            float depth = sampleTextureLevel(state.depthTexture, SamplerSlot.PointClamp, uv, 0.0).r;
+            if (depth > 0.0)
+            {
+                // Reverse-Z infinite projection: eye depth = near / depth; clip.w is the particle's eye depth.
+                float sceneEye = state.nearPlane / depth;
+                if (clip.w > sceneEye && clip.w < sceneEye + COLLISION_THICKNESS)
+                {
+                    colliding = true;
+                    if ((pa.Data & 0x80000000u) != 0u)
+                    {
+                        FrameConstants frame = *state.frameConstants;
+                        float3 center = ParticleSurfacePosition(frame, uv, depth);
+                        float2 uvX = uv + float2(texel.x, 0.0);
+                        float2 uvY = uv + float2(0.0, texel.y);
+                        float3 px = ParticleSurfacePosition(frame, uvX,
+                            sampleTextureLevel(state.depthTexture, SamplerSlot.PointClamp, uvX, 0.0).r);
+                        float3 py = ParticleSurfacePosition(frame, uvY,
+                            sampleTextureLevel(state.depthTexture, SamplerSlot.PointClamp, uvY, 0.0).r);
+                        float3 normal = cross(py - center, px - center);
+                        float normalLength = length(normal);
+                        if (normalLength > 1e-8)
+                        {
+                            normal /= normalLength;
+                            if (dot(normal, center) > 0.0) // face the camera (positions are camera-relative)
+                                normal = -normal;
+                            float3 velocity = pa.VelocityDir * pa.VelocityLen;
+                            float3 previous = pa.Position - velocity * state.deltaTime;
+                            pa.VelocityDir = reflect(pa.VelocityDir, normal);
+                            pa.VelocityLen *= emitter.Bounciness;
+                            pa.Position = previous + pa.VelocityDir * pa.VelocityLen * state.deltaTime;
+                            pa.Data += 0x10000u;
+                            uint count = GetCollisionCount(pa.Data);
+                            if (count >= MAX_PARTICLE_COLLISIONS)
+                                pa.VelocityLen = 0.0;
+                            if (emitter.CollisionCountToKill > 0u && (emitter.Flags & EMITTERFLAG_SLEEPSTATE) == 0u &&
+                                count >= emitter.CollisionCountToKill)
+                                pa.Age = min(pa.Age, 1e-4); // released by the next simulation step
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!colliding)
+        pa.Data |= 0x80000000u;
+    state.particles[particleIndex] = pa;
 }

@@ -14,6 +14,13 @@ internal sealed unsafe class VulkanSwapchain : IDisposable
 
     public VkSwapchainKHR Handle { get; private set; }
     public VkFormat Format { get; private set; }
+
+    // Set before Recreate: request HDR10 (BT.2020 PQ) when the surface offers it.
+    public bool PreferHdr { get; set; }
+
+    // The swapchain is HDR10 (A2B10G10R10/A2R10G10B10 with HDR10_ST2084): the renderer then draws into a linear
+    // display image and an output pass PQ-encodes it (Render/Scene/HdrOutputPass.cs).
+    public bool IsHdr { get; private set; }
     public VkExtent2D Extent { get; private set; }
     public VkImage[] Images { get; private set; } = [];
     public VkImageView[] Views { get; private set; } = [];
@@ -82,10 +89,13 @@ internal sealed unsafe class VulkanSwapchain : IDisposable
 
         Handle = swapchain;
         Format = format;
+        IsHdr = colorSpace == VkColorSpaceKHR.Hdr10St2084EXT;
         Extent = extent;
         CreateImageResources();
 
     }
+
+    private static bool formatsLogged;
 
     private (VkFormat, VkColorSpaceKHR) ChooseFormat()
     {
@@ -94,6 +104,27 @@ internal sealed unsafe class VulkanSwapchain : IDisposable
         var formats = new VkSurfaceFormatKHR[count];
         fixed (VkSurfaceFormatKHR* p = formats)
             instance.Api.vkGetPhysicalDeviceSurfaceFormatsKHR(device.PhysicalDevice, surface, &count, p).CheckResult("vkGetPhysicalDeviceSurfaceFormatsKHR");
+
+        if (!formatsLogged)
+        {
+            formatsLogged = true;
+            RenderLog.Info("Surface formats: " + string.Join(", ", formats.Select(f => $"{f.format}/{f.colorSpace}")) +
+                           $" (swapchain colorspace extension {VulkanInstance.SwapchainColorspace})");
+        }
+
+        if (PreferHdr && VulkanInstance.SwapchainColorspace)
+        {
+            foreach (var wanted in new[] { VkFormat.A2B10G10R10UnormPack32, VkFormat.A2R10G10B10UnormPack32 })
+            {
+                var hdr = formats.FirstOrDefault(f => f.format == wanted && f.colorSpace == VkColorSpaceKHR.Hdr10St2084EXT);
+                if (hdr.format == wanted)
+                {
+                    RenderLog.Info($"HDR output: {hdr.format} / {hdr.colorSpace}");
+                    return (hdr.format, hdr.colorSpace);
+                }
+            }
+            RenderLog.Warning("HDR output requested, but the surface offers no HDR10 format: SDR output");
+        }
 
         // sRGB: rendering and blending happen in linear space and are encoded on write, like the stock
         // renderer's sRGB backbuffer views. HDR output will add other formats later.

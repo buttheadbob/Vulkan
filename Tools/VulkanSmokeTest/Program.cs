@@ -28,6 +28,8 @@ internal static unsafe class Program
 
         var validation = Array.IndexOf(args, "--validation") >= 0;
         var shadowTest = Array.IndexOf(args, "--shadow") >= 0;
+        var foliageTest = Array.IndexOf(args, "--foliage") >= 0;
+        var computeIndex = Array.IndexOf(args, "--compute");
         var secondsIndex = Array.IndexOf(args, "--seconds");
         var seconds = secondsIndex >= 0 ? double.Parse(args[secondsIndex + 1]) : 3.0;
 
@@ -76,6 +78,10 @@ internal static unsafe class Program
 
             if (shadowTest)
                 return RunShadowPipelineTest(instance, device);
+            if (foliageTest)
+                return RunFoliagePipelineTest(instance, device);
+            if (computeIndex >= 0 && computeIndex + 2 < args.Length)
+                return RunComputeSpirvTest(instance, device, args[computeIndex + 1], args[computeIndex + 2]);
 
             var swapchain = new VulkanSwapchain(instance, device, surface);
             swapchain.Recreate(new Vector2I(1280, 720), vsync: true);
@@ -151,6 +157,80 @@ internal static unsafe class Program
         var pipeline = builder.Build(context, "shadow-smoke");
         device.Api.vkDestroyPipeline(pipeline, null);
         Console.WriteLine("OK: shadow depth-only pipeline created");
+        return 0;
+    }
+
+    // Creates the voxel grass pipelines (VoxelFoliage.cs): the generation compute and the strip draw.
+    private static int RunFoliagePipelineTest(VulkanInstance instance, VulkanDevice device)
+    {
+        using var context = new GpuContext(instance, device);
+        Console.WriteLine("Creating foliage compute pipeline...");
+        var api = device.Api;
+        var module = ShaderModule.Create(device, ShaderBytecode.FoliageGenerate.Code);
+        using (var names = new VkStringArray([ShaderBytecode.FoliageGenerate.GenerateMain]))
+        {
+            var createInfo = new VkComputePipelineCreateInfo
+            {
+                stage = new VkPipelineShaderStageCreateInfo
+                {
+                    stage = VkShaderStageFlags.Compute,
+                    module = module,
+                    pName = ((byte**)names)[0],
+                },
+                layout = context.Bindless.PipelineLayout,
+            };
+            VkPipeline compute;
+            api.vkCreateComputePipelines(VkPipelineCache.Null, 1, &createInfo, null, &compute)
+                .CheckResult("vkCreateComputePipelines (foliage)");
+            api.vkDestroyPipeline(compute, null);
+        }
+        api.vkDestroyShaderModule(module, null);
+        Console.WriteLine("OK: foliage compute pipeline created");
+
+        Console.WriteLine("Creating foliage graphics pipeline...");
+        var pipeline = new GraphicsPipelineBuilder
+        {
+            Code = ShaderBytecode.Foliage.Code.ToArray(),
+            VertexEntry = ShaderBytecode.Foliage.VertexMain,
+            FragmentEntry = ShaderBytecode.Foliage.FragmentMain,
+            ColorFormats = [VkFormat.R16G16B16A16Sfloat, VkFormat.R16G16B16A16Sfloat, VkFormat.R16G16B16A16Sfloat],
+            DepthFormat = VkFormat.D32Sfloat,
+            Topology = VkPrimitiveTopology.TriangleStrip,
+            DepthTest = true,
+            DepthWrite = true,
+            CullMode = VkCullModeFlags.None,
+        }.Build(context, "foliage-smoke");
+        api.vkDestroyPipeline(pipeline, null);
+        Console.WriteLine("OK: foliage graphics pipeline created");
+        return 0;
+    }
+
+    // --compute <file.spv> <entry>: creates a compute pipeline from a SPIR-V file (driver compiler bisecting).
+    private static int RunComputeSpirvTest(VulkanInstance instance, VulkanDevice device, string path, string entry)
+    {
+        using var context = new GpuContext(instance, device);
+        var bytes = System.IO.File.ReadAllBytes(path);
+        var words = new uint[bytes.Length / 4];
+        Buffer.BlockCopy(bytes, 0, words, 0, words.Length * 4);
+        var api = device.Api;
+        var module = ShaderModule.Create(device, words);
+        using var names = new VkStringArray([entry]);
+        var createInfo = new VkComputePipelineCreateInfo
+        {
+            stage = new VkPipelineShaderStageCreateInfo
+            {
+                stage = VkShaderStageFlags.Compute,
+                module = module,
+                pName = ((byte**)names)[0],
+            },
+            layout = context.Bindless.PipelineLayout,
+        };
+        Console.WriteLine($"Creating compute pipeline from {path}...");
+        VkPipeline compute;
+        api.vkCreateComputePipelines(VkPipelineCache.Null, 1, &createInfo, null, &compute).CheckResult("compute");
+        api.vkDestroyPipeline(compute, null);
+        api.vkDestroyShaderModule(module, null);
+        Console.WriteLine("OK: compute pipeline created");
         return 0;
     }
 

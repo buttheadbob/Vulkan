@@ -13,12 +13,17 @@ internal sealed unsafe class TransientAllocator : IDisposable
         public readonly byte* Pointer;
         public readonly ulong Address;
         public readonly ulong Size;
+        // The buffer and offset behind the allocation (vkCmdCopyBuffer source).
+        public readonly VkBuffer Buffer;
+        public readonly ulong Offset;
 
-        public Allocation(byte* pointer, ulong address, ulong size)
+        public Allocation(byte* pointer, ulong address, ulong size, VkBuffer buffer = default, ulong offset = 0)
         {
             Pointer = pointer;
             Address = address;
             Size = size;
+            Buffer = buffer;
+            Offset = offset;
         }
 
         public Span<T> AsSpan<T>(int count) where T : unmanaged => new(Pointer, count);
@@ -37,10 +42,14 @@ internal sealed unsafe class TransientAllocator : IDisposable
         this.context = context;
     }
 
+    // Increments with every BeginFrame: allocations from an older frame are no longer valid.
+    public long Frame { get; private set; }
+
     public void BeginFrame(int frameSlot)
     {
         slot = frameSlot;
         offset = 0;
+        Frame++;
     }
 
     // When the frame's buffer is full a larger one replaces it; the old one stays alive until the frame has
@@ -53,13 +62,15 @@ internal sealed unsafe class TransientAllocator : IDisposable
         {
             var capacity = Math.Max(Math.Max(size, (buffer?.Size ?? 0) * 2), InitialSize);
             buffer?.Dispose();
-            buffer = GpuBuffer.Create(context, capacity, VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.UniformBuffer, hostVisible: true);
+            buffer = GpuBuffer.Create(context, capacity, VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.UniformBuffer | VkBufferUsageFlags.TransferSrc,
+                hostVisible: true,
+                deviceLocalPreferred: true);
             buffers[slot] = buffer;
             aligned = 0;
         }
 
         offset = aligned + size;
-        return new Allocation(buffer.Mapped + aligned, buffer.DeviceAddress + aligned, size);
+        return new Allocation(buffer.Mapped + aligned, buffer.DeviceAddress + aligned, size, buffer.Handle, aligned);
     }
 
     public Allocation Allocate<T>(int count = 1) where T : unmanaged => Allocate((ulong)(sizeof(T) * count));

@@ -109,6 +109,7 @@ internal static class MwmLoader
             }
 
             data.Parts = ReadParts(tags, data, path);
+            data.Sections = ReadSections(tags, data.Parts);
             if (count == 0)
                 data.Bounds = default;
             else if (data.Bounds.Min == data.Bounds.Max)
@@ -127,6 +128,8 @@ internal static class MwmLoader
             importer.Clear();
         }
     }
+
+    private static int facingReports;
 
     private static List<MwmPartData> ReadParts(Dictionary<string, object> tags, MwmMeshData data, string modelPath)
     {
@@ -152,6 +155,13 @@ internal static class MwmLoader
                     GlassCCW = descriptor?.GlassCCW ?? "",
                 };
 
+                // Stock MyFacingEnum (vertical/full billboards, impostors) is not implemented yet; log which
+                // models need it.
+                if (descriptor != null && descriptor.Facing != VRageRender.Import.MyFacingEnum.None &&
+                    System.Threading.Interlocked.Increment(ref facingReports) <= 40)
+                    RenderLog.Info($"Model part with facing {descriptor.Facing}: {modelPath} material " +
+                                   $"{partData.MaterialName} technique {part.Technique} ({part.m_indices.Count} indices)");
+
                 foreach (var index in part.m_indices)
                     indices.Add((uint)index);
 
@@ -172,6 +182,33 @@ internal static class MwmLoader
 
         data.Indices = indices.ToArray();
         return parts;
+    }
+
+    // Stock MyMeshes.CreateSections: a section mesh's StartIndex is relative to the start of the part with the same
+    // material. A section that names a missing material drops all sections, like stock.
+    private static Dictionary<string, (int IndexStart, int IndexCount)[]> ReadSections(
+        Dictionary<string, object> tags, List<MwmPartData> parts)
+    {
+        if (!tags.TryGetValue("Sections", out var tag) || tag is not List<MyMeshSectionInfo> infos || infos.Count == 0)
+            return null;
+
+        var sections = new Dictionary<string, (int, int)[]>(infos.Count);
+        foreach (var info in infos)
+        {
+            if (string.IsNullOrEmpty(info.Name) || info.Meshes == null)
+                continue;
+            var ranges = new (int, int)[info.Meshes.Count];
+            for (var i = 0; i < ranges.Length; i++)
+            {
+                var mesh = info.Meshes[i];
+                var part = parts.Find(p => string.Equals(p.MaterialName, mesh.MaterialName, StringComparison.Ordinal));
+                if (part == null || mesh.StartIndex < 0)
+                    return null;
+                ranges[i] = (part.IndexStart + mesh.StartIndex, mesh.IndexCount);
+            }
+            sections[info.Name] = ranges;
+        }
+        return sections.Count != 0 ? sections : null;
     }
 
     // MyModel.LoadFromFile: LOD0 is the file itself, LOD1..N come from the LODs descriptors

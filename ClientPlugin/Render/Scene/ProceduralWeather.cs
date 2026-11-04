@@ -15,6 +15,7 @@ namespace ClientPlugin.Render.Scene;
 // the particle quad index buffer, inside the particle pass's rendering scope.
 internal sealed unsafe class ProceduralWeather : IDisposable
 {
+    private static readonly bool NoShaderWeather = Environment.GetEnvironmentVariable("VULKAN_NO_SHADER_WEATHER") == "1";
     public const int MaxDrops = 400000; // must not exceed the particle quad index buffer
     private const double CameraPeriod = 4096.0; // multiple of every layer box
 
@@ -133,7 +134,7 @@ internal sealed unsafe class ProceduralWeather : IDisposable
         ReplacedEffect = null;
         var weather = WeatherSnapshot.Current;
         if (weather.Kind == ProceduralWeatherKind.None || weather.Intensity <= 0.01f || frameConstants == 0 ||
-            Environment.GetEnvironmentVariable("VULKAN_NO_SHADER_WEATHER") == "1")
+            NoShaderWeather)
             return false;
 
         var gravity = (Vector3D)MyGravityProviderSystem.CalculateNaturalGravityInPoint(camera.Position);
@@ -258,7 +259,7 @@ internal sealed unsafe class ProceduralWeather : IDisposable
 
     private static Vector4 Row(CameraState camera, int row)
     {
-        var m = Matrix.Transpose(camera.ViewProjectionAt0);
+        var m = Matrix.Transpose(camera.JitteredViewProjectionAt0);
         return row switch
         {
             0 => new Vector4(m.M11, m.M12, m.M13, m.M14),

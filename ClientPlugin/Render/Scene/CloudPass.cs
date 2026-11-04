@@ -31,7 +31,7 @@ internal sealed class CloudPass : IDisposable
         public uint ColorTexture;
         public uint AlphaTexture;
         public float LayerScale;
-        public float Pad;
+        public uint DebugMode;
     }
 
     private sealed class CloudLayer
@@ -79,7 +79,7 @@ internal sealed class CloudPass : IDisposable
             Code = ShaderBytecode.Clouds.Code.ToArray(),
             VertexEntry = ShaderBytecode.Clouds.VertexMain,
             FragmentEntry = ShaderBytecode.Clouds.FragmentMain,
-            ColorFormats = [SceneTargets.ColorFormat, SceneTargets.GBufferFormat, SceneTargets.GBufferFormat],
+            ColorFormats = SceneTargets.MainColorFormats,
             DepthFormat = SceneTargets.DepthFormat,
             Topology = VkPrimitiveTopology.TriangleList,
             CullMode = VkCullModeFlags.None,
@@ -87,7 +87,7 @@ internal sealed class CloudPass : IDisposable
             DepthWrite = false,
             DepthCompare = VkCompareOp.GreaterOrEqual,
             Samples = samples,
-            BlendStates = [blend, noWrite, noWrite],
+            BlendStates = [blend, noWrite, noWrite, noWrite],
             VertexBindings =
             [
                 new VkVertexInputBindingDescription
@@ -114,6 +114,16 @@ internal sealed class CloudPass : IDisposable
     }
 
     public bool Enabled { get; set; } = true;
+
+    // Environment.Planet.CloudsIntensityMultiplier (MyRenderMessageUpdatePlanetSettings; stock default 40): stock
+    // multiplies the layer colour (rgb) by it. Without it the clouds were 40x too dim and barely visible.
+    public float IntensityMultiplier { get; set; } = 40f;
+
+    // Test aid: VULKAN_DEBUG_CLOUDS=1 logs every layer's state every 5 s.
+    private static readonly bool DebugClouds = Environment.GetEnvironmentVariable("VULKAN_DEBUG_CLOUDS") is "1" or "2";
+    // VULKAN_DEBUG_CLOUDS=2: layers drawn solid red with 4x alpha (coverage check).
+    private static readonly uint DebugMode = Environment.GetEnvironmentVariable("VULKAN_DEBUG_CLOUDS") == "2" ? 1u : 0u;
+    private long lastDebugLog;
 
     public void Create(MyRenderMessageCreateRenderEntityClouds message)
     {
@@ -177,9 +187,24 @@ internal sealed class CloudPass : IDisposable
 
         var now = Stopwatch.GetTimestamp();
         var frequency = (float)Stopwatch.Frequency;
+        var debug = DebugClouds && Environment.TickCount64 - lastDebugLog > 5000;
+        if (debug)
+        {
+            lastDebugLog = Environment.TickCount64;
+            RenderLog.Info($"Clouds: {layers.Count} layer(s)");
+        }
 
         foreach (var layer in layers.Values)
         {
+            if (debug)
+            {
+                var st = layer.Settings;
+                RenderLog.Info($"Cloud layer {st.ID}: model {st.Model}, texture {(st.Textures is { Count: > 0 } t ? t[0] : "-")}, " +
+                               $"color {st.Color}, altitude {st.Altitude:F0}, minScaled {st.MinScaledAltitude:F0}, " +
+                               $"hill {st.MaxPlanetHillRadius:F0}, fade {st.FadeOutRelativeAltitudeStart}..{st.FadeOutRelativeAltitudeEnd}, " +
+                               $"distance {(st.CenterPoint - camera.Position).Length():F0}, scaling {st.ScalingEnabled}, " +
+                               $"color tex {layer.Color?.Status}, alpha tex {layer.Alpha?.Status}");
+            }
             var settings = layer.Settings;
             var model = models.Get(settings.Model);
             var lod = model?.Lods is { Length: > 0 } lods ? lods[0] : null;
@@ -229,6 +254,10 @@ internal sealed class CloudPass : IDisposable
             }
 
             var color = settings.Color;
+            var intensity = IntensityMultiplier > 0f ? IntensityMultiplier : 40f;
+            color.X *= intensity;
+            color.Y *= intensity;
+            color.Z *= intensity;
             color.W *= (float)fade;
             if (color.W <= 0f)
                 continue;
@@ -268,6 +297,7 @@ internal sealed class CloudPass : IDisposable
                 ColorTexture = colorEntry.Slot,
                 AlphaTexture = alphaEntry.Slot,
                 LayerScale = (float)altitude,
+                DebugMode = DebugMode,
             };
 
             api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,

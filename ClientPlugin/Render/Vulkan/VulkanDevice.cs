@@ -24,9 +24,23 @@ internal sealed unsafe class VulkanDevice : IDisposable
     public uint TransferQueueFamily { get; private set; }
     public VkQueue TransferQueue { get; private set; }
     public bool DeviceFaultEnabled { get; private set; }
+    // Hardware ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query), enabled when the GPU supports it
+    // (Phase 6). VULKAN_NO_RT=1 leaves it off.
+    public bool RayTracing { get; private set; }
 
     // Serializes queue submission and presentation, VkQueue access must be externally synchronized
     public readonly object QueueLock = new();
+
+    // Shared by every pipeline creation; VkPipelineCache.Null until CreatePipelineCache.
+    public PipelineCache Pipelines { get; private set; }
+    public VkPipelineCache PipelineCache => Pipelines?.Handle ?? VkPipelineCache.Null;
+
+    // path null = in-memory only (tools); otherwise loaded from and saved to that file.
+    public void CreatePipelineCache(string path)
+    {
+        Pipelines?.Dispose();
+        Pipelines = new PipelineCache(this, path);
+    }
 
     public static VulkanDevice Create(VulkanInstance instance, VkSurfaceKHR surface, MyAdapterInfo? preferredAdapter)
     {
@@ -54,11 +68,35 @@ internal sealed unsafe class VulkanDevice : IDisposable
             deviceFaultVendorBinary = false,
         };
 
-        var features13 = new VkPhysicalDeviceVulkan13Features
+        // Ray tracing: acceleration structures + inline ray queries from any shader stage (no RT pipelines needed).
+        var rayTracing = selected.RayQuery && Environment.GetEnvironmentVariable("VULKAN_NO_RT") != "1" &&
+                         SupportsRayQueryFeatures(instance, physicalDevice);
+        var rayQueryFeatures = new VkPhysicalDeviceRayQueryFeaturesKHR
         {
             pNext = faultEnabled ? &faultFeatures : null,
+            rayQuery = true,
+        };
+        var accelerationFeatures = new VkPhysicalDeviceAccelerationStructureFeaturesKHR
+        {
+            pNext = &rayQueryFeatures,
+            accelerationStructure = true,
+        };
+        if (rayTracing)
+        {
+            extensions.Add(VkNames.ToString(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME));
+            extensions.Add(VkNames.ToString(VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME));
+            extensions.Add(VkNames.ToString(VK_KHR_RAY_QUERY_EXTENSION_NAME));
+        }
+        RenderLog.Info(rayTracing
+            ? "Ray tracing: enabled (acceleration structures + ray query)"
+            : $"Ray tracing: off ({(selected.RayQuery ? "VULKAN_NO_RT or missing features" : "not supported by the GPU")})");
+
+        var features13 = new VkPhysicalDeviceVulkan13Features
+        {
+            pNext = rayTracing ? &accelerationFeatures : faultEnabled ? &faultFeatures : null,
             dynamicRendering = true,
             synchronization2 = true,
+            shaderDemoteToHelperInvocation = true,
         };
         var features12 = new VkPhysicalDeviceVulkan12Features
         {
@@ -72,6 +110,8 @@ internal sealed unsafe class VulkanDevice : IDisposable
             descriptorBindingVariableDescriptorCount = true,
             shaderSampledImageArrayNonUniformIndexing = true,
             descriptorBindingSampledImageUpdateAfterBind = true,
+            descriptorBindingUpdateUnusedWhilePending = true,
+            scalarBlockLayout = true,
         };
         var features11 = new VkPhysicalDeviceVulkan11Features
         {
@@ -81,6 +121,8 @@ internal sealed unsafe class VulkanDevice : IDisposable
         var features2 = new VkPhysicalDeviceFeatures2 { pNext = &features11 };
         features2.features.textureCompressionBC = true;
         features2.features.samplerAnisotropy = true;
+        features2.features.shaderInt64 = true;
+        features2.features.independentBlend = true;
         // Optional: per-cascade shadow lists carry the draw-data index in firstInstance.
         features2.features.drawIndirectFirstInstance = selected.DrawIndirectFirstInstance;
 
@@ -136,8 +178,18 @@ internal sealed unsafe class VulkanDevice : IDisposable
                 TransferQueueFamily = transferFamily ?? queueFamily,
                 TransferQueue = transferQueue,
                 DeviceFaultEnabled = faultEnabled,
+                RayTracing = rayTracing,
             };
         }
+    }
+
+    private static bool SupportsRayQueryFeatures(VulkanInstance instance, VkPhysicalDevice device)
+    {
+        var rayQuery = new VkPhysicalDeviceRayQueryFeaturesKHR();
+        var acceleration = new VkPhysicalDeviceAccelerationStructureFeaturesKHR { pNext = &rayQuery };
+        var features2 = new VkPhysicalDeviceFeatures2 { pNext = &acceleration };
+        instance.Api.vkGetPhysicalDeviceFeatures2(device, &features2);
+        return acceleration.accelerationStructure && rayQuery.rayQuery;
     }
 
     // Prefers a queue family that only does transfers (a real copy engine). Falls back to any
@@ -304,6 +356,8 @@ internal sealed unsafe class VulkanDevice : IDisposable
             return;
 
         WaitIdle();
+        Pipelines?.Dispose();
+        Pipelines = null;
         Api.vkDestroyDevice(null);
         Handle = VkDevice.Null;
     }

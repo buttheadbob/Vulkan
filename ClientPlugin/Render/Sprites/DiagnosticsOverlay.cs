@@ -31,12 +31,19 @@ internal struct DiagnosticsStats
     public uint GenericInstancesDrawn;
     public int GenericInstancesCulled;
     public float GrassDrawDistance;
+    public int GrassCells;
+    public long GrassBytes;
     public int VoxelActors;
     public int VoxelCells;
     public int VoxelDrawnParts;
     public int VoxelPeakParts;
     public int VoxelCapHits;
     public ulong VoxelBytes;
+    public uint ProbeTriangles;
+    public uint ProbeParts;
+    public double GpuFrameMs;
+    public uint TlasInstances;
+    public string AdaptiveSummary;
 }
 
 internal sealed class DiagnosticsOverlay
@@ -46,7 +53,7 @@ internal sealed class DiagnosticsOverlay
     private const float X = 10f;
     private const float Y = 10f;
     private const float Width = 620f;
-    private const float Height = 300f;
+    private const float Height = 345f;
     private const float GraphHeight = 42f;
     private const float TextScale = 0.62f;
 
@@ -97,13 +104,15 @@ internal sealed class DiagnosticsOverlay
             ("visible", 230f), ($"{N(stats.GpuVisible, 5)}", 300f),
             ("direct tris", 400f), ($"{N(stats.DirectTriangles, 7)}", 500f));
         DrawCells(font, addText, ref line,
+            ("Probe face", 8f), ($"{N(stats.ProbeTriangles, 9)} tris", 110f), ($"{N(stats.ProbeParts, 6)} parts", 290f));
+        DrawCells(font, addText, ref line,
             ("Trees", 8f), ($"{N((uint)stats.GenericBuffers, 4)} bufs", 90f),
             ($"{N((uint)stats.GenericInstances, 6)} inst", 220f),
             ($"drawn {N(stats.GenericInstancesDrawn, 6)}", 380f),
             ($"cull {N((uint)stats.GenericInstancesCulled, 6)}", 510f));
         DrawCells(font, addText, ref line,
-            ("Grass", 8f), ($"{N(0, 6)} inst", 90f),
-            ($"drawn {N(0, 6)}", 220f),
+            ("Grass", 8f), ($"{N((uint)stats.GrassCells, 6)} cells", 90f),
+            ($"mem {FormatBytes((ulong)stats.GrassBytes)}", 220f),
             ($"dist {F(stats.GrassDrawDistance, 5, 0)} m", 380f));
         DrawCells(font, addText, ref line,
             ("Voxels", 8f), ($"{N((uint)stats.VoxelActors, 2)} act", 90f),
@@ -111,6 +120,11 @@ internal sealed class DiagnosticsOverlay
             ($"{N((uint)stats.VoxelDrawnParts, 5)} draws", 310f),
             ($"peak {N((uint)stats.VoxelPeakParts, 5)}", 440f),
             ($"cap {N((uint)stats.VoxelCapHits, 2)}", 550f));
+        DrawCells(font, addText, ref line,
+            ("GPU time", 8f), ($"{F(stats.GpuFrameMs, 5, 1)} ms", 100f),
+            ("RT inst", 250f), ($"{N(stats.TlasInstances, 7)}", 330f));
+        if (!string.IsNullOrEmpty(stats.AdaptiveSummary))
+            DrawCells(font, addText, ref line, ("RT lowered: " + stats.AdaptiveSummary, 8f));
         DrawCells(font, addText, ref line,
             ("Voxel mem", 8f), (FormatBytes(stats.VoxelBytes), 110f));
         DrawCells(font, addText, ref line,

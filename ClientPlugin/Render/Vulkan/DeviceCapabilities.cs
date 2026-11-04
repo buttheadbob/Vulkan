@@ -26,6 +26,11 @@ internal sealed class DeviceCapabilities
     public bool ShaderDrawParameters;
     public bool TextureCompressionBC;
     public bool SamplerAnisotropy;
+    public bool ShaderInt64;          // 64-bit buffer addresses in shaders
+    public bool IndependentBlend;     // OIT accumulation/revealage blend states
+    public bool UpdateUnusedWhilePending; // bindless slots written while other frames are in flight
+    public bool ScalarBlockLayout;    // all shaders are compiled with -fvk-use-scalar-layout
+    public bool DemoteToHelperInvocation; // Slang lowers discard/clip to demote
     public bool Swapchain;
 
     // Optional
@@ -45,6 +50,11 @@ internal sealed class DeviceCapabilities
             : !ShaderDrawParameters ? "shaderDrawParameters"
             : !TextureCompressionBC ? "textureCompressionBC"
             : !SamplerAnisotropy ? "samplerAnisotropy"
+            : !ShaderInt64 ? "shaderInt64"
+            : !IndependentBlend ? "independentBlend"
+            : !UpdateUnusedWhilePending ? "descriptorBindingUpdateUnusedWhilePending"
+            : !ScalarBlockLayout ? "scalarBlockLayout"
+            : !DemoteToHelperInvocation ? "shaderDemoteToHelperInvocation"
             : !Swapchain ? "VK_KHR_swapchain"
             : null;
         return missing == null;

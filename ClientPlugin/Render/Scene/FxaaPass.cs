@@ -18,7 +18,16 @@ internal sealed unsafe class FxaaPass : IDisposable
         public uint LinearOutput;
         public uint Enabled;
         public uint Quality;
+        public float Sharpness;
+        public float ChromaticFactor;
+        public float VignetteStart;
+        public float VignetteLength;
     }
+
+    // Stock chromatic aberration / vignette for this frame (world postprocess values; 0 = off).
+    public float ChromaticFactor { get; set; }
+    public float VignetteStart { get; set; }
+    public float VignetteLength { get; set; } = 1f;
 
     private readonly GpuContext context;
     private readonly VkPipeline pipeline;
@@ -35,7 +44,8 @@ internal sealed unsafe class FxaaPass : IDisposable
         }.Build(context, "fxaa");
     }
 
-    public void Record(VkCommandBuffer commands, uint source, VkExtent2D extent, bool enabled, bool linearOutput, int quality)
+    public void Record(VkCommandBuffer commands, uint source, VkExtent2D extent, bool enabled, bool linearOutput, int quality,
+        float sharpness = 0f)
     {
         var api = context.Device.Api;
         api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics, pipeline);
@@ -54,6 +64,10 @@ internal sealed unsafe class FxaaPass : IDisposable
             LinearOutput = linearOutput ? 1u : 0u,
             Enabled = enabled ? 1u : 0u,
             Quality = (uint)Math.Clamp(quality, 0, 3),
+            Sharpness = Math.Clamp(sharpness, 0f, 1f),
+            ChromaticFactor = ChromaticFactor,
+            VignetteStart = VignetteStart,
+            VignetteLength = VignetteLength,
         };
         api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0, (uint)sizeof(PushConstants), &push);
         api.vkCmdDraw(commands, 3, 1, 0, 0);

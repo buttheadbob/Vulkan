@@ -68,7 +68,7 @@ internal sealed unsafe class FrameCapture : IDisposable
     {
         extent = frameLoop.BackbufferExtent;
         format = backbufferFormat;
-        var size = (ulong)extent.width * extent.height * 4;
+        var size = (ulong)extent.width * extent.height * (ulong)HdrReadback.BytesPerPixel(format);
         readback = GpuBuffer.Create(context, size, VkBufferUsageFlags.TransferDst, hostVisible: true);
 
         Capturing?.Invoke(index, count);
@@ -109,7 +109,15 @@ internal sealed unsafe class FrameCapture : IDisposable
             using var stream = File.Create(file);
             var size = new Vector2I((int)extent.width, (int)extent.height);
             var pitch = (int)extent.width * 4;
-            if (format is VkFormat.B8G8R8A8Srgb or VkFormat.B8G8R8A8Unorm)
+            if (HdrReadback.BytesPerPixel(format) == 8)
+            {
+                // HDR display image: converted to 8-bit sRGB (paper white = 255).
+                var pixels = new byte[size.X * size.Y * 4];
+                HdrReadback.ToSrgb8(readback.Mapped, pixels, size.X * size.Y);
+                fixed (byte* converted = pixels)
+                    MyImage.Save<Rgba32>(stream, MyImage.FileFormat.Png, (IntPtr)converted, pitch, size, 4);
+            }
+            else if (format is VkFormat.B8G8R8A8Srgb or VkFormat.B8G8R8A8Unorm)
                 MyImage.Save<Bgra32>(stream, MyImage.FileFormat.Png, (IntPtr)readback.Mapped, pitch, size, 4);
             else
                 MyImage.Save<Rgba32>(stream, MyImage.FileFormat.Png, (IntPtr)readback.Mapped, pitch, size, 4);

@@ -57,16 +57,30 @@ internal struct GpuSceneActor
     public uint LodCount;
     public uint ForcedLod;       // skinned actors use the LOD the skinning pass produced
     public float MaxViewDistance;
+    // Previous frame's absolute world rows (TAA motion vectors); ModelPass keeps them equal to World0..2 for
+    // actors that did not move this frame.
+    public Vector4 PrevWorld0;
+    public Vector4 PrevWorld1;
+    public Vector4 PrevWorld2;
+    // Per-block occlusion (see Culling.slang SceneActor): job + 1, index offset, indices per phase list.
+    public uint CubeJob;
+    public uint CubeIndexOffset;
+    public uint CubeIndexTotal;
+    public uint TransparentRange; // GPU transparent parts: LOD range base + 1 (ModelTransparentGpu), 0 = none
 
     public const uint NoBackFaceCulling = 1u << 0;
     public const uint DrawOutsideViewDistance = 1u << 1;
     public const uint Visible = 1u << 2;
     public const uint Skinned = 1u << 3;
     public const uint GenericInstances = 1u << 4;
+    // Moved recently: drawn into the per-frame dynamic shadow layer instead of the cached static one.
+    public const uint Dynamic = 1u << 5;
+    // Environment vegetation (trees/bushes): the reflection probe and the sky-occlusion map skip these records.
+    public const uint Environment = 1u << 6;
 }
 
 [StructLayout(LayoutKind.Sequential)]
-internal struct CullParams
+internal unsafe struct CullParams
 {
     public float LodCoefficient;
     public float ObjectDistanceAdd;
@@ -99,9 +113,49 @@ internal struct CullParams
     public uint LightCount;
     public uint LightPad;
     public ulong CascadeLists; // per-cascade shadow command lists (0: shadows use the cascade mask only)
+    // Cascades whose static shadow layer is re-rendered this frame (bit per cascade). Static casters are only
+    // listed for those; dynamic casters (moving, skinned, environment instances) are listed for every cascade.
+    public uint StaticCascadeMask;
+    public uint CascadePad;
+    // Two-phase occlusion culling (see Culling.slang): phase, pyramid mip count, per-actor visibility bits,
+    // depth pyramid buffer and per-mip (offset, width, height, 0).
+    public uint OcclusionPhase;
+    public uint HizMipCount;
+    public ulong Visibility;
+    public ulong Hiz;
+    public fixed uint HizMips[64];
+    // Per-block occlusion (CubeCull): compacted instance indices and per-job counts; 0 = off.
+    public ulong CubeIndices;
+    public ulong CubeCounts;
+    // Per-tree occlusion (InstanceCull.slang): the same lists for tree sectors; 0 = off.
+    public ulong TreeIndices;
+    public ulong TreeCounts;
+    // Stock per-cascade LOD shifts (MyNewLoddingSettings.CascadeDepths, MyPreparePass) for the far cascades 2/3:
+    // lod = min(max(MinLod, mainLod + (visible ? LodShiftVisible : LodShift)), last). Near cascades keep LOD0.
+    public uint ShadowLodShiftVisible2;
+    public uint ShadowLodShiftVisible3;
+    public uint ShadowLodShift2;
+    public uint ShadowLodShift3;
+    public uint ShadowMinLod2;
+    public uint ShadowMinLod3;
+    // LodUpdate 3 (per-pass stock lodding, e.g. the probe's MyNewLoddingSettings.Forward):
+    // lod = min(max(PassMinLod, mainLod + PassLodShift), last).
+    public uint PassLodShift;
+    public uint PassMinLod;
+    // GPU-driven transparent parts (ModelTransparentGpu.cs); 0 = off (probe/shadow dispatches).
+    public ulong TransparentParts;
+    public ulong TransparentRanges;
+    public ulong TransparentBucketCull;
+    public ulong TransparentBucketNoCull;
+    public uint TransparentCapacity;
+    public uint SkipEnvironment; // probe / sky-occlusion dispatches: skip records flagged Environment
+    public float ProbeMinAngular; // reflection-probe faces: skip actors whose bounding sphere subtends less than this (radians); 0 = off
+    public uint ProbePad0;
+    public uint ProbePad1;
+    public uint ProbePad2;
 }
 
-// Must match Shaders/Scene/Culling.slang and Scene/Model.slang (184 bytes)
+// Must match Shaders/Scene/Culling.slang and Scene/Model.slang (240 bytes)
 [StructLayout(LayoutKind.Sequential)]
 internal struct GpuDrawData
 {
@@ -122,6 +176,10 @@ internal struct GpuDrawData
     public uint InstanceCount;
     public uint Pad2;
     public uint Pad3;
+    public Vector4 PrevWorld0;
+    public Vector4 PrevWorld1;
+    public Vector4 PrevWorld2;
+    public ulong InstanceIndices;
 }
 
 // Must match Shaders/Scene/Culling.slang
@@ -146,7 +204,7 @@ internal struct CullPushConstants
 internal sealed unsafe class GpuSceneDraws : IDisposable
 {
     public const int CommandOffset = 64;
-    public const int DrawStride = 184;
+    public const int DrawStride = 240;
     // VkDrawIndexedIndirectCommand: buckets are drawn indexed from the shared model index pool.
     public const int CommandStride = 20;
 
@@ -157,8 +215,11 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
     private const int InitialCapacity = 8192;
 
     private readonly GpuContext context;
-    private readonly GpuBuffer[,] bucketBuffers = new GpuBuffer[FrameLoop.FramesInFlight, 6];
+    private readonly GpuBuffer[,] bucketBuffers = new GpuBuffer[FrameLoop.FramesInFlight, 8];
     private readonly GpuBuffer[] diagnosticsBuffers = new GpuBuffer[FrameLoop.FramesInFlight];
+    // Separate counters for the occlusion phase-2 and probe dispatches (the main buffer used to sum all three).
+    private readonly GpuBuffer[] occlusionDiagnosticsBuffers = new GpuBuffer[FrameLoop.FramesInFlight];
+    private readonly GpuBuffer[] probeDiagnosticsBuffers = new GpuBuffer[FrameLoop.FramesInFlight];
     // Per-cascade shadow lists: [8 counters, 64 B][8 regions x capacity x 20 B]; region = kind * 4 + cascade
     // (kind 0: back-face culled, 1: no culling). firstInstance carries the shadow draw-data index.
     private readonly GpuBuffer[] cascadeListBuffers = new GpuBuffer[FrameLoop.FramesInFlight];
@@ -168,6 +229,64 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
     private int slot;
 
     public GpuDiagnosticsCounters Counters { get; private set; }
+    public GpuDiagnosticsCounters OcclusionCounters { get; private set; }
+    public GpuDiagnosticsCounters ProbeCounters { get; private set; }
+
+    // GPU-driven transparent parts (ModelTransparentGpu.cs): the part records and per-actor LOD ranges of this frame
+    // (set by ModelPass before Begin) and four buckets per frame slot: [phase 1 | phase 2] x [culled | two-sided],
+    // laid out like the opaque buckets (counter, commands, then TransparentDraw records).
+    public const int TransparentDrawStride = 96;
+    public ulong TransparentParts { get; set; }
+    public ulong TransparentRanges { get; set; }
+    public int TransparentPartCount { get; set; }
+    private readonly GpuBuffer[,] transparentBuckets = new GpuBuffer[FrameLoop.FramesInFlight, 4];
+    private readonly int[] transparentCapacities = new int[FrameLoop.FramesInFlight];
+    private bool transparentActive;
+
+    public bool TransparentActive => transparentActive;
+
+    public VkBuffer TransparentBucketBuffer(int bucket) => transparentBuckets[slot, bucket].Handle;
+
+    public ulong TransparentDrawsAddress(int bucket) => transparentBuckets[slot, bucket].DeviceAddress +
+        (ulong)(CommandOffset + transparentCapacities[slot] * CommandStride);
+
+    public uint TransparentCapacity => (uint)transparentCapacities[slot];
+
+    private void BeginTransparent()
+    {
+        transparentActive = TransparentParts != 0 && TransparentPartCount > 0;
+        if (!transparentActive)
+            return;
+        var needed = TransparentPartCount;
+        if (transparentCapacities[slot] < needed || transparentBuckets[slot, 0] == null)
+        {
+            var capacity = Math.Max(Math.Max(needed, 1024), transparentCapacities[slot] * 2);
+            var size = (ulong)(CommandOffset + capacity * CommandStride + capacity * TransparentDrawStride);
+            for (var bucket = 0; bucket < 4; bucket++)
+            {
+                transparentBuckets[slot, bucket]?.Dispose();
+                transparentBuckets[slot, bucket] = GpuBuffer.Create(context, size,
+                    VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.IndirectBuffer, hostVisible: true);
+                transparentBuckets[slot, bucket].DebugName = $"transparent bucket {bucket}";
+            }
+            transparentCapacities[slot] = capacity;
+        }
+        for (var bucket = 0; bucket < 4; bucket++)
+            *(uint*)transparentBuckets[slot, bucket].Mapped = 0;
+    }
+
+    // Fills the transparent fields of a forward dispatch (phase 0/1: buckets 0/1, phase 2: buckets 2/3).
+    private void SetTransparent(ref CullParams parameters, int phase)
+    {
+        if (!transparentActive)
+            return;
+        var first = phase == 2 ? 2 : 0;
+        parameters.TransparentParts = TransparentParts;
+        parameters.TransparentRanges = TransparentRanges;
+        parameters.TransparentBucketCull = transparentBuckets[slot, first].DeviceAddress;
+        parameters.TransparentBucketNoCull = transparentBuckets[slot, first + 1].DeviceAddress;
+        parameters.TransparentCapacity = (uint)transparentCapacities[slot];
+    }
 
     public GpuSceneDraws(GpuContext context)
     {
@@ -175,8 +294,14 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         pipeline = BuildPipeline(context);
         cascadeListsSupported = context.Device.Caps.DrawIndirectFirstInstance;
         for (var i = 0; i < diagnosticsBuffers.Length; i++)
+        {
             diagnosticsBuffers[i] = GpuBuffer.Create(context, (ulong)sizeof(GpuDiagnosticsCounters),
                 VkBufferUsageFlags.StorageBuffer, hostVisible: true);
+            occlusionDiagnosticsBuffers[i] = GpuBuffer.Create(context, (ulong)sizeof(GpuDiagnosticsCounters),
+                VkBufferUsageFlags.StorageBuffer, hostVisible: true);
+            probeDiagnosticsBuffers[i] = GpuBuffer.Create(context, (ulong)sizeof(GpuDiagnosticsCounters),
+                VkBufferUsageFlags.StorageBuffer, hostVisible: true);
+        }
     }
 
     private static VkPipeline BuildPipeline(GpuContext context)
@@ -199,7 +324,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             };
 
             VkPipeline created;
-            api.vkCreateComputePipelines(VkPipelineCache.Null, 1, &createInfo, null, &created)
+            api.vkCreateComputePipelines(context.Device.PipelineCache, 1, &createInfo, null, &created)
                 .CheckResult("vkCreateComputePipelines (culling)");
             return created;
         }
@@ -213,7 +338,12 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
     {
         slot = frameSlot;
         // The fence for this slot was waited on, so the previous use's counters are complete.
+        peakDemand[slot] = MeasureDemand(frameSlot);
         Counters = *(GpuDiagnosticsCounters*)diagnosticsBuffers[slot].Mapped;
+        OcclusionCounters = *(GpuDiagnosticsCounters*)occlusionDiagnosticsBuffers[slot].Mapped;
+        ProbeCounters = *(GpuDiagnosticsCounters*)probeDiagnosticsBuffers[slot].Mapped;
+        *(GpuDiagnosticsCounters*)occlusionDiagnosticsBuffers[slot].Mapped = default;
+        *(GpuDiagnosticsCounters*)probeDiagnosticsBuffers[slot].Mapped = default;
         var counters = (GpuDiagnosticsCounters*)diagnosticsBuffers[slot].Mapped;
         *counters = default;
         counters->FirstInvalidPart = uint.MaxValue;
@@ -221,11 +351,19 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         counters->FirstInvalidDrawPart = uint.MaxValue;
         counters->FirstInvalidDrawKind = uint.MaxValue;
         EnsureCapacity(maxDraws);
-        for (var bucket = 0; bucket < 4; bucket++)
+        for (var bucket = 0; bucket < 8; bucket++)
+        {
+            if (bucket is 4 or 5)
+                continue; // probe buckets are reset on the GPU
             *(uint*)bucketBuffers[slot, bucket].Mapped = 0;
+        }
         if (cascadeListBuffers[slot] != null)
-            new Span<uint>((void*)cascadeListBuffers[slot].Mapped, 8).Clear();
+            new Span<uint>((void*)cascadeListBuffers[slot].Mapped, CascadeListRegions).Clear();
+        BeginTransparent();
     }
+
+    // Regions are kind * 4 + cascade; kind = back-face culled (0) / no culling (1), +2 for dynamic casters.
+    public const int CascadeListRegions = 16;
 
     public bool CascadeListsEnabled => cascadeListsSupported && cascadeListBuffers[slot] != null;
 
@@ -267,38 +405,87 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             api.vkCmdFillBuffer(commands, bucketBuffers[slot, bucket].Handle, 0, sizeof(uint), 0);
     }
 
+    // The largest number of draws any bucket / cascade list was asked for during this slot's previous use (the GPU keeps
+    // counting past the capacity, so an overflow shows as demand above it). Read before the counters are reset.
+    private readonly int[] peakDemand = new int[FrameLoop.FramesInFlight];
+    private readonly int[] shrinkFrames = new int[FrameLoop.FramesInFlight];
+
+    private int MeasureDemand(int frameSlot)
+    {
+        var demand = 0u;
+        for (var bucket = 0; bucket < 8; bucket++)
+        {
+            var buffer = bucketBuffers[frameSlot, bucket];
+            if (buffer != null)
+                demand = Math.Max(demand, *(uint*)buffer.Mapped);
+        }
+        var lists = cascadeListBuffers[frameSlot];
+        if (lists != null)
+        {
+            var counters = (uint*)lists.Mapped;
+            for (var region = 0; region < CascadeListRegions; region++)
+                demand = Math.Max(demand, counters[region]);
+        }
+        return (int)Math.Min(demand, int.MaxValue / 4u);
+    }
+
+    // Bucket capacity follows the measured demand (+50 % and a floor) instead of the total part count of the scene: the
+    // buckets hold 260 bytes per entry in 8 buckets x 3 frame slots, and a 426k-part scene drew ~6-14k per frame
+    // (3 GB reserved for ~2 % use). Grows at once when the demand rises, shrinks only after ~10 s well below capacity.
+    // A sudden jump (teleport into a dense area) truncates draws for at most the frames until the slot comes round again.
     private void EnsureCapacity(int needed)
     {
         var capacity = capacities[slot];
-        if (capacity >= needed && bucketBuffers[slot, 0] != null)
-            return;
+        var cap = Math.Max(needed, InitialCapacity);
+        var demand = peakDemand[slot];
+        var target = capacity == 0
+            ? Math.Min(cap, 65536)
+            : Math.Clamp(demand + demand / 2 + 2048, InitialCapacity, cap);
+        if (capacity != 0 && bucketBuffers[slot, 0] != null)
+        {
+            if (capacity >= target)
+            {
+                shrinkFrames[slot] = capacity > target * 4 ? shrinkFrames[slot] + 1 : 0;
+                if (shrinkFrames[slot] < 600)
+                    return;
+            }
+            else
+                target = Math.Min(cap, Math.Max(target, capacity + capacity / 2)); // grow with some slack
+        }
+        shrinkFrames[slot] = 0;
 
-        var newCapacity = Math.Max(Math.Max(needed, InitialCapacity), capacity * 2);
+        var newCapacity = target;
         var bucketSize = (ulong)(CommandOffset + newCapacity * CommandStride + newCapacity * DrawStride);
-        for (var bucket = 0; bucket < 6; bucket++)
+        for (var bucket = 0; bucket < 8; bucket++)
         {
             bucketBuffers[slot, bucket]?.Dispose();
             bucketBuffers[slot, bucket] = GpuBuffer.Create(context, bucketSize,
                 VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.IndirectBuffer |
-                VkBufferUsageFlags.TransferDst, hostVisible: true);
+                VkBufferUsageFlags.TransferDst, hostVisible: true, deviceLocalPreferred: true);
             *(uint*)bucketBuffers[slot, bucket].Mapped = 0;
         }
 
         if (cascadeListsSupported)
         {
             cascadeListBuffers[slot]?.Dispose();
-            cascadeListBuffers[slot] = GpuBuffer.Create(context, 64ul + 8ul * (ulong)newCapacity * CommandStride,
-                VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.IndirectBuffer, hostVisible: true);
+            cascadeListBuffers[slot] = GpuBuffer.Create(context, 64ul + (ulong)CascadeListRegions * (ulong)newCapacity * CommandStride,
+                VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.IndirectBuffer, hostVisible: true,
+                deviceLocalPreferred: true);
             cascadeListBuffers[slot].DebugName = "shadow cascade lists";
-            new Span<uint>((void*)cascadeListBuffers[slot].Mapped, 8).Clear();
+            new Span<uint>((void*)cascadeListBuffers[slot].Mapped, CascadeListRegions).Clear();
         }
 
+        if (capacity != 0)
+            RenderLog.Info($"Draw buckets (slot {slot}): capacity {capacity:N0} -> {newCapacity:N0} entries " +
+                           $"(demand {demand:N0}, {needed:N0} cached parts, {bucketSize * 8 >> 20} MB buckets)");
         capacities[slot] = newCapacity;
     }
 
     public void Dispatch(VkCommandBuffer commands, Matrix cullingViewProjection, Vector3D cameraPosition,
         float lodCoefficient, ulong actors, uint actorCount, ulong parts, ulong ranges, ulong lodStates,
-        MyNewLoddingSettings lodding, uint textureSlotBound, Matrix[] cascades = null)
+        MyNewLoddingSettings lodding, uint textureSlotBound, Matrix[] cascades = null, uint staticCascadeMask = 0xFu,
+        ulong occlusionVisibility = 0, ulong cubeIndices = 0, ulong cubeCounts = 0, ulong treeIndices = 0,
+        ulong treeCounts = 0)
     {
         if (actorCount == 0)
             return;
@@ -324,8 +511,16 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             out var vp0, out var vp1, out var vp2, out var vp3);
 
         var settings = MyGlobalLoddingSettings.Default;
+        var cascade2 = CascadeLodding(lodding, 2);
+        var cascade3 = CascadeLodding(lodding, 3);
         var parameters = new CullParams
         {
+            ShadowLodShiftVisible2 = (uint)Math.Clamp(cascade2.LodShiftVisible, 0, 7),
+            ShadowLodShiftVisible3 = (uint)Math.Clamp(cascade3.LodShiftVisible, 0, 7),
+            ShadowLodShift2 = (uint)Math.Clamp(cascade2.LodShift, 0, 7),
+            ShadowLodShift3 = (uint)Math.Clamp(cascade3.LodShift, 0, 7),
+            ShadowMinLod2 = (uint)Math.Clamp(cascade2.MinLod, 0, 7),
+            ShadowMinLod3 = (uint)Math.Clamp(cascade3.MinLod, 0, 7),
             LodCoefficient = lodCoefficient,
             ObjectDistanceAdd = settings.ObjectDistanceAdd,
             ObjectDistanceMult = settings.ObjectDistanceMult,
@@ -348,7 +543,16 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             Lights = FrameLights,
             LightCount = FrameLightCount,
             CascadeLists = CascadeListsEnabled ? cascadeListBuffers[slot].DeviceAddress : 0,
+            StaticCascadeMask = staticCascadeMask,
+            // Phase 1 of occlusion culling: forward-draw only what was visible last frame.
+            OcclusionPhase = occlusionVisibility != 0 ? 1u : 0u,
+            Visibility = occlusionVisibility,
+            CubeIndices = occlusionVisibility != 0 ? cubeIndices : 0,
+            CubeCounts = occlusionVisibility != 0 ? cubeCounts : 0,
+            TreeIndices = occlusionVisibility != 0 ? treeIndices : 0,
+            TreeCounts = occlusionVisibility != 0 ? treeCounts : 0,
         };
+        SetTransparent(ref parameters, occlusionVisibility != 0 ? 1 : 0);
         if (cascades is { Length: >= 4 })
         {
             // Transposed x/y rows of each camera-relative cascade view-projection (ortho, w = 1).
@@ -395,9 +599,105 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         api.vkCmdPipelineBarrier2(commands, &drawDependency);
     }
 
+    // Phase 2 of occlusion culling: forward-only re-test of the frustum-visible actors against the depth pyramid
+    // built from phase 1; newly visible actors are appended to buckets 6/7, all visibility bits updated.
+    public void DispatchOcclusion(VkCommandBuffer commands, Matrix cullingViewProjection, Vector3D cameraPosition,
+        float lodCoefficient, ulong actors, uint actorCount, ulong parts, ulong ranges, ulong lodStates,
+        MyNewLoddingSettings lodding, uint textureSlotBound, ulong visibility, ulong hiz, ReadOnlySpan<uint> mips,
+        uint mipCount, ulong cubeIndices = 0, ulong cubeCounts = 0, ulong treeIndices = 0, ulong treeCounts = 0)
+    {
+        if (actorCount == 0)
+            return;
+        var api = context.Device.Api;
+        var barrier = new VkMemoryBarrier2
+        {
+            srcStageMask = VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.Host,
+            srcAccessMask = VkAccessFlags2.ShaderWrite | VkAccessFlags2.HostWrite,
+            dstStageMask = VkPipelineStageFlags2.ComputeShader,
+            dstAccessMask = VkAccessFlags2.ShaderRead | VkAccessFlags2.ShaderWrite,
+        };
+        var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
+        api.vkCmdPipelineBarrier2(commands, &dependency);
+
+        GetViewProjectionColumns(cullingViewProjection, out var vp0, out var vp1, out var vp2, out var vp3);
+        var settings = MyGlobalLoddingSettings.Default;
+        var parameters = new CullParams
+        {
+            LodCoefficient = lodCoefficient,
+            ObjectDistanceAdd = settings.ObjectDistanceAdd,
+            ObjectDistanceMult = settings.ObjectDistanceMult,
+            Hysteresis = settings.HisteresisRatio,
+            EnableLodSelection = settings.EnableLodSelection ? 1u : 0u,
+            LodSelection = (uint)Math.Clamp(settings.LodSelection, 0, 7),
+            LodUpdate = 0, // phase 1 already selected this frame's LODs
+            ActorCount = actorCount,
+            MaxParts = (uint)capacities[slot],
+            TextureSlotBound = textureSlotBound,
+            Bucket0 = bucketBuffers[slot, 6].DeviceAddress,
+            Bucket1 = bucketBuffers[slot, 7].DeviceAddress,
+            Bucket2 = bucketBuffers[slot, 6].DeviceAddress,
+            Bucket3 = bucketBuffers[slot, 7].DeviceAddress,
+            Diagnostics = occlusionDiagnosticsBuffers[slot].DeviceAddress,
+            CameraPosition = new Vector4((Vector3)cameraPosition, 0),
+            DrawAll = 0,
+            ShadowCulling = 0,
+            Lights = FrameLights,
+            LightCount = FrameLightCount,
+            OcclusionPhase = 2,
+            HizMipCount = mipCount,
+            CubeIndices = cubeIndices,
+            CubeCounts = cubeCounts,
+            TreeIndices = treeIndices,
+            TreeCounts = treeCounts,
+            Visibility = visibility,
+            Hiz = hiz,
+        };
+        SetTransparent(ref parameters, 2);
+        for (var i = 0; i < Math.Min(mips.Length, 64); i++)
+            parameters.HizMips[i] = mips[i];
+        var paramsAllocation = context.Transient.Allocate<CullParams>();
+        paramsAllocation.As<CullParams>() = parameters;
+        var push = new CullPushConstants
+        {
+            ViewProjection0 = vp0, ViewProjection1 = vp1, ViewProjection2 = vp2, ViewProjection3 = vp3,
+            Actors = actors, Parts = parts, Ranges = ranges, LodStates = lodStates,
+            Params = paramsAllocation.Address,
+        };
+        api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Compute, pipeline);
+        api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
+            0, (uint)sizeof(CullPushConstants), &push);
+        api.vkCmdDispatch(commands, (actorCount + 63) / 64, 1, 1);
+
+        var drawBarrier = new VkMemoryBarrier2
+        {
+            srcStageMask = VkPipelineStageFlags2.ComputeShader,
+            srcAccessMask = VkAccessFlags2.ShaderWrite,
+            dstStageMask = VkPipelineStageFlags2.VertexShader | VkPipelineStageFlags2.DrawIndirect |
+                           VkPipelineStageFlags2.FragmentShader,
+            dstAccessMask = VkAccessFlags2.ShaderRead | VkAccessFlags2.IndirectCommandRead,
+        };
+        var drawDependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &drawBarrier };
+        api.vkCmdPipelineBarrier2(commands, &drawDependency);
+    }
+
+    // The game's cascade lodding (Environment.sbc CascadeDepths; the last entry repeats like stock SetLoddingSetting).
+    // VULKAN_NO_SHADOW_LOD_SHIFT=1: far cascades use the main view's LOD (the previous behaviour, A/B).
+    private static readonly bool NoShadowLodShift = Environment.GetEnvironmentVariable("VULKAN_NO_SHADOW_LOD_SHIFT") == "1";
+
+    private static MyPassLoddingSetting CascadeLodding(MyNewLoddingSettings lodding, int cascade)
+    {
+        if (NoShadowLodShift)
+            return default;
+        var depths = lodding?.CascadeDepths;
+        if (depths == null || depths.Length == 0)
+            return default;
+        return depths[Math.Min(cascade, depths.Length - 1)];
+    }
+
     public void DispatchProbe(VkCommandBuffer commands, Matrix cullingViewProjection, Vector3D cameraPosition,
         float lodCoefficient, ulong actors, uint actorCount, ulong parts, ulong ranges, ulong lodStates,
-        MyNewLoddingSettings lodding, Vector3 skinnedOffset, uint textureSlotBound)
+        MyNewLoddingSettings lodding, Vector3 skinnedOffset, uint textureSlotBound, uint lodMode = 0,
+        MyPassLoddingSetting passLodding = default, bool skipEnvironment = true, float probeMinAngular = 0f)
     {
         if (actorCount == 0)
             return;
@@ -431,15 +731,19 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             LodSelection = (uint)Math.Clamp(settings.LodSelection, 0, 7),
             // The probe uses the main view's LOD state: re-selecting from a different capture
             // position would both corrupt the main LOD state and mismatch skinned vertex buffers.
-            LodUpdate = 0,
+            LodUpdate = lodMode, // 0: the main view's LODs; 2: coarsest (sky-occlusion map); 3: passLodding
+            PassLodShift = (uint)Math.Clamp(passLodding.LodShiftVisible, 0, 15),
+            PassMinLod = (uint)Math.Clamp(passLodding.MinLod, 0, 15),
             ActorCount = actorCount,
+            SkipEnvironment = skipEnvironment ? 1u : 0u,
+            ProbeMinAngular = probeMinAngular,
             MaxParts = (uint)capacities[slot],
             TextureSlotBound = textureSlotBound,
             Bucket0 = bucketBuffers[slot, 4].DeviceAddress,
             Bucket1 = bucketBuffers[slot, 5].DeviceAddress,
             Bucket2 = bucketBuffers[slot, 4].DeviceAddress,
             Bucket3 = bucketBuffers[slot, 5].DeviceAddress,
-            Diagnostics = diagnosticsBuffers[slot].DeviceAddress,
+            Diagnostics = probeDiagnosticsBuffers[slot].DeviceAddress,
             CameraPosition = new Vector4((Vector3)cameraPosition, 0),
             SkinnedOffset = new Vector4(skinnedOffset, 0),
             DrawAll = 0,
@@ -483,7 +787,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         if (capacity == 0)
             return;
 
-        for (var bucket = 0; bucket < 6; bucket++)
+        for (var bucket = 0; bucket < 8; bucket++)
         {
             var buffer = bucketBuffers[frameSlot, bucket];
             if (buffer == null)
@@ -538,9 +842,15 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         var api = context.Device.Api;
         context.Release(() => api.vkDestroyPipeline(handle, null));
 
+        foreach (var buffer in transparentBuckets)
+            buffer?.Dispose();
         foreach (var buffer in bucketBuffers)
             buffer?.Dispose();
         foreach (var buffer in diagnosticsBuffers)
+            buffer?.Dispose();
+        foreach (var buffer in occlusionDiagnosticsBuffers)
+            buffer?.Dispose();
+        foreach (var buffer in probeDiagnosticsBuffers)
             buffer?.Dispose();
         foreach (var buffer in cascadeListBuffers)
             buffer?.Dispose();

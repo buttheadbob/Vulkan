@@ -56,6 +56,7 @@ internal sealed class GpuLod : IDisposable
     public uint IndexPoolCount;
     public ModelIndexPool IndexPool;
     public ModelPart[] Parts;
+    public Dictionary<string, (int IndexStart, int IndexCount)[]> Sections; // MWM sections (highlights), may be null
     public BoundingBox Bounds;
     public bool HasTangents;
     public bool Skinned;               // has a skinned input stream
@@ -82,6 +83,38 @@ internal sealed class GpuModel : IDisposable
     public BoundingBox Bounds;   // union of all LOD bounds
 
     public int LodCount => Lods.Length;
+
+    private int twoSidedMasked = -1;
+
+    // Stock draws the ALPHA_MASKED technique with the no-cull rasteriser state (MyGBufferRenderPass: NocullRasterizerState; only
+    // ALPHA_MASKED_SINGLE_SIDED is culled): leaf and branch cards are single quads seen from both sides. A model with such a
+    // part is drawn two-sided here (bark and other solid parts hide their back faces behind their front faces anyway).
+    public bool HasTwoSidedMaskedPart
+    {
+        get
+        {
+            if (twoSidedMasked < 0)
+            {
+                twoSidedMasked = 0;
+                foreach (var lod in Lods)
+                {
+                    if (lod?.Parts == null)
+                        continue;
+                    foreach (var part in lod.Parts)
+                    {
+                        if (part.Technique == MyMeshDrawTechnique.ALPHA_MASKED)
+                        {
+                            twoSidedMasked = 1;
+                            break;
+                        }
+                    }
+                    if (twoSidedMasked == 1)
+                        break;
+                }
+            }
+            return twoSidedMasked == 1;
+        }
+    }
 
     // MyLodStrategyInfo.GetTheBestLodWithHisteresis (10% dead zone by default)
     public GpuLod SelectLod(float distance, ref int currentLod, float histeresisRatio)
@@ -202,6 +235,9 @@ internal sealed class ModelCache : IDisposable
 
     public ModelIndexPool IndexPool { get; }
 
+    // Render thread: a model's GPU buffers were just published (its staged uploads are submitted this frame).
+    public Action<GpuModel> Published;
+
     // Render thread. Starts the background load on first use; returns null until the model is on the GPU.
     public GpuModel Get(string model)
     {
@@ -265,6 +301,7 @@ internal sealed class ModelCache : IDisposable
         model.Entry.Gpu = model.Gpu;
         model.Entry.State = LoadState.Ready;
         version++;
+        Published?.Invoke(model.Gpu);
 
     }
 
@@ -404,8 +441,10 @@ internal sealed class ModelCache : IDisposable
         }
 
         var vertexBytes = MemoryMarshal.AsBytes(new ReadOnlySpan<ModelVertex>(staticVertices)).ToArray();
+        // Ray tracing: model geometry is also a BLAS build input (Phase 6).
+        var rtInput = context.Device.RayTracing ? VkBufferUsageFlags.AccelerationStructureBuildInputReadOnlyKHR : 0;
         var vertexBuffer = GpuBuffer.Create(context, (ulong)vertexBytes.Length,
-            VkBufferUsageFlags.VertexBuffer | VkBufferUsageFlags.TransferDst, hostVisible: false);
+            VkBufferUsageFlags.VertexBuffer | VkBufferUsageFlags.TransferDst | rtInput, hostVisible: false);
         vertexBuffer.DebugName = $"{model} vertices";
         Upload(uploads, vertexBuffer, vertexBytes);
 
@@ -437,7 +476,7 @@ internal sealed class ModelCache : IDisposable
         var indexBytes = MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(data.Indices)).ToArray();
 
         var indexBuffer = GpuBuffer.Create(context, (ulong)indexBytes.Length,
-            VkBufferUsageFlags.IndexBuffer | VkBufferUsageFlags.TransferDst, hostVisible: false);
+            VkBufferUsageFlags.IndexBuffer | VkBufferUsageFlags.TransferDst | rtInput, hostVisible: false);
         indexBuffer.DebugName = $"{model} indices";
         Upload(uploads, indexBuffer, indexBytes);
 
@@ -501,6 +540,7 @@ internal sealed class ModelCache : IDisposable
             IndexPoolCount = indexCount,
             IndexPool = IndexPool,
             Parts = parts,
+            Sections = data.Sections,
             Bounds = data.Bounds,
             HasTangents = data.HasTangents,
             Skinned = skinned,

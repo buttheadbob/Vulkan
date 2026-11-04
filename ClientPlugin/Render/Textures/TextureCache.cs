@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using ClientPlugin.Render.Vulkan;
@@ -66,6 +67,8 @@ internal sealed class TextureCache : IDisposable
         }
     }
 
+    private static readonly bool DebugTextureLoads = Environment.GetEnvironmentVariable("VULKAN_DEBUG_TEXTURE_LOADS") == "1";
+    private static readonly long StartTick = Environment.TickCount64;
     private readonly GpuContext context;
     private readonly ConcurrentDictionary<string, Entry> entries = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Vector2I> sizes = new(StringComparer.OrdinalIgnoreCase);
@@ -82,6 +85,23 @@ internal sealed class TextureCache : IDisposable
 
     // Render thread. Starts loading on first use. waitTillLoaded makes the texture usable in this frame.
     // Non-GUI kinds get their own entry, because the same file may be sampled with different color rules.
+    // "kind:name" keys for non-GUI textures, cached per kind so lookups do not format a new string each call.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string>[] kindKeys =
+        Enumerable.Range(0, 16).Select(_ => new System.Collections.Concurrent.ConcurrentDictionary<string, string>()).ToArray();
+
+    private string KindKey(TextureKind kind, string name)
+    {
+        var index = (int)kind;
+        if ((uint)index >= (uint)kindKeys.Length)
+            return $"{index}:{name}";
+        var keys = kindKeys[index];
+        if (!keys.TryGetValue(name, out var key))
+            key = keys.GetOrAdd(name, static (n, i) => $"{i}:{n}", index);
+        return key;
+    }
+
+    private static void WaitWhileLoading(Entry entry) => SpinWait.SpinUntil(() => entry.Status != State.Loading);
+
     public Entry Get(string name, bool waitTillLoaded, TextureKind kind = TextureKind.Gui)
     {
         if (string.IsNullOrEmpty(name))
@@ -94,8 +114,19 @@ internal sealed class TextureCache : IDisposable
         if (MyRenderProxy.IsValidGeneratedTextureName(name))
             return null;
 
-        var key = kind == TextureKind.Gui ? name : $"{(int)kind}:{name}";
-        var entry = entries.GetOrAdd(key, _ => new Entry(key, name, kind));
+        // Hits must not allocate (GUI sprites call this thousands of times per frame): look up first, build the
+        // factory closure only on a miss.
+        var key = kind == TextureKind.Gui ? name : KindKey(kind, name);
+        // Static lambdas with state: a capturing lambda would allocate its closure on every call (closures are created
+        // when the captured variables' scope is entered, not when the lambda runs).
+        if (!entries.TryGetValue(key, out var entry))
+        {
+            entry = entries.GetOrAdd(key, static (k, state) => new Entry(k, state.name, state.kind), (name, kind));
+            // VULKAN_DEBUG_TEXTURE_LOADS=1: every first request with its time, to find textures first used after the
+            // world became interactive (pop-in; candidates for the world-load preload).
+            if (DebugTextureLoads)
+                RenderLog.Info($"Texture first use t={Environment.TickCount64 - StartTick} ms kind={kind}: {name}");
+        }
         if (Interlocked.Exchange(ref entry.LoadStarted, 1) == 0)
         {
             if (waitTillLoaded)
@@ -106,7 +137,8 @@ internal sealed class TextureCache : IDisposable
 
         if (waitTillLoaded)
         {
-            SpinWait.SpinUntil(() => entry.Status != State.Loading);
+            if (entry.Status == State.Loading)
+                WaitWhileLoading(entry);
             if (entry.Status == State.Decoded)
                 Finish(entry);
         }

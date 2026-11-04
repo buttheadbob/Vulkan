@@ -1,82 +1,144 @@
-// 1x1 auto-exposure target. Reads the HDR scene at a sparse grid, computes the average
-// log-luminance and converts it with the shipped CalculateExposure formula. The composite
-// samples this target as a linear exposure multiplier.
+// Auto exposure, a port of stock Postprocess/EyeAdaptation (UpdateHistogram.hlsl + EyeAdaptation.hlsl) driven by the
+// world's MyPostprocessSettings: one 16x16 workgroup samples the HDR scene on a grid (stock: the half-resolution
+// scene), builds the 64-bin log2-luminance histogram (sky pixels weighted by HistogramSkyboxFactor, optional
+// screen-centre priority, integer weights as in stock), takes the arithmetic mean luminance of the
+// [HistogramFilterMin, HistogramFilterMax] band, clamps it to the eye-adaptation brightness range, converts it with
+// CalculateExposure (LuminanceKeyValueCendos) and adapts the previous exposure over time (EyeAdaptationSpeedUp/Down).
+// With eye adaptation off it uses the constant-luminance path (ConstantExposure.hlsl).
 //
-// Shipped references: Postprocess/Defines.hlsli (CalculateExposure),
-// Postprocess/EyeAdaptation/*.hlsl (histogram average), MyPostprocessSettings defaults.
+// State (persistent buffer): x = linear exposure for the composite (x user ExposureScale), y = adapted log2
+// exposure, z = 1 once initialised, w = filtered average luminance (diagnostics).
 
 import Common.Bindless;
 
+struct ExposureParams
+{
+    float4 histogramScaleOffset; // stock: 1/(max-min), -min/(max-min), max-min, min (log2)
+    float minBrightness;         // 2^MinEyeAdaptationLogBrightness
+    float maxBrightness;         // 2^MaxEyeAdaptationLogBrightness
+    float minFilter;             // HistogramFilterMin / 100
+    float maxFilter;             // HistogramFilterMax / 100
+    float skyboxFactor;          // HistogramSkyboxFactor
+    float luminanceExposure;
+    float constantLuminance;
+    float frameTimeDelta;        // seconds
+    float speedUp;
+    float speedDown;
+    float userScale;             // plugin ExposureScale
+    uint eyeAdaptation;
+    uint prioritizeCenter;
+    uint sceneTexture;
+    uint depthTexture;
+    uint pad;
+};
+
 struct PushConstants
 {
-    uint sceneTexture;
-    uint eyeAdaptation;
-    float constantLuminance;
-    float luminanceExposure;
-    float minLogBrightness;
-    float maxLogBrightness;
+    ExposureParams* params;
+    float4* state;
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
 
-struct VertexOutput
-{
-    float4 position : SV_Position;
-    float2 uv : TEXCOORD0;
-};
+static const uint BinCount = 64;
+static const uint GridX = 160; // samples across the screen (stock: every half-resolution pixel)
+static const uint GridY = 90;
 
-[shader("vertex")]
-VertexOutput vertexMain(uint vertexId : SV_VertexID)
-{
-    float2 uv = float2((vertexId << 1) & 2, vertexId & 2);
-    VertexOutput output;
-    output.position = float4(uv * 2 - 1, 0, 1);
-    output.uv = uv;
-    return output;
-}
+groupshared uint histogram[BinCount];
 
 float luminanceKeyValueCendos(float avgLuminance)
 {
-    float krawczyk = 1.03f - 2.0f / (2.0f + log10(avgLuminance + 1.0f));
-    float simple = 1.0f;
-    return lerp(krawczyk, simple, saturate(avgLuminance * 2.0f));
+    float krawczyk = 1.03 - 2.0 / (2.0 + log10(avgLuminance + 1.0));
+    return lerp(krawczyk, 1.0, saturate(avgLuminance * 2.0));
 }
 
 float calculateExposure(float avgLuminance, float exposure)
 {
-    float avg = max(avgLuminance, 0.0001f);
+    float avg = max(avgLuminance, 0.0001);
     float linearExposure = luminanceKeyValueCendos(avg) / avg;
-    linearExposure = log2(max(linearExposure, 0.0001f));
-    return linearExposure + exposure;
+    return log2(max(linearExposure, 0.0001)) + exposure;
 }
 
-[shader("fragment")]
-float4 fragmentMain(VertexOutput input) : SV_Target0
+[shader("compute")]
+[numthreads(16, 16, 1)]
+void exposureMain(uint3 threadId : SV_GroupThreadID, uint threadIndex : SV_GroupIndex)
 {
-    const uint GridSize = 16;
-    float logSum = 0.0f;
-    for (uint y = 0; y < GridSize; y++)
+    ExposureParams p = *push.params;
+    if (threadIndex < BinCount)
+        histogram[threadIndex] = 0;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (p.eyeAdaptation != 0)
     {
-        for (uint x = 0; x < GridSize; x++)
+        for (uint y = threadId.y; y < GridY; y += 16)
         {
-            float2 uv = (float2(x, y) + 0.5f) / float(GridSize);
-            float3 color = sampleTexture(push.sceneTexture, SamplerSlot.LinearClamp, uv).rgb;
-            float luminance = dot(color, float3(0.2126f, 0.7152f, 0.0722f));
-            logSum += log2(max(luminance, 1e-6f));
+            for (uint x = threadId.x; x < GridX; x += 16)
+            {
+                float2 uv = (float2(x, y) + 0.5) / float2(GridX, GridY);
+                float3 color = sampleTextureLevel(p.sceneTexture, SamplerSlot.LinearClamp, uv, 0.0).rgb;
+                float depth = sampleTextureLevel(p.depthTexture, SamplerSlot.PointClamp, uv, 0.0).r;
+                float luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
+
+                uint weight = 1;
+                if (p.prioritizeCenter != 0)
+                {
+                    float2 d = abs(uv - 0.5);
+                    float pixelWeight = 1.0 - dot(d, d);
+                    weight = uint(pixelWeight * pixelWeight * 100.0);
+                }
+                // Stock: `weight *= depthWeight` on a uint, so the skybox factor truncates (0.25 x 1 -> 0).
+                weight = uint(float(weight) * (depth > 0.0 ? 1.0 : p.skyboxFactor));
+                if (weight == 0)
+                    continue;
+
+                float relativeBin = saturate(log2(max(luminance, 1e-8)) * p.histogramScaleOffset.x +
+                                             p.histogramScaleOffset.y);
+                InterlockedAdd(histogram[uint(relativeBin * float(BinCount - 1))], weight);
+            }
         }
     }
+    GroupMemoryBarrierWithGroupSync();
+    if (threadIndex != 0)
+        return;
 
-    float averageLuminance = exp2(logSum / float(GridSize * GridSize));
-    averageLuminance = clamp(averageLuminance,
-        exp2(push.minLogBrightness), exp2(push.maxLogBrightness));
+    float4 state = *push.state;
+    float desired;
+    float average = p.constantLuminance;
+    if (p.eyeAdaptation != 0)
+    {
+        float total = 0.0;
+        for (uint i = 0; i < BinCount; i++)
+            total += float(histogram[i]);
+        total = max(total, 1.0);
 
-    // Stock's GetProcessedData disables the constant path when eye adaptation is enabled.
-    float luminance = push.eyeAdaptation != 0 ? averageLuminance : push.constantLuminance;
-    float logExposure = calculateExposure(luminance, push.luminanceExposure);
-    // Stock exposure: CalculateExposure already normalizes the scene's log-average luminance to the
-    // key value. Do not scale it down: the LDR scene is calibrated in the same linear units as the
-    // shipped shaders (BloomEmissiveness 120, WhitePoint 11.2), so a second calibration darkens the
-    // whole world and makes emissive LCD/indicator content look like unlit paint.
-    float exposure = clamp(exp2(logExposure) * renderSettings[0].post.x, 0.02f, 4.0f);
-    return float4(exposure, 0.0f, 0.0f, 1.0f);
+        float2 sumMin = 0.0;
+        float2 sumMax = 0.0;
+        for (uint i = 0; i < BinCount; i++)
+        {
+            float percentage = float(histogram[i]) / total;
+            float logLuminance = float(i) / float(BinCount - 1) * p.histogramScaleOffset.z + p.histogramScaleOffset.w;
+            float luminance = exp2(logLuminance);
+            float percentageMin = min(percentage, p.minFilter - sumMin.y);
+            float percentageMax = min(percentage, p.maxFilter - sumMax.y);
+            sumMin += float2(luminance * percentageMin, percentageMin);
+            sumMax += float2(luminance * percentageMax, percentageMax);
+        }
+        sumMin.y = max(sumMin.y, 0.0001);
+        float2 filtered = sumMax - sumMin;
+        average = clamp(filtered.x / max(filtered.y, 0.0001), p.minBrightness, p.maxBrightness);
+        desired = calculateExposure(average, p.luminanceExposure);
+
+        float last = state.z != 0.0 ? state.y : desired;
+        float delta = desired - last;
+        float speed = delta < 0.0 ? p.speedUp : p.speedDown;
+        state.y = last + delta * (1.0 - exp2(-p.frameTimeDelta * speed));
+    }
+    else
+    {
+        state.y = calculateExposure(p.constantLuminance, p.luminanceExposure);
+    }
+    state.x = clamp(exp2(state.y) * p.userScale, 0.001, 64.0);
+    state.z = 1.0;
+    state.w = average;
+    *push.state = state;
 }

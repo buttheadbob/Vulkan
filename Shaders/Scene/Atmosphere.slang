@@ -13,7 +13,7 @@ static const float3 EARTH_RAYLEIGH = float3(5.8e-06, 1.35e-05, 3.31e-05);
 static const float EARTH_MIE = 2.0e-05;
 static const float EARTH_RAYLEIGH_HEIGHT = 8000.0;
 static const float EARTH_MIE_HEIGHT = 1200.0;
-static const int VIEW_STEPS = 8;
+static const int VIEW_STEPS = 4; // stock HQ variant PASS_COUNT (LQ 1, MQ 2); was 8, which was bluer-deficient vs stock near the horizon
 static const int LIGHT_STEPS = 6;
 
 struct AtmosphereVertex
@@ -79,7 +79,9 @@ float phaseRayleigh(float cosTheta)
 
 float phaseMie(float cosTheta)
 {
-    float g = clamp(push.params.x, -0.999, 0.999);
+    // Stock PhaseMie uses MieG as is (the game sends 0.99983): clamping it to 0.999 made (1 - g^2) ~6x too large and the sun glow
+    // ~6x too bright and wide.
+    float g = clamp(push.params.x, -0.99999, 0.99999);
     float gSq = g * g;
     return (1.5 - 1.5 * gSq) * (1.0 + cosTheta * cosTheta) /
            (2.0 + gSq) /
@@ -113,6 +115,40 @@ float2 opticalDepth(float3 p1, float3 p2, float3 center, float ground, float atm
         total += 2.0 * stepLength * densityAtHeight(height);
     }
     return 0.5 * total;
+}
+
+// Stock density LUT lookup (AtmosphereCommon.hlsli GetOpticalDepthFromTexture + GetUvFromPoints): the table built by
+// Render/Scene/AtmosphereLut.cs, bilinear with the texel-centre convention of a clamped linear sampler (fetched manually,
+// so the 32-bit float format needs no filtering support). p1/p2 relative to the planet centre.
+float2 lutOpticalDepth(float3 p1, float3 p2, float3 center, float ground, float atmosphereRadius, float atmosphereScale)
+{
+    float3 fromCenter = p1 - center;
+    float heightLength = length(fromCenter);
+    float2 uv;
+    uv.x = (heightLength - ground) / atmosphereScale / (atmosphereRadius - ground);
+    uv.y = 0.5 * dot(fromCenter / heightLength, normalize(p2 - p1)) + 0.5;
+    uint slot = uint(push.aerial.y);
+    uint width, height;
+    textures[NonUniformResourceIndex(slot)].GetDimensions(width, height);
+    float2 position = clamp(uv, 0.0, 1.0) * float2(width, height) - 0.5;
+    float2 base = floor(position);
+    float2 f = position - base;
+    int2 i0 = clamp(int2(base), int2(0, 0), int2(width - 1, height - 1));
+    int2 i1 = clamp(int2(base) + 1, int2(0, 0), int2(width - 1, height - 1));
+    float2 a = textures[NonUniformResourceIndex(slot)].Load(int3(i0.x, i0.y, 0)).rg;
+    float2 b = textures[NonUniformResourceIndex(slot)].Load(int3(i1.x, i0.y, 0)).rg;
+    float2 c = textures[NonUniformResourceIndex(slot)].Load(int3(i0.x, i1.y, 0)).rg;
+    float2 d = textures[NonUniformResourceIndex(slot)].Load(int3(i1.x, i1.y, 0)).rg;
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+float3 sunTransmittanceLut(float3 p1, float3 p2, float3 center, float ground, float atmosphereRadius, float atmosphereScale)
+{
+    if (length(p1 - p2) < 1.0)
+        return 1.0;
+    float2 od = lutOpticalDepth(p1, p2, center, ground, atmosphereRadius, atmosphereScale);
+    float3 tau = push.scattering.xyz * od.x + (push.mie.xyz * 0.9) * od.y;
+    return exp(-tau);
 }
 
 float3 sunTransmittance(float3 p1, float3 p2, float3 center, float ground, float atmosphereScale)
@@ -182,6 +218,19 @@ bool computeInscatter(float3 rd, float limit, bool withMie, out float3 integral)
         raySphere(p, L, centerE, atmosphereRadius, lightIntersection);
         if (lightIntersection.y < 0.0)
             continue;
+        // The planet blocks the sun for this sample (night side, twilight). Stock's transmittance LUT is integrated
+        // with many steps, so a light ray through the ground has ~zero transmittance; our 6-step integral could step
+        // over a grazing intersection and light the whole upper atmosphere at night (uniform blue haze hiding the
+        // skybox). The density still accumulates for the view-ray transmittance below.
+        // Soft edge: by how much the sun ray misses (or enters) the ground sphere, +-1.5 % of its radius (stock's LUT
+        // interpolation is soft too; a hard test drew a sharp shadow line across the sky).
+        float closest = dot(centerE - p, L);
+        float sunVisibility = 1.0;
+        if (closest > 0.0)
+        {
+            float missDistance = length(p + L * closest - centerE);
+            sunVisibility = smoothstep(groundRadius * 0.985, groundRadius * 1.015, missDistance);
+        }
 
         float3 pc = p + L * lightIntersection.y;
         float height = max((length(p - centerE) - groundRadius) / atmosphereScale, 0.0);
@@ -193,7 +242,13 @@ bool computeInscatter(float3 rd, float limit, bool withMie, out float3 integral)
             accumulatedTau += push.scattering.xyz * stepDensity.x + (push.mie.xyz * 0.9) * stepDensity.y;
         }
 
-        float3 transmittance = sunTransmittance(p, pc, centerE, groundRadius, atmosphereScale) * exp(-accumulatedTau);
+        // With the stock LUT (push.aerial.y = its slot) the sun transmittance is exactly stock's, which already blacks out
+        // rays through the planet; the own integration + soft shadow test below is the fallback until the LUT exists.
+        float3 transmittance = push.aerial.y > 0.5
+            ? sunTransmittanceLut(p, pc, centerE, groundRadius, atmosphereRadius, atmosphereScale) * exp(-accumulatedTau)
+            : (sunVisibility <= 0.0
+                ? float3(0.0, 0.0, 0.0)
+                : sunVisibility * sunTransmittance(p, pc, centerE, groundRadius, atmosphereScale) * exp(-accumulatedTau));
         float3 rayleigh = density.x * transmittance;
         float3 mie = density.y * transmittance;
 
@@ -230,6 +285,8 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
     float gray = dot(integral, float3(0.2126, 0.7152, 0.0722));
     integral = lerp(integral, float3(gray, gray, gray), saturate(push.params.w));
     float3 color = integral * max(push.params.y, 0.0);
+    // Stock AtmosphereCommon: Fog(color, 0, depth, Fog.atmo); sky pixels have a far depth (clamped to 1000 m).
+    color *= 1.0 - fogAmount(*push.frame, 1000.0, push.frame->fogParams.w);
 
     return float4(color, 1.0);
 }
@@ -279,5 +336,6 @@ float4 aerialFragment(AerialOutput input) : SV_Target0
     float3 integral;
     if (!computeInscatter(position / distance, distance / planetScale, false, integral))
         discard;
-    return float4(integral * max(push.params.y, 0.0) * t, 1.0);
+    float fog = fogAmount(*push.frame, distance, push.frame->fogParams.w); // stock Fog(color, 0, depth, Fog.atmo)
+    return float4(integral * max(push.params.y, 0.0) * t * (1.0 - fog), 1.0);
 }

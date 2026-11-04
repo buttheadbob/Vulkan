@@ -129,6 +129,8 @@ internal static class Program
                      "-I", shadersDir,
                      "-matrix-layout-column-major",        // As uploaded from VRageMath
                      "-fvk-use-scalar-layout",             // C#-like struct layout in buffers (scalar block layout is core in Vulkan 1.2)
+                     "-fvk-use-entrypoint-name",           // keep declared entry names: single-entry modules were renamed "main",
+                                                           // so ShaderBytecode's reflection name did not exist (RADV segfault)
                      "-warnings-as-errors", "all",
                      "-warnings-disable", "41012",         // "profile implicitly upgraded": informational, only used capabilities are emitted
                      "-reflection-json", reflection,
@@ -149,6 +151,30 @@ internal static class Program
 
             if (process.ExitCode != 0)
                 return null;
+
+            // Optional post-pass (experiment, 2026-11-03): SPIRV_OPT=<path to spirv-opt> runs `spirv-opt -O` over the module.
+            var optimizer = Environment.GetEnvironmentVariable("SPIRV_OPT");
+            if (!string.IsNullOrEmpty(optimizer))
+            {
+                var optimized = output + ".opt";
+                var optInfo = new ProcessStartInfo(optimizer)
+                {
+                    RedirectStandardError = true,
+                    RedirectStandardOutput = true,
+                    UseShellExecute = false,
+                };
+                foreach (var argument in new[] { "-O", "--target-env=vulkan1.3", "--scalar-block-layout", output, "-o", optimized })
+                    optInfo.ArgumentList.Add(argument);
+                using var optProcess = Process.Start(optInfo)!;
+                var optErr = optProcess.StandardError.ReadToEnd();
+                optProcess.WaitForExit();
+                if (optProcess.ExitCode != 0)
+                {
+                    messages += " spirv-opt failed: " + optErr;
+                    return null;
+                }
+                File.Move(optimized, output, overwrite: true);
+            }
 
             return new CompiledModule(module, File.ReadAllBytes(output), ReadEntryPoints(reflection));
         }

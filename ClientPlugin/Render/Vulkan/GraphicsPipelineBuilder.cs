@@ -14,6 +14,8 @@ internal sealed class GraphicsPipelineBuilder
     public string VertexEntry { get; init; }
     public string FragmentEntry { get; init; }                // null for depth-only pipelines
     public VkFormat[] ColorFormats { get; init; } = [];
+
+    private static readonly bool LogPipelines = Environment.GetEnvironmentVariable("VULKAN_VALIDATION") == "1";
     public VkVertexInputBindingDescription[] VertexBindings { get; init; } = [];
     public VkVertexInputAttributeDescription[] VertexAttributes { get; init; } = [];
     public VkFormat DepthFormat { get; init; } = VkFormat.Undefined;
@@ -119,7 +121,10 @@ internal sealed class GraphicsPipelineBuilder
                 };
 
                 VkPipeline pipeline;
-                api.vkCreateGraphicsPipelines(VkPipelineCache.Null, 1, &createInfo, null, &pipeline).CheckResult($"vkCreateGraphicsPipelines ({debugName})");
+                api.vkCreateGraphicsPipelines(context.Device.PipelineCache, 1, &createInfo, null, &pipeline).CheckResult($"vkCreateGraphicsPipelines ({debugName})");
+                // Validation messages name pipelines by handle only: map them back to the debug names.
+                if (LogPipelines)
+                    RenderLog.Info($"Pipeline {debugName}: 0x{pipeline.Handle:x} ({ColorFormats.Length} colour attachments)");
                 return pipeline;
             }
         }

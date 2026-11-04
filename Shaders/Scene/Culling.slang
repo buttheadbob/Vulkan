@@ -47,6 +47,16 @@ struct SceneActor
     uint lodCount;
     uint forcedLod;      // skinned actors use the LOD the skinning pass produced
     float maxViewDistance;
+    // Previous frame's absolute world rows (TAA motion vectors); equal to world0..2 for still actors.
+    float4 prevWorld0;
+    float4 prevWorld1;
+    float4 prevWorld2;
+    // Per-block occlusion (Scene/CubeCull.slang): job index + 1 (0 = not block-culled), offset of this actor's
+    // instance indices in each phase list, total indices per phase list.
+    uint cubeJob;
+    uint cubeIndexOffset;
+    uint cubeIndexTotal;
+    uint transparentRange; // GPU transparent parts: LOD range base + 1 in CullParams.transparentRanges (0 = none)
 };
 
 // Must match GpuScenePart (80 bytes)
@@ -94,7 +104,7 @@ struct CullParams
     // gets a mask of the cascades its bounding sphere overlaps, so a cascade only rasterizes its own.
     float4 cascadeX[4];
     float4 cascadeY[4];
-    // Frame lights (GpuLight, 64 B, camera-relative positionRange first): each draw gets a 64-bit mask of
+    // Frame lights (GpuLight, 80 B, camera-relative positionRange first): each draw gets a 64-bit mask of
     // the lights overlapping its actor, so the fragment shader skips the others.
     uint64_t lights;
     uint lightCount;
@@ -102,7 +112,78 @@ struct CullParams
     // Per-cascade shadow command lists ([8 counters, 64 B][8 regions x maxParts], region = kind * 4 +
     // cascade); firstInstance = the shadow draw-data slot. 0: only the cascade mask is used.
     uint64_t cascadeLists;
+    // Cascades whose static layer re-renders this frame; static casters are listed only for those.
+    uint staticCascadeMask;
+    uint cascadePad;
+    // Two-phase occlusion culling: 0 off, 1 = draw only actors visible last frame (main dispatch), 2 = test the
+    // rest against the depth pyramid and append the newly visible ones (forward only).
+    uint occlusionPhase;
+    uint hizMipCount;
+    uint64_t visibility;  // uint per actor record: visible last frame
+    uint64_t hiz;         // float depth pyramid (Scene/HiZ.slang)
+    uint4 hizMips[16];    // x: offset (floats), y: width, z: height
+    // Per-block occlusion (Scene/CubeCull.slang): compacted instance indices (phase 1 list, then phase 2 list,
+    // cubeIndexTotal apart) and per-job counts (phase 1, phase 2). 0 = off.
+    uint64_t cubeIndices;
+    uint64_t cubeCounts;
+    // Per-tree occlusion (Scene/InstanceCull.slang): the same layout for tree sectors, whose cubeJob carries
+    // TREE_JOB_FLAG. 0 = off.
+    uint64_t treeIndices;
+    uint64_t treeCounts;
+    // Stock per-cascade LOD shifts for the far cascades 2/3 (GpuSceneDraws.CullParams).
+    uint shadowLodShiftVisible2;
+    uint shadowLodShiftVisible3;
+    uint shadowLodShift2;
+    uint shadowLodShift3;
+    uint shadowMinLod2;
+    uint shadowMinLod3;
+    uint passLodShift;   // lodUpdate 3: stock per-pass lodding (probe = MyNewLoddingSettings.Forward)
+    uint passMinLod;
+    // GPU-driven transparent model parts (ModelTransparentGpu.cs): per-actor LOD ranges into the part records and
+    // the two forward buckets of this dispatch (back-face culled / two-sided). 0 = off (probe, shadows).
+    uint64_t transparentParts;
+    uint64_t transparentRanges;
+    uint64_t transparentBucketCull;
+    uint64_t transparentBucketNoCull;
+    uint transparentCapacity;
+    uint skipEnvironment; // probe / sky-occlusion dispatches: skip records flagged Environment (64)
+    float probeMinAngular; // reflection-probe faces: skip actors whose bounding sphere subtends less than this (radians)
+    uint probePad0;
+    uint probePad1;
+    uint probePad2;
 };
+
+// Must match ModelTransparentGpu.GpuTransparentPart (128 bytes): the 96-byte DrawTransparentMaterial first, so the
+// part record's address is the material pointer of its draws.
+struct TransparentPart
+{
+    float4 material[6];
+    uint64_t vertices;
+    uint indexStart;     // in the shared model index pool
+    uint indexCount;
+    uint noCull;         // 1: two-sided (TriangleFaceCulling off)
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+// Must match Scene/Transparent.slang TransparentDraw (96 bytes).
+struct TransparentDraw
+{
+    float4 world0;       // camera-relative world rows
+    float4 world1;
+    float4 world2;
+    uint64_t material;   // TransparentPart address (DrawTransparentMaterial at offset 0)
+    uint64_t vertices;
+    uint64_t instances;
+    uint64_t instanceIndices; // compacted visible blocks (per-block occlusion), null = all
+    uint instanceStart;
+    uint instanceCount;
+    uint pad0;
+    uint pad1;
+};
+
+static const uint TREE_JOB_FLAG = 0x80000000u;
 
 struct LightSphere
 {
@@ -110,6 +191,7 @@ struct LightSphere
     float4 colorFalloff;
     float4 params;
     float4 direction;
+    float4 mask;
 };
 
 // Must match GpuDiagnosticsCounters (32 bytes); written with atomics from this pass.
@@ -206,6 +288,12 @@ struct DrawData
     uint instanceCount;
     uint cascadeMask; // shadow draws: bit i = overlaps sun cascade i (0 = every cascade)
     uint pad3;
+    // Previous frame's world rows, camera-relative to the current camera (TAA motion vectors).
+    float4 prevWorld0;
+    float4 prevWorld1;
+    float4 prevWorld2;
+    // Compacted visible-block indices (relative to instanceStart); null = draw instances 0..instanceCount-1.
+    uint* instanceIndices;
 };
 
 // VkDrawIndexedIndirectCommand (20 bytes): parts are drawn indexed from the shared model index pool,
@@ -239,7 +327,7 @@ struct PushConstants
 
 // Bucket layout (see GpuSceneDraws.cs): counter @0, commands @64 (16 B each), draw data @64 + capacity * 16.
 static const uint64_t CommandOffset = 64;
-static const uint DrawStride = 184;
+static const uint DrawStride = 240;
 
 float4 normalizePlane(float4 p)
 {
@@ -273,12 +361,22 @@ uint selectLod(SceneActor actor, CullParams params)
 
     if (params.enableLodSelection != 0)
         return min(params.lodSelection, actor.lodCount - 1);
+    // lodUpdate 2: coarsest LOD, no state change (sky-occlusion map: roof outlines, not detail).
+    if (params.lodUpdate == 2)
+        return actor.lodCount - 1;
 
     uint lod = min(push.lodStates[actor.lodStateIndex], actor.lodCount - 1);
     if (params.lodUpdate == 0)
         return lod;
+    // lodUpdate 3: stock MyPreparePass shift on the main view's LOD, no state change.
+    if (params.lodUpdate == 3)
+        return min(max(params.passMinLod, lod + params.passLodShift), actor.lodCount - 1);
 
-    float distance = length(actor.origin.xyz - params.cameraPosition.xyz);
+    // Stock MyActor.CalculateCameraDistanceSquared: distance to the actor's bounding box (0 inside it), not to its
+    // origin. With the origin, every tree of an environment sector (one actor, many generic instances) took the LOD of
+    // the far sector origin - near trees showed their sparse low LODs. The record carries a bounding sphere: distance
+    // to its surface (equal to the box distance when inside, slightly finer LOD outside).
+    float distance = max(length(actor.bounds.xyz - params.cameraPosition.xyz) - actor.bounds.w, 0.0);
     float scale = max(actor.origin.w, 1.0e-6);
     float d = (distance / scale * params.lodCoefficient + params.objectDistanceAdd)
               * params.objectDistanceMult;
@@ -304,9 +402,28 @@ uint selectLod(SceneActor actor, CullParams params)
     return lod;
 }
 
-DrawData makeDrawData(SceneActor actor, ScenePart part, float3 camera, CullParams params)
+// Per-block occlusion: this actor's compacted instance list for the current occlusion phase (forward draws only).
+bool cubeCulled(SceneActor actor, CullParams params)
+{
+    if (actor.cubeJob == 0 || params.occlusionPhase == 0)
+        return false;
+    return (actor.cubeJob & TREE_JOB_FLAG) != 0 ? params.treeIndices != 0 : params.cubeIndices != 0;
+}
+
+uint cubePhaseCount(SceneActor actor, CullParams params)
+{
+    uint64_t counts = (actor.cubeJob & TREE_JOB_FLAG) != 0 ? params.treeCounts : params.cubeCounts;
+    return ((uint*)counts)[((actor.cubeJob & ~TREE_JOB_FLAG) - 1u) * 2u + (params.occlusionPhase == 2 ? 1u : 0u)];
+}
+
+DrawData makeDrawData(SceneActor actor, ScenePart part, float3 camera, CullParams params, bool forward)
 {
     DrawData draw;
+    // The material must be copied before the branches below adjust its flags (generic-instance flag,
+    // skinned draws clearing the instancing flags). It used to be assigned afterwards, which dropped
+    // GenericInstanced: tree/bush MyInstanceData was decoded as MyCubeInstanceData, so every environment
+    // instance was drawn near its sector origin with a garbage orientation.
+    draw.material = part.material;
     if ((actor.flags & 8u) != 0)
     {
         // Skinned vertices were deformed relative to the main camera; shift them into the probe
@@ -317,10 +434,15 @@ DrawData makeDrawData(SceneActor actor, ScenePart part, float3 camera, CullParam
         draw.world1 = float4(0.0, 1.0, 0.0, offset.y);
         draw.world2 = float4(0.0, 0.0, 1.0, offset.z);
         draw.world3 = float4(0.0, 0.0, 0.0, 1.0);
+        // Skinned vertices are already in world space; bone motion is not tracked (actor motion only).
+        draw.prevWorld0 = draw.world0;
+        draw.prevWorld1 = draw.world1;
+        draw.prevWorld2 = draw.world2;
         draw.vertices = (ModelVertex*)actor.skinnedVertices;
         draw.instances = (CubeInstance*)0;
         draw.instanceStart = 0;
         draw.instanceCount = 1;
+        draw.instanceIndices = (uint*)0;
         // Skinned draws are never instanced: clear the flags so the vertex shader never dereferences
         // the (deliberately) null instance pointer.
         draw.material.flags &= ~(64u | 1024u);
@@ -335,10 +457,24 @@ DrawData makeDrawData(SceneActor actor, ScenePart part, float3 camera, CullParam
         draw.world0.w -= camera.x;
         draw.world1.w -= camera.y;
         draw.world2.w -= camera.z;
+        draw.prevWorld0 = actor.prevWorld0;
+        draw.prevWorld1 = actor.prevWorld1;
+        draw.prevWorld2 = actor.prevWorld2;
+        draw.prevWorld0.w -= camera.x;
+        draw.prevWorld1.w -= camera.y;
+        draw.prevWorld2.w -= camera.z;
         draw.vertices = part.vertices;
         draw.instances = (CubeInstance*)actor.instances;
         draw.instanceStart = actor.instanceStart;
         draw.instanceCount = actor.instanceCount;
+        draw.instanceIndices = (uint*)0;
+        if (forward && cubeCulled(actor, params))
+        {
+            uint listBase = (params.occlusionPhase == 2 ? actor.cubeIndexTotal : 0u) + actor.cubeIndexOffset;
+            uint64_t lists = (actor.cubeJob & TREE_JOB_FLAG) != 0 ? params.treeIndices : params.cubeIndices;
+            draw.instanceIndices = (uint*)lists + listBase;
+            draw.instanceCount = cubePhaseCount(actor, params);
+        }
         // 1024 = MaterialFlags.GenericInstanced: the instance buffer holds MyInstanceData (32 B),
         // not MyCubeInstanceData (64 B).
         if ((actor.flags & 16u) != 0)
@@ -346,7 +482,6 @@ DrawData makeDrawData(SceneActor actor, ScenePart part, float3 camera, CullParam
     }
 
     draw.colorMaskHsv = actor.colorMaskHsv;
-    draw.material = part.material;
     draw.indices = part.indices;
     draw.indexStart = part.indexStart;
     draw.indexCount = part.indexCount;
@@ -355,6 +490,13 @@ DrawData makeDrawData(SceneActor actor, ScenePart part, float3 camera, CullParam
     draw.cascadeMask = 0;
     draw.pad3 = 0;
     return draw;
+}
+
+// Casters that change from frame to frame: recently moved actors (32), skinned characters (8) and environment
+// instances (16, compacted to the camera-visible set every frame).
+bool isDynamicCaster(SceneActor actor)
+{
+    return (actor.flags & (32u | 8u | 16u)) != 0;
 }
 
 void appendShadowCasters(SceneActor actor, LodRange shadowRange, uint cascadeMask, float3 camera,
@@ -398,14 +540,15 @@ void appendShadowCasters(SceneActor actor, LodRange shadowRange, uint cascadeMas
         command.firstInstance = 0;
         shadowCommands[slot] = command;
 
-        DrawData draw = makeDrawData(actor, part, camera, params);
+        DrawData draw = makeDrawData(actor, part, camera, params, false);
         draw.cascadeMask = cascadeMask;
         shadowDraws[slot] = draw;
 
         if (params.cascadeLists != 0)
         {
             // One command per overlapping cascade, so each cascade pass only launches its own casters.
-            uint kind = (actor.flags & 1u) != 0 ? 1u : 0u;
+            // Kind: culled / no-cull, +2 for dynamic casters (drawn every frame over the cached static layer).
+            uint kind = ((actor.flags & 1u) != 0 ? 1u : 0u) + (isDynamicCaster(actor) ? 2u : 0u);
             uint* listCounters = (uint*)params.cascadeLists;
             DrawCommand* lists = (DrawCommand*)(params.cascadeLists + 64);
             command.firstInstance = slot;
@@ -413,7 +556,7 @@ void appendShadowCasters(SceneActor actor, LodRange shadowRange, uint cascadeMas
             {
                 if ((cascadeMask & (1u << cascade)) == 0)
                     continue;
-                uint region = kind * 4u + cascade;
+                uint region = kind * 4u + cascade; // 16 regions
                 uint entry;
                 InterlockedAdd(listCounters[region], 1u, entry);
                 if (entry < params.maxParts)
@@ -421,6 +564,66 @@ void appendShadowCasters(SceneActor actor, LodRange shadowRange, uint cascadeMas
             }
         }
     }
+}
+
+// Conservative occlusion test of a camera-relative bounding sphere against the depth pyramid: the sphere's
+// screen rectangle (from its bounding cube) is covered by at most 2x2 texels of the chosen mip; the object is
+// hidden when even its nearest point is farther than the farthest depth stored there (reverse-Z).
+bool occludedByHiZ(float3 center, float radius, CullParams params)
+{
+    if (params.hiz == 0 || params.hizMipCount == 0)
+        return false;
+    float2 minUv = float2(1e9, 1e9);
+    float2 maxUv = float2(-1e9, -1e9);
+    float nearest = 0.0;
+    [unroll]
+    for (uint corner = 0; corner < 8; corner++)
+    {
+        float3 offset = float3((corner & 1u) != 0 ? radius : -radius, (corner & 2u) != 0 ? radius : -radius,
+                               (corner & 4u) != 0 ? radius : -radius);
+        float4 p = float4(center + offset, 1.0);
+        float4 clip = float4(dot(push.viewProjection0, p), dot(push.viewProjection1, p),
+                             dot(push.viewProjection2, p), dot(push.viewProjection3, p));
+        if (clip.w <= 1e-3)
+            return false; // crosses the camera plane
+        float3 ndc = clip.xyz / clip.w;
+        // The culling view-projection is the stock D3D matrix (no Y flip); the scene, and so the depth pyramid,
+        // is rendered with the flipped one: row 0 of the pyramid is NDC y = +1 here. Without this flip the test
+        // read the vertically mirrored screen position (blocks/actors vanished depending on the camera pitch).
+        float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        minUv = min(minUv, uv);
+        maxUv = max(maxUv, uv);
+        nearest = max(nearest, ndc.z);
+    }
+    minUv = saturate(minUv);
+    maxUv = saturate(maxUv);
+    if (nearest >= 1.0)
+        return false;
+
+    float2 size0 = float2(params.hizMips[0].y, params.hizMips[0].z);
+    float2 extent = (maxUv - minUv) * size0;
+    uint mip = uint(clamp(ceil(log2(max(max(extent.x, extent.y), 1.0))), 0.0, float(params.hizMipCount - 1)));
+    uint4 level = params.hizMips[mip];
+    uint2 levelSize = uint2(max(level.y, 1u), max(level.z, 1u));
+    uint2 t0 = min(uint2(minUv * float2(levelSize)), levelSize - 1u);
+    uint2 t1 = min(uint2(maxUv * float2(levelSize)), levelSize - 1u);
+    // Rare rounding cases can span 3 texels; step one mip up to stay within 2x2.
+    if ((t1.x - t0.x > 1u || t1.y - t0.y > 1u) && mip + 1 < params.hizMipCount)
+    {
+        mip++;
+        level = params.hizMips[mip];
+        levelSize = uint2(max(level.y, 1u), max(level.z, 1u));
+        t0 = min(uint2(minUv * float2(levelSize)), levelSize - 1u);
+        t1 = min(uint2(maxUv * float2(levelSize)), levelSize - 1u);
+    }
+    float* data = (float*)params.hiz + level.x;
+    float farthest = 1.0;
+    for (uint y = t0.y; y <= min(t1.y, t0.y + 1u); y++)
+    {
+        for (uint x = t0.x; x <= min(t1.x, t0.x + 1u); x++)
+            farthest = min(farthest, data[y * levelSize.x + x]);
+    }
+    return nearest < farthest;
 }
 
 [numthreads(64, 1, 1)]
@@ -434,6 +637,21 @@ void main(uint3 threadId : SV_DispatchThreadID)
     CullParams params = *push.params;
     SceneActor actor = push.actors[index];
     if ((actor.flags & 4u) == 0)
+        return;
+    // Reflection probe / sky occlusion: vegetation is left out (it contributes little to ship reflections and some planet
+    // tree models are unsafe to capture while streaming). The probe used to get a compacted copy of the actor array.
+    if (params.skipEnvironment != 0 && (actor.flags & 64u) != 0)
+        return;
+    // Reflection probe faces: an actor that covers only a few texels of the face adds triangles but no visible reflection.
+    if (params.probeMinAngular > 0.0)
+    {
+        float3 probeCenter = actor.bounds.xyz - params.cameraPosition.xyz;
+        if (actor.bounds.w < params.probeMinAngular * max(length(probeCenter), 1.0) && (actor.flags & 8u) == 0)
+            return;
+    }
+    // Environment sectors: Scene/InstanceCull.slang wrote the visible instance count; nothing visible -> no draw
+    // (the command would otherwise draw max(count, 1) instances).
+    if ((actor.flags & 16u) != 0 && actor.instanceCount == 0)
         return;
 
     float3 camera = params.cameraPosition.xyz;
@@ -449,8 +667,10 @@ void main(uint3 threadId : SV_DispatchThreadID)
         return;
     }
 
-    // Keep the first-person self actor out of the probe when its bounds surround the camera.
-    if (params.shadowCulling == 0 && (actor.flags & 8u) != 0)
+    // Keep the first-person self actor out of the probe when its bounds surround the camera. Probe dispatches only:
+    // occlusion phase 2 also runs without shadow culling, and skipping the character there hid it in third person
+    // (never marked visible, so phase 1 never drew it) until the camera zoomed out past the margin.
+    if (params.shadowCulling == 0 && params.occlusionPhase == 0 && (actor.flags & 8u) != 0)
     {
         float selfDistance = length(actor.origin.xyz - camera);
         if (selfDistance - radius < 0.5)
@@ -497,10 +717,38 @@ void main(uint3 threadId : SV_DispatchThreadID)
         }
     }
 
+    if (params.occlusionPhase == 2 && !cameraVisible)
+    {
+        ((uint*)params.visibility)[index] = 0u;
+        return;
+    }
+
     uint lod = selectLod(actor, params);
     LodRange range = push.ranges[actor.rangeBase + lod];
-    if (range.count == 0)
+    LodRange transparentRange;
+    transparentRange.start = 0;
+    transparentRange.count = 0;
+    if (params.transparentRanges != 0 && actor.transparentRange != 0 && (actor.flags & 24u) == 0)
+        transparentRange = ((LodRange*)params.transparentRanges)[actor.transparentRange - 1u + lod];
+    if (range.count == 0 && transparentRange.count == 0)
         return;
+
+    // Block-culled actors: Scene/CubeCull.slang already decided visibility per block; draw this phase's list.
+    bool blockCulled = cubeCulled(actor, params);
+    uint blockCount = blockCulled ? cubePhaseCount(actor, params) : 0u;
+    if (params.occlusionPhase == 2 && blockCulled && blockCount == 0)
+        return;
+
+    // Two-phase occlusion: phase 2 records this frame's visibility and only appends what phase 1 did not draw.
+    if (params.occlusionPhase == 2 && !blockCulled)
+    {
+        bool visibleNow = !occludedByHiZ(center, radius, params);
+        uint* visibility = (uint*)params.visibility;
+        uint previous = visibility[index];
+        visibility[index] = visibleNow ? 1u : 0u;
+        if (!visibleNow || previous != 0u)
+            return;
+    }
 
     if (cameraVisible)
         InterlockedAdd(diag->visibleActors, 1u);
@@ -524,14 +772,25 @@ void main(uint3 threadId : SV_DispatchThreadID)
     }
     // Count generic instanced objects once per actor (part draws multiply the instance count).
     // The probe dispatch shares the counter, so only the main view contributes.
-    if (cameraVisible && params.shadowCulling != 0 && (actor.flags & 16u) != 0)
-        InterlockedAdd(diag->genericInstancesDrawn, max(actor.instanceCount, 1u));
+    // Occlusion-culled trees count their phase lists (phase 1 in the main dispatch, phase 2 in the occlusion one).
+    if (cameraVisible && (actor.flags & 16u) != 0)
+    {
+        if (blockCulled && (params.shadowCulling != 0 || params.occlusionPhase == 2))
+            InterlockedAdd(diag->genericInstancesDrawn, blockCount);
+        else if (!blockCulled && params.shadowCulling != 0)
+            InterlockedAdd(diag->genericInstancesDrawn, max(actor.instanceCount, 1u));
+    }
     uint64_t base = (actor.flags & 1u) != 0 ? params.bucket1 : params.bucket0;
     uint* counter = (uint*)base;
     DrawCommand* commands = (DrawCommand*)(base + CommandOffset);
     DrawData* draws = (DrawData*)(base + CommandOffset + (uint64_t)params.maxParts * CommandStride);
 
     uint forwardParts = cameraVisible ? range.count : 0u;
+    // Phase 1 draws only the actors that were visible last frame; phase 2 tests the rest.
+    if (params.occlusionPhase == 1 && !blockCulled && ((uint*)params.visibility)[index] == 0u)
+        forwardParts = 0u;
+    if (blockCulled && blockCount == 0)
+        forwardParts = 0u;
     for (uint partIndex = 0; partIndex < forwardParts; partIndex++)
     {
         ScenePart part = push.parts[range.start + partIndex];
@@ -555,7 +814,7 @@ void main(uint3 threadId : SV_DispatchThreadID)
         if (slot >= params.maxParts)
             break;
 
-        uint instanceCount = (actor.flags & 8u) != 0 ? 1u : max(actor.instanceCount, 1u);
+        uint instanceCount = (actor.flags & 8u) != 0 ? 1u : blockCulled ? blockCount : max(actor.instanceCount, 1u);
         InterlockedAdd(diag->triangles, (part.indexCount / 3u) * instanceCount);
         InterlockedAdd(diag->parts, 1u);
         InterlockedAdd(diag->instances, instanceCount);
@@ -568,10 +827,66 @@ void main(uint3 threadId : SV_DispatchThreadID)
         command.firstInstance = 0;
         commands[slot] = command;
 
-        DrawData draw = makeDrawData(actor, part, camera, params);
+        DrawData draw = makeDrawData(actor, part, camera, params, true);
         draw.lightMaskLow = lightMask.x;
         draw.lightMaskHigh = lightMask.y;
         draws[slot] = draw;
+    }
+
+    // Transparent parts (glass): same visibility decision as the opaque forward parts (including the occlusion phases
+    // and the per-block lists), appended to the transparent buckets of this dispatch.
+    bool forwardAllowed = cameraVisible;
+    if (params.occlusionPhase == 1 && !blockCulled && ((uint*)params.visibility)[index] == 0u)
+        forwardAllowed = false;
+    if (blockCulled && blockCount == 0)
+        forwardAllowed = false;
+    if (forwardAllowed && transparentRange.count != 0 && params.transparentBucketCull != 0)
+    {
+        TransparentPart* transparentParts = (TransparentPart*)params.transparentParts;
+        uint instanceCount = blockCulled ? blockCount : max(actor.instanceCount, 1u);
+        for (uint t = 0; t < transparentRange.count; t++)
+        {
+            uint64_t partAddress = params.transparentParts + (uint64_t)(transparentRange.start + t) * 128u;
+            TransparentPart part = transparentParts[transparentRange.start + t];
+            if (part.indexCount == 0 || part.vertices == 0)
+                continue;
+            uint64_t bucket = part.noCull != 0 ? params.transparentBucketNoCull : params.transparentBucketCull;
+            uint transparentSlot;
+            InterlockedAdd(((uint*)bucket)[0], 1u, transparentSlot);
+            if (transparentSlot >= params.transparentCapacity)
+                break;
+            DrawCommand transparentCommand;
+            transparentCommand.indexCount = part.indexCount;
+            transparentCommand.instanceCount = instanceCount;
+            transparentCommand.firstIndex = part.indexStart;
+            transparentCommand.vertexOffset = 0;
+            transparentCommand.firstInstance = 0;
+            ((DrawCommand*)(bucket + CommandOffset))[transparentSlot] = transparentCommand;
+
+            TransparentDraw transparentDraw;
+            transparentDraw.world0 = actor.world0;
+            transparentDraw.world1 = actor.world1;
+            transparentDraw.world2 = actor.world2;
+            transparentDraw.world0.w -= camera.x;
+            transparentDraw.world1.w -= camera.y;
+            transparentDraw.world2.w -= camera.z;
+            transparentDraw.material = partAddress;
+            transparentDraw.vertices = part.vertices;
+            transparentDraw.instances = actor.instances;
+            transparentDraw.instanceStart = actor.instanceStart;
+            transparentDraw.instanceCount = instanceCount;
+            transparentDraw.instanceIndices = 0;
+            if (blockCulled)
+            {
+                uint listBase = (params.occlusionPhase == 2 ? actor.cubeIndexTotal : 0u) + actor.cubeIndexOffset;
+                uint64_t lists = (actor.cubeJob & TREE_JOB_FLAG) != 0 ? params.treeIndices : params.cubeIndices;
+                transparentDraw.instanceIndices = lists + (uint64_t)listBase * 4u;
+            }
+            transparentDraw.pad0 = 0;
+            transparentDraw.pad1 = 0;
+            ((TransparentDraw*)(bucket + CommandOffset + (uint64_t)params.transparentCapacity * CommandStride))[transparentSlot] =
+                transparentDraw;
+        }
     }
 
     // The reflection probe captures the full surrounding scene, not a shadow-caster list.
@@ -594,6 +909,9 @@ void main(uint3 threadId : SV_DispatchThreadID)
         if (abs(x) <= 1.0 + rx && abs(y) <= 1.0 + ry)
             cascadeMask |= 1u << cascade;
     }
+    // Static casters only matter for cascades whose cached static layer is re-rendered this frame.
+    if (params.cascadeLists != 0 && !isDynamicCaster(actor))
+        cascadeMask &= params.staticCascadeMask;
     if (cascadeMask == 0)
         return;
 
@@ -605,17 +923,22 @@ void main(uint3 threadId : SV_DispatchThreadID)
         return;
     }
 
-    uint nearMask = cascadeMask & 3u;
-    uint farMask = cascadeMask & 12u;
-    if (lod == 0)
-    {
-        appendShadowCasters(actor, push.ranges[actor.rangeBase], cascadeMask, camera, params, diag);
-    }
-    else
-    {
-        if (nearMask != 0)
-            appendShadowCasters(actor, push.ranges[actor.rangeBase], nearMask, camera, params, diag);
-        if (farMask != 0)
-            appendShadowCasters(actor, range, farMask, camera, params, diag);
-    }
+    // Near cascades: LOD0 (stable close silhouettes, user feedback 2026-10-21). Far cascades: stock MyPreparePass
+    // shadow LOD = min(max(MinLod, lod + (visible in the main view ? LodShiftVisible : LodShift)), last LOD).
+    uint last = max(actor.lodCount, 1u) - 1u;
+    uint lod2 = min(max(params.shadowMinLod2, lod + (cameraVisible ? params.shadowLodShiftVisible2 : params.shadowLodShift2)), last);
+    uint lod3 = min(max(params.shadowMinLod3, lod + (cameraVisible ? params.shadowLodShiftVisible3 : params.shadowLodShift3)), last);
+    uint mask0 = cascadeMask & 3u;
+    uint mask2 = cascadeMask & 4u;
+    uint mask3 = cascadeMask & 8u;
+    // Merge cascades that end up with the same LOD (one caster append each).
+    if (lod2 == 0) { mask0 |= mask2; mask2 = 0u; }
+    if (lod3 == 0) { mask0 |= mask3; mask3 = 0u; }
+    if (mask2 != 0 && mask3 != 0 && lod2 == lod3) { mask2 |= mask3; mask3 = 0u; }
+    if (mask0 != 0)
+        appendShadowCasters(actor, push.ranges[actor.rangeBase], mask0, camera, params, diag);
+    if (mask2 != 0)
+        appendShadowCasters(actor, push.ranges[actor.rangeBase + lod2], mask2, camera, params, diag);
+    if (mask3 != 0)
+        appendShadowCasters(actor, push.ranges[actor.rangeBase + lod3], mask3, camera, params, diag);
 }

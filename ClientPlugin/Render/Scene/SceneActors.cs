@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using ClientPlugin.Render.Textures;
 using VRage.Utils;
 using VRageMath;
 using VRageRender;
@@ -30,9 +32,17 @@ internal sealed class SceneActor
     public bool Near;
 
     public Vector3 ColorMaskHsv;
+    // UpdateRenderEntity.Dithering (stock MyRenderableComponent.SetDithering): 0 none, > 0 dither out (that fraction
+    // of the pixels discarded), < 0 hologram (projector blueprints, build previews); see Scene/Model.slang.
+    public float Dithering;
     public Vector3 ColorMul = Vector3.One;
     public float Emissivity = 1f;
     public int DepthBias;
+    // CreateRenderVoxelDebris (ore/stone floating objects, voxel debris): drawn with this voxel material's textures,
+    // triplanar in object space, one texture tile per VoxelDebrisScale metres (the material's near tiling, set when the
+    // textures resolve; stock VOXEL_MAP_SINGLE on the model); -1 = normal model.
+    public int VoxelDebrisMaterial = -1;
+    public float VoxelDebrisScale = 1f;
     public float MaxViewDistance = float.MaxValue;
     public BoundingBox? LocalAabb;
     public int Lod;
@@ -42,6 +52,9 @@ internal sealed class SceneActor
 
     // ChangeMaterialTexture: material slot -> replacement textures (cockpit/LCD screen areas)
     public Dictionary<string, MyTextureChange> TextureChanges;
+    // TextureChanges is a converted skin table shared with other actors (SceneActors.ConvertChanges);
+    // copy it before merging further changes into it.
+    public bool TextureChangesShared;
 
     // CreateStaticGroup: one model drawn once per local matrix
     public Vector3D StaticTranslation;
@@ -76,6 +89,12 @@ internal sealed class SceneActor
 
     // Cached parts/material records need a refresh (colour, emissive, flags, texture changes)
     public bool MaterialDirty;
+    // Bumped on every colour/emissivity/material-override change (consumers cache per-actor derived values by it).
+    public int MaterialRevision;
+
+    // Set by SceneActors.Remove/Clear. Renderer lists that are processed under a time budget (created,
+    // deferred) can still hold the object; it must not be cached or drawn after this.
+    public bool Removed;
 }
 
 // Actors by render object ID. The game owns lifetime; messages mutate this on the render thread only.
@@ -84,8 +103,10 @@ internal sealed class SceneActors
     private sealed class PendingActor
     {
         public Vector3? ColorMaskHsv;
+        public float? Dithering;
         public Vector3? ColorMul;
         public Dictionary<string, MyTextureChange> TextureChanges;
+        public bool TextureChangesShared;
         public uint? ParentId;
         public Matrix? LocalMatrix;
         public MatrixD? WorldMatrix;
@@ -125,11 +146,22 @@ internal sealed class SceneActors
     public IReadOnlyList<SceneActor> Skinned => skinned;
     public IReadOnlyList<SceneActor> DirtyActors => dirtyActors;
     public IReadOnlyList<SceneActor> MaterialDirtyActors => materialDirtyActors;
+    // Span views for the per-frame loops (no interface enumerator, no virtual indexer). Valid until the lists change.
+    public ReadOnlySpan<SceneActor> DirtyActorSpan => System.Runtime.InteropServices.CollectionsMarshal.AsSpan(dirtyActors);
+    public ReadOnlySpan<SceneActor> MaterialDirtyActorSpan =>
+        System.Runtime.InteropServices.CollectionsMarshal.AsSpan(materialDirtyActors);
     public IReadOnlyList<SceneActor> VisibilityUpdates => visibilityUpdates;
 
     // Actors added since the last part-cache pass. ModelPass appends them incrementally.
     public IReadOnlyList<SceneActor> CreatedActors => createdActors;
     public void ClearCreatedActors() => createdActors.Clear();
+
+    // Part-cache reset: every live actor is re-added through the budgeted created-actor path.
+    public void RequeueAllAsCreated()
+    {
+        createdActors.Clear();
+        createdActors.AddRange(actors.Values);
+    }
     public void ClearRemovedActors() => removedActorIds.Clear();
     public void ClearRecreatedActors() => recreatedActors.Clear();
 
@@ -208,6 +240,7 @@ internal sealed class SceneActors
 
     private void MarkMaterialDirty(SceneActor actor)
     {
+        actor.MaterialRevision++;
         if (actor.MaterialDirty)
             return;
 
@@ -260,6 +293,30 @@ internal sealed class SceneActors
             Near = (message.Flags & RenderFlags.Near) != 0,
             DepthBias = message.DepthBias,
             MaxViewDistance = message.MaxViewDistance,
+        };
+        ApplyPending(actor);
+
+        actors[message.ID] = actor;
+        createdActors.Add(actor);
+        revCreate++;
+        revision++;
+        transformRevision++;
+        MarkDirtyTree(actor);
+    }
+
+    // Stock MyRender11 CreateRenderVoxelDebris: a scene object with the model, its parts shaded with the voxel
+    // material (MyRenderableComponent.DebrisEntityData -> VOXEL_MAP_SINGLE).
+    public void CreateVoxelDebris(MyRenderMessageCreateRenderVoxelDebris message)
+    {
+        var actor = new SceneActor
+        {
+            Id = message.ID,
+            Model = message.Model,
+            Flags = RenderFlags.Visible | RenderFlags.CastShadows,
+            Technique = MyMeshDrawTechnique.MESH,
+            WorldMatrix = message.WorldMatrix,
+            Visible = true,
+            VoxelDebrisMaterial = message.VoxelMaterialIndex,
         };
         ApplyPending(actor);
 
@@ -366,6 +423,8 @@ internal sealed class SceneActors
         pending.Remove(actor.Id);
         if (state.ColorMaskHsv.HasValue)
             actor.ColorMaskHsv = state.ColorMaskHsv.Value;
+        if (state.Dithering.HasValue)
+            actor.Dithering = state.Dithering.Value;
         if (state.ColorMul.HasValue)
             actor.ColorMul = state.ColorMul.Value;
         if (state.ParentId.HasValue)
@@ -393,9 +452,17 @@ internal sealed class SceneActors
             actor.InstanceCount = state.InstanceCount.Value;
         if (state.TextureChanges != null)
         {
-            actor.TextureChanges ??= new Dictionary<string, MyTextureChange>(StringComparer.OrdinalIgnoreCase);
-            foreach (var pair in state.TextureChanges)
-                actor.TextureChanges[pair.Key] = pair.Value;
+            if (actor.TextureChanges == null)
+            {
+                actor.TextureChanges = state.TextureChanges;
+                actor.TextureChangesShared = state.TextureChangesShared;
+            }
+            else
+            {
+                var target = Writable(ref actor.TextureChanges, ref actor.TextureChangesShared);
+                foreach (var pair in state.TextureChanges)
+                    target[pair.Key] = pair.Value;
+            }
         }
     }
 
@@ -427,6 +494,27 @@ internal sealed class SceneActors
         return (MatrixD)actor.LocalMatrix * ResolveWorldMatrix(parent, depth + 1);
     }
 
+    // Statistics (VULKAN_DEBUG_ACTOR_DIRTY): transform updates received / of them identical to the stored matrix.
+    private long updateMessages, redundantUpdates;
+    public (long Messages, long Redundant) TakeUpdateStats()
+    {
+        var stats = (updateMessages, redundantUpdates);
+        updateMessages = redundantUpdates = 0;
+        return stats;
+    }
+
+    private static bool SameMatrix(in Matrix a, in Matrix b) =>
+        a.M11 == b.M11 && a.M12 == b.M12 && a.M13 == b.M13 && a.M14 == b.M14 &&
+        a.M21 == b.M21 && a.M22 == b.M22 && a.M23 == b.M23 && a.M24 == b.M24 &&
+        a.M31 == b.M31 && a.M32 == b.M32 && a.M33 == b.M33 && a.M34 == b.M34 &&
+        a.M41 == b.M41 && a.M42 == b.M42 && a.M43 == b.M43 && a.M44 == b.M44;
+
+    private static bool SameMatrix(in MatrixD a, in MatrixD b) =>
+        a.M11 == b.M11 && a.M12 == b.M12 && a.M13 == b.M13 && a.M14 == b.M14 &&
+        a.M21 == b.M21 && a.M22 == b.M22 && a.M23 == b.M23 && a.M24 == b.M24 &&
+        a.M31 == b.M31 && a.M32 == b.M32 && a.M33 == b.M33 && a.M34 == b.M34 &&
+        a.M41 == b.M41 && a.M42 == b.M42 && a.M43 == b.M43 && a.M44 == b.M44;
+
     public void Update(MyRenderMessageUpdateRenderObject message)
     {
         var actor = Find(message.ID);
@@ -444,17 +532,31 @@ internal sealed class SceneActors
 
         // The relative transform (set by SetParentCullObject / a pending local update) is what
         // places subparts; world updates continue to drive the cull-object root and the character.
+        // An update that repeats the matrix the actor already has changes nothing: no revision bump, no dirty subtree
+        // (the game re-sends transforms of objects that did not move).
         if (message.Data.HasWorldMatrix)
         {
-            actor.WorldMatrix = message.Data.WorldMatrix;
-            transformRevision++;
-            MarkDirtyTree(actor);
+            updateMessages++;
+            if (SameMatrix(in actor.WorldMatrix, in message.Data.WorldMatrix))
+                redundantUpdates++;
+            else
+            {
+                actor.WorldMatrix = message.Data.WorldMatrix;
+                transformRevision++;
+                MarkDirtyTree(actor);
+            }
         }
         if (message.Data.HasLocalMatrix)
         {
-            actor.LocalMatrix = message.Data.LocalMatrix;
-            transformRevision++;
-            MarkDirtyTree(actor);
+            updateMessages++;
+            if (SameMatrix(in actor.LocalMatrix, in message.Data.LocalMatrix))
+                redundantUpdates++;
+            else
+            {
+                actor.LocalMatrix = message.Data.LocalMatrix;
+                transformRevision++;
+                MarkDirtyTree(actor);
+            }
         }
         if (message.Data.HasLocalAABB)
         {
@@ -475,6 +577,10 @@ internal sealed class SceneActors
         }
     }
 
+    // VULKAN_DEBUG_DITHERING=1: logs dithering changes (holograms, fades).
+    private static readonly bool DebugDithering = System.Environment.GetEnvironmentVariable("VULKAN_DEBUG_DITHERING") == "1";
+    private int loggedDithering;
+
     public void UpdateEntity(MyRenderMessageUpdateRenderEntity message)
     {
         var actor = Find(message.ID);
@@ -483,6 +589,8 @@ internal sealed class SceneActors
             var state = PendingFor(message.ID);
             if (message.ColorMaskHSV.HasValue)
                 state.ColorMaskHsv = message.ColorMaskHSV.Value;
+            if (message.Dithering.HasValue)
+                state.Dithering = message.Dithering.Value;
             if (message.DiffuseColor.HasValue)
                 state.ColorMul = message.DiffuseColor.Value.ToVector3();
             return;
@@ -490,6 +598,12 @@ internal sealed class SceneActors
 
         if (message.ColorMaskHSV.HasValue)
             actor.ColorMaskHsv = message.ColorMaskHSV.Value;
+        if (message.Dithering.HasValue)
+        {
+            if (DebugDithering && actor.Dithering != message.Dithering.Value && loggedDithering++ < 40)
+                RenderLog.Info($"Dithering {message.ID} {actor.Model}: {message.Dithering.Value:F3}");
+            actor.Dithering = message.Dithering.Value;
+        }
         MarkDirty(actor);
         if (message.DiffuseColor.HasValue)
         {
@@ -505,7 +619,7 @@ internal sealed class SceneActors
         if (actor == null)
             return;
 
-        var materialName = message.MaterialName.String;
+        var materialName = NameOf(message.MaterialName);
         if (string.IsNullOrEmpty(materialName))
         {
             if (message.FlagsChange.HasValue)
@@ -541,7 +655,7 @@ internal sealed class SceneActors
         if (actor == null)
             return;
 
-        var materialName = message.MaterialName.String;
+        var materialName = NameOf(message.MaterialName);
         var overrides = actor.MaterialOverrides ??= new Dictionary<string, MaterialOverride>();
         if (!overrides.TryGetValue(materialName, out var material))
             overrides[materialName] = material = new MaterialOverride();
@@ -655,7 +769,131 @@ internal sealed class SceneActors
         }
     }
 
+    // MyStringId.String takes the game's global FastResourceLock; IDs never change once created, so the
+    // render thread keeps its own copy.
+    private readonly Dictionary<int, string> stringIds = new();
+
+    private string NameOf(MyStringId id)
+    {
+        if (!stringIds.TryGetValue(id.Id, out var name))
+            stringIds[id.Id] = name = id.String;
+        return name;
+    }
+
+    // Grid render cells send the skin definition's own SkinTextureChanges dictionary (every material of the
+    // skin) for each cell. Copying it per actor cost ~0.6 s and ~50 MB of garbage for the ~10k cells of a
+    // large world in one frame. Each distinct source dictionary is converted once and shared by all actors
+    // (copy-on-write). The source could be mutated and re-sent (cockpit screens), so a hit is checked against
+    // a snapshot of the entries it was converted from (no allocation, reference compares only).
+    private sealed class ConvertedChanges
+    {
+        public Dictionary<string, MyTextureChange> Table;
+        public (int Key, MyTextureChange Value)[] Snapshot;
+    }
+
+    private readonly Dictionary<Dictionary<MyStringId, MyTextureChange>, ConvertedChanges> convertedChanges =
+        new(ReferenceEqualityComparer.Instance);
+
+    private Dictionary<string, MyTextureChange> ConvertChanges(Dictionary<MyStringId, MyTextureChange> source)
+    {
+        if (convertedChanges.TryGetValue(source, out var converted) && Matches(converted.Snapshot, source))
+            return converted.Table;
+
+        var table = new Dictionary<string, MyTextureChange>(source.Count, StringComparer.OrdinalIgnoreCase);
+        var snapshot = new (int, MyTextureChange)[source.Count];
+        var index = 0;
+        foreach (var pair in source)
+        {
+            table[NameOf(pair.Key)] = pair.Value;
+            snapshot[index++] = (pair.Key.Id, pair.Value);
+            PreloadChange(pair.Value);
+        }
+
+        // Message-pool dictionaries (single-material changes) are new per call; only keep tables that
+        // are worth sharing, and bound the cache in case a mod sends fresh dictionaries every time.
+        if (source.Count > 1)
+        {
+            if (convertedChanges.Count > 4096)
+                convertedChanges.Clear();
+            convertedChanges[source] = new ConvertedChanges { Table = table, Snapshot = snapshot };
+        }
+        return table;
+    }
+
+    // Skin tables arrive with the grids during world load, but their textures were only requested when a part first
+    // drew with them - after the loading screen closed, so skinned blocks popped from plain to skinned (measured:
+    // ~70 skin textures first requested 0-2 s after the world appeared). Start the background loads as soon as a
+    // table is converted, with the same names and kinds ModelPass.GetChangedTexture uses (only skins in use).
+    public TextureCache Textures { get; set; }
+
+    private void PreloadChange(in MyTextureChange change)
+    {
+        if (Textures == null)
+            return;
+        Preload(change.ColorMetalFileName, TextureCache.TextureKind.ColorMetal);
+        Preload(change.NormalGlossFileName, TextureCache.TextureKind.NormalGloss);
+        Preload(change.ExtensionsFileName, TextureCache.TextureKind.Extensions);
+        Preload(change.AlphamaskFileName, TextureCache.TextureKind.Alphamask);
+    }
+
+    private void Preload(string fileName, TextureCache.TextureKind kind)
+    {
+        if (string.IsNullOrEmpty(fileName) || MyRenderProxy.IsValidGeneratedTextureName(fileName))
+            return;
+        Textures.Get(fileName.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar),
+            waitTillLoaded: false, kind);
+    }
+
+    private static bool Matches((int Key, MyTextureChange Value)[] snapshot, Dictionary<MyStringId, MyTextureChange> source)
+    {
+        if (snapshot.Length != source.Count)
+            return false;
+        var index = 0;
+        foreach (var pair in source)
+        {
+            ref readonly var entry = ref snapshot[index++];
+            if (entry.Key != pair.Key.Id ||
+                !ReferenceEquals(entry.Value.ColorMetalFileName, pair.Value.ColorMetalFileName) ||
+                !ReferenceEquals(entry.Value.NormalGlossFileName, pair.Value.NormalGlossFileName) ||
+                !ReferenceEquals(entry.Value.ExtensionsFileName, pair.Value.ExtensionsFileName) ||
+                !ReferenceEquals(entry.Value.AlphamaskFileName, pair.Value.AlphamaskFileName))
+                return false;
+        }
+        return true;
+    }
+
+    private static Dictionary<string, MyTextureChange> Writable(ref Dictionary<string, MyTextureChange> changes,
+        ref bool shared)
+    {
+        if (changes == null)
+        {
+            changes = new Dictionary<string, MyTextureChange>(StringComparer.OrdinalIgnoreCase);
+            shared = false;
+        }
+        else if (shared)
+        {
+            changes = new Dictionary<string, MyTextureChange>(changes, StringComparer.OrdinalIgnoreCase);
+            shared = false;
+        }
+        return changes;
+    }
+
     // ChangeMaterialTexture: merge per-material texture replacements; Changes == null clears them
+    private void MergeChanges(ref Dictionary<string, MyTextureChange> changes, ref bool shared,
+        Dictionary<MyStringId, MyTextureChange> source)
+    {
+        if (changes == null)
+        {
+            changes = ConvertChanges(source);
+            shared = true;
+            return;
+        }
+
+        var target = Writable(ref changes, ref shared);
+        foreach (var pair in source)
+            target[NameOf(pair.Key)] = pair.Value;
+    }
+
     public void ChangeMaterialTexture(MyRenderMessageChangeMaterialTexture message)
     {
         var actor = Find(message.RenderObjectID);
@@ -668,24 +906,15 @@ internal sealed class SceneActors
                 return;
             }
 
-            state.TextureChanges ??= new Dictionary<string, MyTextureChange>(StringComparer.OrdinalIgnoreCase);
-            foreach (var pair in message.Changes)
-                state.TextureChanges[pair.Key.String] = pair.Value;
+            MergeChanges(ref state.TextureChanges, ref state.TextureChangesShared, message.Changes);
             revTexture++;
             return;
         }
 
         if (message.Changes == null)
-        {
             actor.TextureChanges = null;
-            MarkMaterialDirty(actor);
-            revTexture++;
-            return;
-        }
-
-        var changes = actor.TextureChanges ??= new Dictionary<string, MyTextureChange>(StringComparer.OrdinalIgnoreCase);
-        foreach (var pair in message.Changes)
-            changes[pair.Key.String] = pair.Value;
+        else
+            MergeChanges(ref actor.TextureChanges, ref actor.TextureChangesShared, message.Changes);
         MarkMaterialDirty(actor);
         revTexture++;
     }
@@ -732,20 +961,35 @@ internal sealed class SceneActors
         pending.Remove(id);
         if (!actors.Remove(id, out var removed))
             return;
+        removed.Removed = true;
         skinned.Remove(removed);
         visibilityUpdates.Remove(removed);
-        dirtyActors.Remove(removed);
-        materialDirtyActors.Remove(removed);
+        // The flags mirror list membership; skipping the O(n) scans matters when a grid with
+        // thousands of cells is removed while the lists are long (world load/unload).
+        if (removed.StateDirty)
+        {
+            removed.StateDirty = false;
+            dirtyActors.Remove(removed);
+        }
+        if (removed.MaterialDirty)
+        {
+            removed.MaterialDirty = false;
+            materialDirtyActors.Remove(removed);
+        }
         if (removed.ParentId != 0 && children.TryGetValue(removed.ParentId, out var oldChildren))
             oldChildren.Remove(id);
-        children.Remove(id);
 
-        foreach (var actor in actors.Values)
+        // Unparent the children through the parent->children map (every ParentId assignment keeps it
+        // current) instead of scanning all actors, which made bulk removals quadratic.
+        if (children.Remove(id, out var childIds))
         {
-            if (actor.ParentId != id)
-                continue;
-            actor.ParentId = 0;
-            MarkDirty(actor);
+            foreach (var childId in childIds)
+            {
+                if (!actors.TryGetValue(childId, out var child) || child.ParentId != id)
+                    continue;
+                child.ParentId = 0;
+                MarkDirty(child);
+            }
         }
         revRemove++;
         revision++;
@@ -756,6 +1000,8 @@ internal sealed class SceneActors
 
     public void Clear()
     {
+        foreach (var actor in actors.Values)
+            actor.Removed = true;
         actors.Clear();
         pending.Clear();
         skinned.Clear();

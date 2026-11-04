@@ -66,27 +66,43 @@ internal sealed class DebugDrawPass : IDisposable
             Code = ShaderBytecode.DebugDraw.Code.ToArray(),
             VertexEntry = ShaderBytecode.DebugDraw.VertexMain,
             FragmentEntry = ShaderBytecode.DebugDraw.FragmentMain,
-            ColorFormats = [SceneTargets.ColorFormat, SceneTargets.GBufferFormat, SceneTargets.GBufferFormat],
+            ColorFormats = SceneTargets.MainColorFormats,
             DepthFormat = SceneTargets.DepthFormat,
             Topology = VkPrimitiveTopology.LineList,
             CullMode = VkCullModeFlags.None,
             DepthTest = false,
             DepthWrite = false,
             Samples = samples,
-            BlendStates = [blend, noWrite, noWrite],
+            BlendStates = [blend, noWrite, noWrite, noWrite],
         }.Build(context, "debug-draw");
     }
 
     public void Add(MyRenderMessageDebugDrawSphere message) => spheres.Add(message);
 
-    public void Clear() => spheres.Clear();
+    // Renderer-side markers (world position, radius, colour), cleared with the game's spheres each frame.
+    private readonly List<(Vector3D Position, float Radius, Vector4 Color)> markers = new();
+
+    public void AddMarker(Vector3D position, float radius, Vector4 color) => markers.Add((position, radius, color));
+
+    public void Clear()
+    {
+        spheres.Clear();
+        markers.Clear();
+    }
 
     public unsafe void Record(VkCommandBuffer commands, CameraState camera)
     {
-        if (spheres.Count == 0)
+        if (spheres.Count == 0 && markers.Count == 0)
             return;
 
         vertices.Clear();
+        foreach (var marker in markers)
+        {
+            var center = (Vector3)(marker.Position - camera.Position);
+            AddCircle(center, marker.Radius, marker.Color, 0);
+            AddCircle(center, marker.Radius, marker.Color, 1);
+            AddCircle(center, marker.Radius, marker.Color, 2);
+        }
         foreach (var sphere in spheres)
         {
             var center = (Vector3)(sphere.Position - camera.Position);
@@ -115,7 +131,7 @@ internal sealed class DebugDrawPass : IDisposable
         for (var i = 0; i < vertices.Count; i++)
             destination[i] = vertices[i];
 
-        var vp = Matrix.Transpose(camera.ViewProjectionAt0);
+        var vp = Matrix.Transpose(camera.JitteredViewProjectionAt0);
         var push = new DebugPush
         {
             ViewProjection0 = new Vector4(vp.M11, vp.M12, vp.M13, vp.M14),

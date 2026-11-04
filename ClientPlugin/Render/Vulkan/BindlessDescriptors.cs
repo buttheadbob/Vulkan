@@ -61,6 +61,10 @@ internal sealed unsafe class BindlessDescriptors : IDisposable
     public VkDescriptorSet Set { get; private set; }
     public VkPipelineLayout PipelineLayout { get; private set; }
 
+    // Mip LOD bias of the anisotropic (material) sampler, read when the samplers are created. Temporal upscaling
+    // sets log2(render / output resolution) so textures keep their output-resolution sharpness.
+    public static float MaterialLodBias { get; set; }
+
     public BindlessDescriptors(GpuContext context)
     {
         this.context = context;
@@ -71,17 +75,18 @@ internal sealed unsafe class BindlessDescriptors : IDisposable
         context.Instance.Api.vkGetPhysicalDeviceProperties2(context.Device.PhysicalDevice, &properties2);
         MaxTextures = Math.Min(65536u, properties12.maxDescriptorSetUpdateAfterBindSampledImages);
 
-        CreateSamplers(properties2.properties.limits.maxSamplerAnisotropy);
+        CreateSamplers(properties2.properties.limits.maxSamplerAnisotropy, properties2.properties.limits.maxSamplerLodBias);
         CreateLayouts();
         CreateSet();
         CreateDefaultTextures();
     }
 
-    private void CreateSamplers(float maxAnisotropy)
+    private void CreateSamplers(float maxAnisotropy, float maxLodBias)
     {
         var api = context.Device.Api;
 
-        VkSampler Create(VkFilter filter, VkSamplerMipmapMode mipmap, VkSamplerAddressMode address, float anisotropy)
+        VkSampler Create(VkFilter filter, VkSamplerMipmapMode mipmap, VkSamplerAddressMode address, float anisotropy,
+            float lodBias = 0f)
         {
             var info = new VkSamplerCreateInfo
             {
@@ -93,6 +98,7 @@ internal sealed unsafe class BindlessDescriptors : IDisposable
                 addressModeW = address,
                 anisotropyEnable = anisotropy > 1,
                 maxAnisotropy = anisotropy,
+                mipLodBias = Math.Clamp(lodBias, -maxLodBias, maxLodBias),
                 minLod = 0,
                 maxLod = VK_LOD_CLAMP_NONE,
             };
@@ -104,7 +110,10 @@ internal sealed unsafe class BindlessDescriptors : IDisposable
         samplers[(int)SamplerSlot.LinearClamp] = Create(VkFilter.Linear, VkSamplerMipmapMode.Linear, VkSamplerAddressMode.ClampToEdge, 1);
         samplers[(int)SamplerSlot.LinearWrap] = Create(VkFilter.Linear, VkSamplerMipmapMode.Linear, VkSamplerAddressMode.Repeat, 1);
         samplers[(int)SamplerSlot.PointClamp] = Create(VkFilter.Nearest, VkSamplerMipmapMode.Nearest, VkSamplerAddressMode.ClampToEdge, 1);
-        samplers[(int)SamplerSlot.AnisotropicWrap] = Create(VkFilter.Linear, VkSamplerMipmapMode.Linear, VkSamplerAddressMode.Repeat, Math.Min(16f, maxAnisotropy));
+        samplers[(int)SamplerSlot.AnisotropicWrap] = Create(VkFilter.Linear, VkSamplerMipmapMode.Linear, VkSamplerAddressMode.Repeat, Math.Min(16f, maxAnisotropy),
+            MaterialLodBias);
+        if (MaterialLodBias != 0f)
+            RenderLog.Info($"Material texture LOD bias {MaterialLodBias:F2} (temporal upscaling)");
     }
 
     private void CreateLayouts()

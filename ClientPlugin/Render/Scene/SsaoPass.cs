@@ -13,7 +13,7 @@ namespace ClientPlugin.Render.Scene;
 // sampled layout) and before the composite, which blurs it depth-aware and applies it mostly to ambient light.
 internal sealed unsafe class SsaoPass : IDisposable
 {
-    private const VkFormat Format = VkFormat.R16Sfloat;
+    private const VkFormat Format = VkFormat.R16G16B16A16Sfloat; // occlusion in rgb (the denoiser filters rgb)
     private const float Radius = 2.0f;     // stock HBAO Radius
     private const float Bias = 0.2f;       // stock HBAO Bias
     private const float Intensity = 1.6f;
@@ -29,12 +29,22 @@ internal sealed unsafe class SsaoPass : IDisposable
         public float Intensity;
         public float PixelScale;
         public Vector2 FullResolution;
+        public uint RtRays;
+        public float RtRadius;
+        public float Power;
+        public uint FrameIndex;     // ray-traced AO: low-discrepancy sample sequence position
     }
 
     private readonly GpuContext context;
     private readonly VkPipeline pipeline;
+    // The raw AO of this frame; with ray-traced AO the SvgfDenoiser turns it into the texture the composite reads.
     private GpuImage target;
+    private uint rawSlot;
     private VkImageLayout layout = VkImageLayout.Undefined;
+    private SvgfDenoiser denoiser;
+    private bool denoised;
+    private uint frameIndex;
+    private bool? wasDenoised;
     private VkExtent2D extent;
 
     public SsaoPass(GpuContext context)
@@ -43,7 +53,8 @@ internal sealed unsafe class SsaoPass : IDisposable
         Enabled = Environment.GetEnvironmentVariable("VULKAN_NO_SSAO") != "1";
         pipeline = new GraphicsPipelineBuilder
         {
-            Code = ShaderBytecode.Ssao.Code.ToArray(),
+            // Ray-tracing GPUs use the RAY_TRACING variant (ray-traced AO when RtLevel > 0; same entry points).
+            Code = context.Device.RayTracing ? ShaderBytecode.SsaoRt.Code.ToArray() : ShaderBytecode.Ssao.Code.ToArray(),
             VertexEntry = ShaderBytecode.Ssao.VertexMain,
             FragmentEntry = ShaderBytecode.Ssao.FragmentMain,
             ColorFormats = [Format],
@@ -58,15 +69,29 @@ internal sealed unsafe class SsaoPass : IDisposable
 
     public bool Enabled { get; }
 
-    // Bindless slot of this frame's AO (0 when disabled or not recorded).
-    public uint Slot { get; private set; }
+    // AO exponent. Stock HBAO+ uses PowerExponent 4 on its own estimator; with this SSAO estimator 2 matched the
+    // stock captures best (deck exact, hull -2, grass closer; 4 made hull/deck darker than stock). VULKAN_AO_POWER=<x>.
+    public static float Power =
+        float.TryParse(Environment.GetEnvironmentVariable("VULKAN_AO_POWER"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var power) ? power : 2f;
 
-    public void Record(VkCommandBuffer commands, SceneTargets targets, CameraState camera, ulong frameConstants)
+    // Ray-traced AO level for this frame (0 off = screen-space AO, 1/2/3 = 2/4/8 rays per half-res pixel); only used
+    // when the frame constants carry a TLAS.
+    public int RtLevel { get; set; }
+
+    // Bindless slot of the AO target (only valid on frames where Record returned true).
+    public uint Slot => denoised && denoiser != null ? denoiser.OutputSlot : rawSlot;
+
+    // Returns false when nothing was recorded this frame; the composite must then not apply AO (the target
+    // would hold an older frame's result, or be undefined right after a resize).
+    public bool Record(VkCommandBuffer commands, FrameLoop frameLoop, SceneTargets targets, CameraState camera,
+        ulong frameConstants)
     {
         if (!Enabled || frameConstants == 0 || !camera.HasValue)
-            return;
+            return false;
         EnsureSize(targets.Extent);
         var api = context.Device.Api;
+        var rtRays = context.Device.RayTracing && RtLevel > 0 ? (RtLevel >= 3 ? 2u : 1u) : 0u;
 
         Transition(commands, VkImageLayout.ColorAttachmentOptimal,
             VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead,
@@ -102,6 +127,11 @@ internal sealed unsafe class SsaoPass : IDisposable
             Intensity = Intensity,
             PixelScale = camera.FovV > 0f ? 0.5f * targets.Extent.height / MathF.Tan(camera.FovV * 0.5f) : 0f,
             FullResolution = new Vector2(targets.Extent.width, targets.Extent.height),
+            // 1/1/2 rays (Low/Medium/High) per half-resolution texel; the denoiser accumulates and filters them.
+            RtRays = rtRays,
+            FrameIndex = frameIndex++,
+            RtRadius = Radius,
+            Power = Power,
         };
         api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
             0, (uint)sizeof(PushConstants), &push);
@@ -111,6 +141,17 @@ internal sealed unsafe class SsaoPass : IDisposable
         Transition(commands, VkImageLayout.ShaderReadOnlyOptimal,
             VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
             VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead);
+        denoised = false;
+        if (rtRays > 0)
+        {
+            denoiser ??= new SvgfDenoiser(context, "ssao", iterations: 4);
+            if (wasDenoised != true)
+                denoiser.Reset();
+            denoised = denoiser.Record(commands, frameLoop, targets, frameConstants, rawSlot, extent.width, extent.height,
+                2u, alphaMin: 0.06f, sigmaLuma: 4f, maxRadiance: 2f);
+        }
+        wasDenoised = denoised;
+        return true;
     }
 
     private void EnsureSize(VkExtent2D full)
@@ -121,14 +162,15 @@ internal sealed unsafe class SsaoPass : IDisposable
             return;
 
         target?.Dispose();
-        if (Slot != 0)
-            context.Bindless.FreeTextureSlot(Slot);
+        if (rawSlot != 0)
+            context.Bindless.FreeTextureSlot(rawSlot);
         extent = new VkExtent2D(width, height);
         target = GpuImage.Create2D(context, width, height, 1, 1, Format,
             VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled);
-        Slot = context.Bindless.AllocateTextureSlot();
-        context.Bindless.WriteTexture(Slot, target.View);
+        rawSlot = context.Bindless.AllocateTextureSlot();
+        context.Bindless.WriteTexture(rawSlot, target.View);
         layout = VkImageLayout.Undefined;
+        wasDenoised = false;
     }
 
     private void Transition(VkCommandBuffer commands, VkImageLayout newLayout, VkPipelineStageFlags2 srcStage,
@@ -156,9 +198,10 @@ internal sealed unsafe class SsaoPass : IDisposable
 
     public void Dispose()
     {
+        denoiser?.Dispose();
         target?.Dispose();
-        if (Slot != 0)
-            context.Bindless.FreeTextureSlot(Slot);
+        if (rawSlot != 0)
+            context.Bindless.FreeTextureSlot(rawSlot);
         var handle = pipeline;
         context.Release(() => context.Device.Api.vkDestroyPipeline(handle, null));
     }

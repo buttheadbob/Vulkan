@@ -25,6 +25,21 @@ public enum FrameLimitKind
     Fps240
 }
 
+public enum TonemapperKind
+{
+    Stock,
+    Aces,
+    AgX,
+}
+
+public enum RayTracedShadowQuality
+{
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
 public enum WeatherRenderingKind
 {
     // Unmodified stock rain/snow/hail is drawn by the plugin's own shader weather; everything else
@@ -40,9 +55,10 @@ public class Config : INotifyPropertyChanged
     private RendererKind renderer = RendererKind.Vulkan;
     private bool validation = false;
     private bool diagnostics = true;
+    private bool adaptiveRayTracing = true;
     private FrameLimitKind frameLimit = FrameLimitKind.Unlimited;
     private bool vsync = true;
-    private float exposureScale = 0.5f;
+    private float exposureScale = 1f;
     private float sunScale = 1f;
     private float ambientScale = 1f;
     private float specularScale = 1f;
@@ -51,14 +67,23 @@ public class Config : INotifyPropertyChanged
     private float emissiveScale = 1f;
     private float screenScale = 4f;
     private float lightScale = 1f;
-    private float bloomScale = 0.6f;
+    private float suitLightScale = 1f;
+    private float bloomScale = 1f;
     private float weatherFog = 0f;
     private WeatherRenderingKind weatherRendering = WeatherRenderingKind.Shader;
     private float weatherDensity = 1f;
+    private float particleWeatherDensity = 1f;
+    private float particleWeatherRange = 1f;
     private float effectsDistance = 150f;
     private float shadowDistance = 250f;
     private float renderScale = 1f;
     private bool fxaa = true;
+    private bool taa = true;
+    private int upscaling;
+    private float sharpening;
+    private int spotShadows = 4;
+    private float contactShadows = 1f;
+    private bool enhancedFoliage = true;
     private int fxaaQuality = 2;
     private float modelDetail = 1f;
     private int reflectionQuality = 2;
@@ -70,6 +95,18 @@ public class Config : INotifyPropertyChanged
     private float reflectionMinMip = 2f;
     private float reflectionProbeBlendSeconds = 0.25f;
     private bool shadows = false;
+    private RayTracedShadowQuality rayTracedShadows = RayTracedShadowQuality.Medium;
+    private RayTracedShadowQuality rayTracedReflections = RayTracedShadowQuality.Low;
+    private RayTracedShadowQuality rayTracedGlobalIllumination = RayTracedShadowQuality.Off;
+    private float globalIlluminationStrength = 1f;
+    private RayTracedShadowQuality rayTracedAmbientOcclusion = RayTracedShadowQuality.Low;
+    private RayTracedShadowQuality volumetricLighting = RayTracedShadowQuality.Off; // opt-in: its haze/shafts are beyond stock (it veiled geometry at 60-100 m)
+    private float volumetricStrength = 1f;
+    private bool hdrOutput;
+    private TonemapperKind tonemapper = TonemapperKind.Stock;
+    private bool chromaticAberration = true;
+    private float hdrPaperWhite = 203f;
+    private float hdrPeak = 1000f;
     private int msaaLevel = 2;
     private Binding adminMenuKey = new(MyKeys.F11, alt: true);
     private Binding spawnMenuKey = new(MyKeys.F11, ctrl: true, alt: true);
@@ -80,7 +117,7 @@ public class Config : INotifyPropertyChanged
 
     public readonly string Title = "Vulkan Renderer";
 
-    [Separator("Status")]
+    [Separator("Status", tab: "General")]
 
     [Info("Active renderer", "The renderer running now. Changing the renderer below takes effect after a restart.")]
     public string ActiveRenderer => RendererStatus.ActiveRenderer;
@@ -114,6 +151,27 @@ public class Config : INotifyPropertyChanged
         set => SetField(ref vsync, value);
     }
 
+    [Checkbox(label: "HDR output (restart required)", description: "HDR10 (BT.2020, PQ) output when the display/compositor offers it; otherwise SDR as before. Highlights (sun, lamps, emissives, explosions) go above paper white up to the peak brightness below. Restart required.")]
+    public bool HdrOutput
+    {
+        get => hdrOutput;
+        set => SetField(ref hdrOutput, value);
+    }
+
+    [Slider(80f, 400f, 1f, label: "HDR paper white (nits)", description: "Brightness of SDR white (UI, white surfaces) in HDR output. 203 nits is the ITU-R BT.2408 reference.")]
+    public float HdrPaperWhite
+    {
+        get => hdrPaperWhite;
+        set => SetField(ref hdrPaperWhite, value);
+    }
+
+    [Slider(400f, 4000f, 10f, label: "HDR peak brightness (nits)", description: "The brightest highlight the HDR output produces; set it to your display's peak brightness.")]
+    public float HdrPeak
+    {
+        get => hdrPeak;
+        set => SetField(ref hdrPeak, value);
+    }
+
     [Checkbox(description: "Enables the Vulkan validation layers if installed. Slow, for diagnosing renderer problems only.")]
     public bool Validation
     {
@@ -130,13 +188,69 @@ public class Config : INotifyPropertyChanged
         set => SetField(ref diagnostics, value);
     }
 
-    [Separator("Shadows")]
+    [Separator("Shadows", tab: "Quality")]
 
     [Checkbox(label: "Sun shadows (restart required)", description: "Experimental cascaded sun shadows with soft PCF and alpha-tested casters. Restart required. Contact shadows, LOD1+ verification and quality options are planned.")]
     public bool Shadows
     {
         get => shadows;
         set => SetField(ref shadows, value);
+    }
+
+    [Checkbox(label: "Adaptive ray tracing", description: "Keeps the frame rate playable: when the GPU frame time stays above the target (60 fps, 30 fps with the 30 fps limit) the most expensive ray-traced or volumetric effect is lowered one level at a time, and raised again after a long stretch with headroom. The levels below are the maximum. Ray cost depends on the scene (a large ship with ~100k blocks can cost several times more than open ground). Changes are written to the log and shown on the diagnostics overlay.")]
+    public bool AdaptiveRayTracing
+    {
+        get => adaptiveRayTracing;
+        set => SetField(ref adaptiveRayTracing, value);
+    }
+
+    [Dropdown(label: "Ray-traced shadows", description: "Hardware ray-traced sun shadows for grids, blocks and models (needs a GPU with Vulkan ray tracing, e.g. RX 6000+/RTX 2000+); terrain keeps the cascades. Low: only beyond the shadow distance (distant ships and stations get shadows). Medium: pixel-exact everywhere, hard edges. High: also soft sun-disc penumbrae (best with TAA). Switching between Off and the other levels needs a restart (builds ray-tracing data for every model: several hundred MB of video memory in large worlds); between Low/Medium/High it is live.")]
+    public RayTracedShadowQuality RayTracedShadows
+    {
+        get => rayTracedShadows;
+        set => SetField(ref rayTracedShadows, value);
+    }
+
+    [Dropdown(label: "Ray-traced reflections", description: "Hardware ray-traced reflections on glossy surfaces (metal, polished blocks, glass-like paint) instead of the blurry environment probe: exact, also of off-screen objects (needs Vulkan ray tracing). Low: half resolution, mirror-like surfaces only. Medium: half resolution. High: full resolution, also shadows in the reflections. Rough surfaces keep the probe. Off and on need a restart only if ray-traced shadows are Off.")]
+    public RayTracedShadowQuality RayTracedReflections
+    {
+        get => rayTracedReflections;
+        set => SetField(ref rayTracedReflections, value);
+    }
+
+    [Dropdown(label: "Ray-traced global illumination", description: "Hardware ray-traced light bounce (needs Vulkan ray tracing): sunlit walls and the ground tint nearby surfaces, emissive panels, screens and lamp blocks light their surroundings, and ambient that real geometry blocks is removed. It corrects the environment probe's ambient light instead of adding a second one. Low: 1 ray per 4x4 pixels (about 2 ms at 4K, soft edges), Medium: 1 ray per 2x2 pixels (clean edges), High: 2 rays per 2x2 pixels (about 7 ms at 4K or more); accumulated over frames. Off by default (new). Off and on need a restart only if the other ray-traced features are Off.")]
+    public RayTracedShadowQuality RayTracedGlobalIllumination
+    {
+        get => rayTracedGlobalIllumination;
+        set => SetField(ref rayTracedGlobalIllumination, value);
+    }
+
+    [Slider(0f, 2f, 0.05f, label: "Global illumination strength", description: "Multiplier on the ray-traced global illumination correction (1 = physically estimated, 0 = none).")]
+    public float GlobalIlluminationStrength
+    {
+        get => globalIlluminationStrength;
+        set => SetField(ref globalIlluminationStrength, value < 0f ? 0f : value > 4f ? 4f : value);
+    }
+
+    [Dropdown(label: "Ray-traced ambient occlusion", description: "Hardware ray-traced ambient occlusion instead of the screen-space AO: contact darkening in corners, under overhangs and between blocks, also from geometry off screen or hidden behind other surfaces (needs Vulkan ray tracing). Low/Medium/High: 1/2/4 rays per pixel at half resolution. Off: screen-space AO.")]
+    public RayTracedShadowQuality RayTracedAmbientOcclusion
+    {
+        get => rayTracedAmbientOcclusion;
+        set => SetField(ref rayTracedAmbientOcclusion, value);
+    }
+
+    [Dropdown(label: "Volumetric lighting", description: "Beyond-vanilla effect, off by default: sun light scattered by the air and weather fog, shadowed like surfaces: light shafts through trees, between hulls and under overhangs, stronger in fog and towards the sun (it also adds a light haze over distant geometry, which vanilla does not have). Only inside a planet's atmosphere. Low/Medium/High: 12/24/48 samples per ray at half resolution.")]
+    public RayTracedShadowQuality VolumetricLighting
+    {
+        get => volumetricLighting;
+        set => SetField(ref volumetricLighting, value);
+    }
+
+    [Slider(0f, 4f, 0.05f, label: "Volumetric strength", description: "Multiplier on the volumetric light scattering. 1.0: physically based clear-air haze plus half of the weather fog density.")]
+    public float VolumetricStrength
+    {
+        get => volumetricStrength;
+        set => SetField(ref volumetricStrength, value);
     }
 
     [Slider(50f, 1000f, 10f, label: "Shadow distance", description: "Sun shadows keep their full cascade quality out to this distance and stop beyond it. Higher values cover more of the scene at a higher shadow-map cost. 250 m is the default.")]
@@ -146,6 +260,22 @@ public class Config : INotifyPropertyChanged
         set => SetField(ref shadowDistance, value);
     }
 
+    [Slider(0f, 8f, 1f, SliderAttribute.SliderType.Integer, label: "Spotlight shadows",
+        description: "How many of the nearest shadow-casting spotlights (reflectors, spotlights, vehicle and helmet lamps) get a shadow map, rendered every frame. Vanilla High uses 4. 0 turns spotlight shadows off. Each map costs a depth pass of the geometry in the light's cone.")]
+    public int SpotShadows
+    {
+        get => spotShadows;
+        set => SetField(ref spotShadows, value < 0 ? 0 : value > 8 ? 8 : value);
+    }
+
+    [Slider(0f, 1f, 0.05f, label: "Contact shadows",
+        description: "Screen-space shadows from fine detail near the surface (junctions, small parts, blades against walls) that the sun shadow maps lose. 0 turns them off. Cheap; works on every GPU.")]
+    public float ContactShadows
+    {
+        get => contactShadows;
+        set => SetField(ref contactShadows, value < 0f ? 0f : value > 1f ? 1f : value);
+    }
+
     [Separator("Rendering quality")]
 
     [Slider(150f, 1000f, 10f, label: "Light distance", description: "Maximum distance for dynamic point and spot lights. Sun shadow distance is set separately above.")]
@@ -153,6 +283,52 @@ public class Config : INotifyPropertyChanged
     {
         get => effectsDistance;
         set => SetField(ref effectsDistance, value);
+    }
+
+    [Checkbox(label: "TAA (restart required)", description: "Temporal anti-aliasing: smooths geometry edges, thin lines, alpha-tested foliage and shimmering highlights by accumulating jittered frames. Replaces MSAA while enabled (MSAA is ignored). Applies after a restart.")]
+    public bool Taa
+    {
+        get => taa;
+        set => SetField(ref taa, value);
+    }
+
+    [Slider(0f, 3f, 1f, SliderAttribute.SliderType.Integer, label: "Upscaling",
+        description: "Temporal upscaling (requires TAA): the 3D scene renders at a lower resolution and TAA rebuilds full-resolution detail from its jittered frames. Quality = 67 %, Balanced = 59 %, Performance = 50 % of the screen resolution per axis. Large GPU savings at 1440p and 4K; HUD, text and menus stay at full resolution. Ignored while TAA is off. Texture sharpness for the new level applies after a restart.",
+        valueLabels: ["Off", "Quality", "Balanced", "Performance"])]
+    public int Upscaling
+    {
+        get => upscaling;
+        set => SetField(ref upscaling, value < 0 ? 0 : value > 3 ? 3 : value);
+    }
+
+    // The Upscaling level in effect; VULKAN_UPSCALING=<0..3> overrides the saved value for tests.
+    public static int EffectiveUpscaling =>
+        int.TryParse(System.Environment.GetEnvironmentVariable("VULKAN_UPSCALING"), out var level)
+            ? System.Math.Clamp(level, 0, 3)
+            : Current.Upscaling;
+
+    // Render resolution per axis for an Upscaling level (FSR 2 ratios: 1.5x / 1.7x / 2.0x).
+    public static float UpscaleFactor(int level) => level switch
+    {
+        1 => 1f / 1.5f,
+        2 => 1f / 1.7f,
+        3 => 0.5f,
+        _ => 1f,
+    };
+
+    [Slider(0f, 1f, 0.05f, label: "Sharpening",
+        description: "Contrast-adaptive sharpening (AMD CAS) of the final image. Restores detail softened by TAA and upscaling; edges that are already crisp are left alone. 0 = off, 0.3-0.5 suits Upscaling, higher values can add halos.")]
+    public float Sharpening
+    {
+        get => sharpening;
+        set => SetField(ref sharpening, value < 0f ? 0f : value > 1f ? 1f : value);
+    }
+
+    [Checkbox(label: "Enhanced foliage", description: "More natural grass: sunlight glows through backlit blades, blades darken towards their base, colour varies per blade and across larger patches, and the sun glint is broken up. Off: stock grass shading. Small GPU cost.")]
+    public bool EnhancedFoliage
+    {
+        get => enhancedFoliage;
+        set => SetField(ref enhancedFoliage, value);
     }
 
     [Checkbox(label: "FXAA", description: "Plugin-owned anti-aliasing. Independent of the game's Graphics > Anti-aliasing setting. FXAA runs after tonemapping, like the stock renderer.")]
@@ -247,7 +423,7 @@ public class Config : INotifyPropertyChanged
     [Separator("Advanced")]
 
     [Slider(0f, 3f, 1f, SliderAttribute.SliderType.Integer, label: "MSAA (restart required)",
-        description: "Multi-sample anti-aliasing for the 3D scene, which smooths block silhouettes and round objects. 4x is a good quality/cost balance. Applies after a restart.",
+        description: "Multi-sample anti-aliasing for the 3D scene, which smooths block silhouettes and round objects. 4x is a good quality/cost balance. Ignored while TAA is enabled. Applies after a restart.",
         valueLabels: ["Off", "2x", "4x", "8x"])]
     public int MsaaLevel
     {
@@ -262,9 +438,23 @@ public class Config : INotifyPropertyChanged
         set => SetField(ref renderScale, value);
     }
 
-    [Separator("World lighting tuning")]
+    [Separator("World lighting tuning", tab: "Lighting")]
 
-    [Slider(0.05f, 2f, 0.01f, label: "Exposure", description: "Auto-exposure multiplier. Raise if the world is too dark; lower if it is overexposed.")]
+    [Dropdown(label: "Tonemapper", description: "How HDR scene light is mapped to the screen. Stock: the game's filmic curve (Hable). ACES: film-like, punchier contrast and saturated highlights. AgX: natural highlight desaturation (bright lights and the sun roll off towards white instead of oversaturated colours).")]
+    public TonemapperKind Tonemapper
+    {
+        get => tonemapper;
+        set => SetField(ref tonemapper, value);
+    }
+
+    [Checkbox(label: "Chromatic aberration", description: "The stock lens effect: slight colour fringing towards the screen edges (the world's ChromaticFactor; vanilla has it on). Off: a clean image.")]
+    public bool ChromaticAberration
+    {
+        get => chromaticAberration;
+        set => SetField(ref chromaticAberration, value);
+    }
+
+    [Slider(0.05f, 2f, 0.01f, label: "Exposure", description: "Multiplier on the stock eye adaptation of the world: 1.0 matches the vanilla game. Raise if the world is too dark; lower if it is overexposed.")]
     public float ExposureScale
     {
         get => exposureScale;
@@ -327,12 +517,21 @@ public class Config : INotifyPropertyChanged
         set => SetField(ref lightScale, value);
     }
 
-    [Slider(0f, 4f, 0.05f, label: "Bloom", description: "HDR bloom strength for emissive indicators, screens and stars.")]
+    [Slider(0f, 4f, 0.05f, label: "Suit lamps", description: "Brightness of the character suit spotlights (helmet lamps), on top of Dynamic lights. 1.0 is the vanilla brightness; 0 turns them off.")]
+    public float SuitLightScale
+    {
+        get => suitLightScale;
+        set => SetField(ref suitLightScale, value);
+    }
+
+    [Slider(0f, 4f, 0.05f, label: "Bloom", description: "Multiplier on the stock bloom of the world (its BloomMult and threshold): 1.0 matches the vanilla game, lower is subtler, higher glows more.")]
     public float BloomScale
     {
         get => bloomScale;
         set => SetField(ref bloomScale, value);
     }
+
+    [Separator("Weather", tab: "Environment")]
 
     [Dropdown(label: "Weather rendering", description: "Shader: unmodified stock rain, snow and hail are drawn by the plugin's own weather shader (dense, sky-occluded). Stock particles: always use the game's particle effects. Modded weather always uses its own particle effects.")]
     public WeatherRenderingKind WeatherRendering
@@ -341,11 +540,25 @@ public class Config : INotifyPropertyChanged
         set => SetField(ref weatherRendering, value);
     }
 
-    [Slider(0.25f, 3f, 0.05f, label: "Weather density", description: "Drop/flake count of the shader weather relative to the plugin default for each weather type. Higher is denser and costs more GPU time.")]
+    [Slider(0.25f, 3f, 0.05f, label: "Weather density", description: "Shader weather: drop/flake count relative to the plugin default for each weather type. Higher is denser and costs more GPU time.")]
     public float WeatherDensity
     {
         get => weatherDensity;
         set => SetField(ref weatherDensity, value);
+    }
+
+    [Slider(0.25f, 4f, 0.05f, label: "Particle weather density", description: "Stock-particle weather (Weather rendering = Stock particles, and modded weather): emission multiplier on the game's rain/snow/hail effects. 1.0 is vanilla; higher gives a heavier storm and costs more GPU time.")]
+    public float ParticleWeatherDensity
+    {
+        get => particleWeatherDensity;
+        set => SetField(ref particleWeatherDensity, value);
+    }
+
+    [Slider(0.1f, 1f, 0.05f, label: "Particle weather range", description: "Stock-particle weather: how far around you the game's weather emitters are spread, as a fraction of the vanilla 500 m. Lower concentrates the same flakes and drops close to you for a denser look (1.0 = vanilla).")]
+    public float ParticleWeatherRange
+    {
+        get => particleWeatherRange;
+        set => SetField(ref particleWeatherRange, value);
     }
 
     [Slider(0f, 1f, 0.05f, label: "Weather fog", description: "Strength of the game's distance fog. 0 turns it off so rain and snow stay visible; 1 is the stock fog. The planet's sky haze is not affected.")]
@@ -355,7 +568,7 @@ public class Config : INotifyPropertyChanged
         set => SetField(ref weatherFog, value);
     }
 
-    [Separator("Testing / admin (offline)")]
+    [Separator("Testing / admin (offline)", tab: "Testing")]
 
     [Keybind(label: "Admin menu", description: "Opens the game's admin menu directly. Works in offline single-player even when Steam is not connected.")]
     public Binding AdminMenuKey

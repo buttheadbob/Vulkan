@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -40,6 +41,7 @@ internal struct DrawMaterial
     public const uint MetalnessColorable = 1 << 7;
     public const uint Decal = 1 << 8;
     public const uint Screen = 1 << 9;
+    public const uint VoxelDebris = 1 << 11; // Scene/Model.slang: voxel material triplanar (ore/stone floating objects)
 
     public const uint Size = 48;
 }
@@ -99,6 +101,8 @@ internal struct TransparentPushConstants
     public ulong Vertices;
     public ulong Instances;
     public uint InstanceStart;
+    public uint Pad;
+    public ulong Draws; // GPU-driven path: TransparentDraw records (0 = the fields above)
 }
 
 // Must match Shaders/Scene/Model.slang (main and shadow entry points)
@@ -119,7 +123,7 @@ internal struct ModelPushConstants
 }
 
 // Opaque world geometry (Phase 2): MWM meshes with the stock material channels and a forward sun + ambient.
-internal sealed unsafe class ModelPass : IDisposable
+internal sealed unsafe partial class ModelPass : IDisposable
 {
     private struct TransparentDraw
     {
@@ -148,11 +152,26 @@ internal sealed unsafe class ModelPass : IDisposable
         public uint LodStateIndex;
         public int StaticIndex = -1;
         public List<CachedTransparentPart>[] TransparentByLod;
+        // Texture-change table the GPU transparent records were built with (RefreshActorMaterial dirty check).
+        public object TransparentTextureChanges;
+        public int TransparentTextureChangeCount;
         public bool HasTransparent;
         public int PartStart;
         public int PartCount;
         public bool Skinned;
         public bool Dead;
+        // Environment vegetation (trees/bushes), excluded from the reflection probe; cached so the probe does
+        // not run three string searches per actor every frame.
+        public bool Environment;
+        public bool InstancedListed;
+        // Shadow caching: recently changed transform/visibility -> dynamic caster until it has been still for a while.
+        public bool Dynamic;
+        public long LastChangeFrame;
+        // How often the actor went from still to moving (turrets, doors, rotors...): from the second time on it stays a
+        // dynamic caster instead of being re-baked into the static shadow layers after every pause.
+        public int MoveEpisodes;
+        // Frame the actor became a dynamic caster (a record that stays dynamic for a long time moves constantly).
+        public long DynamicSince;
         // Revision of the instance buffer the current GPU state was built from.
         public long InstanceRevision = -1;
         // Source range in that buffer. GpuSceneActor.InstanceStart/Count are replaced every frame
@@ -201,6 +220,7 @@ internal sealed unsafe class ModelPass : IDisposable
     private readonly VkPipeline skyOcclusionPipeline;
     private readonly Matrix[] shadowViewProjections = new Matrix[ShadowMap.Count];
     private readonly List<SceneActor> directActors = new();
+    private readonly HashSet<SceneActor> directActorSet = new();
     private readonly List<SceneActor> drawActors = new();
     private readonly List<TransparentDraw> transparentDraws = new();
     private static readonly bool debugInstances =
@@ -209,11 +229,17 @@ internal sealed unsafe class ModelPass : IDisposable
     private int loggedTreeStates;
 
     private readonly List<CachedActor> cachedActors = new();
+    // Indices of skinned records (UpdateSkinnedActorStates used to walk every record each frame).
+    private readonly List<int> skinnedCached = new();
+    // Records currently drawn as dynamic shadow casters (moved within DynamicHoldFrames).
+    private readonly List<int> dynamicCached = new();
+    private const long DynamicHoldFrames = 120;
     private readonly List<GpuScenePart> cachedParts = new();
     private readonly List<GpuLodRange> cachedRanges = new();
     private readonly List<CachedActor> transparentActors = new();
+    private static readonly List<CachedActor> EmptyCachedActors = new();
     private readonly Dictionary<uint, List<int>> cachedByActor = new();
-    private GpuSceneActor[] actorStates = [];
+    private readonly ActorStateBuffer actorStates = new();
     private Matrix[] actorWorlds = [];
     private long instanceRevisionSeen = -1;
     private long materialTextureGeneration;
@@ -225,20 +251,29 @@ internal sealed unsafe class ModelPass : IDisposable
     private readonly GpuBuffer[] lodStateBuffers = new GpuBuffer[FrameLoop.FramesInFlight];
     private readonly long[] slotCacheVersion = new long[FrameLoop.FramesInFlight];
     private readonly long[] slotPartsVersion = new long[FrameLoop.FramesInFlight];
+    private readonly int[] slotPartCount = new int[FrameLoop.FramesInFlight];
+    private readonly int[] slotRangeCount = new int[FrameLoop.FramesInFlight];
+    private readonly int[] slotActorCount = new int[FrameLoop.FramesInFlight];
+    // Dirty part ranges per frame slot. A single min..max span made two status lights at opposite ends of a large ship
+    // re-copy every part in between each frame (up to ~16 MB into write-combined memory, ~0.4 ms).
+    private readonly List<(int Start, int End)>[] slotDirtyRanges = CreateDirtyRanges();
+    private const int MaxDirtyRanges = 4096;
+
+    private static List<(int Start, int End)>[] CreateDirtyRanges()
+    {
+        var lists = new List<(int Start, int End)>[FrameLoop.FramesInFlight];
+        for (var i = 0; i < lists.Length; i++)
+            lists[i] = new List<(int Start, int End)>();
+        return lists;
+    }
     private long cacheVersion;
     private long partsVersion;
     private bool forceCacheRebuild;
     private long cachedFullRevision = -1;
     private int lastTriedModelVersion = -1;
     private readonly List<SceneActor> deferredActors = new();
+    private readonly HashSet<SceneActor> deferredActorSet = new();
 
-    // Full rebuilds are only needed for removals/model/skeleton changes. New actors are appended
-    // incrementally; the deferred timer prevents a rebuild storm while a grid is still streaming.
-    private long pendingFullRevision = long.MinValue;
-    private long pendingSince;
-    private long lastRebuild;
-    private const double MaxDeferSeconds = 1.5;
-    private const double MinRebuildIntervalSeconds = 0.75;
     private int cachedPartCount;
     private bool gpuSubmitted;
     private readonly VkPipeline pipeline;
@@ -247,6 +282,8 @@ internal sealed unsafe class ModelPass : IDisposable
     private readonly VkPipeline probePipelineNoCull;
     private readonly VkPipeline pipelineTransparent;
     private readonly VkPipeline pipelineTransparentNoCull;
+    private readonly VkPipeline pipelineGlassDepth;
+    private readonly VkPipeline pipelineGlassDepthNoCull;
     private readonly VkPipeline skinningPipeline;
     private readonly VkPipeline palettePipeline;
 
@@ -308,12 +345,15 @@ internal sealed unsafe class ModelPass : IDisposable
             CullMode = VkCullModeFlags.None,
         }.Build(context, "sky-occlusion-models");
 
-        GraphicsPipelineBuilder Builder(VkCullModeFlags cullMode, VkSampleCountFlags sampleCount) => new()
+        // Main-pass pipelines also write the TAA velocity attachment; probe faces have the first three only.
+        GraphicsPipelineBuilder Builder(VkCullModeFlags cullMode, VkSampleCountFlags sampleCount, bool mainPass = true) => new()
         {
-            Code = ShaderBytecode.Model.Code.ToArray(),
+            // Ray-tracing GPUs use the RAY_TRACING variant (ray-traced shadows/debug views); same entry points.
+            Code = mainPass && context.Device.RayTracing ? ShaderBytecode.ModelRt.Code.ToArray() : ShaderBytecode.Model.Code.ToArray(),
             VertexEntry = ShaderBytecode.Model.VertexMain,
-            FragmentEntry = ShaderBytecode.Model.FragmentMain,
-            ColorFormats = [SceneTargets.ColorFormat, SceneTargets.GBufferFormat, SceneTargets.GBufferFormat],
+            FragmentEntry = mainPass ? ShaderBytecode.Model.FragmentMain : ShaderBytecode.Model.FragmentProbe,
+            ColorFormats = mainPass ? SceneTargets.MainColorFormats
+                : [SceneTargets.ColorFormat, SceneTargets.GBufferFormat, SceneTargets.GBufferFormat],
             DepthFormat = SceneTargets.DepthFormat,
             Samples = sampleCount,
             DepthTest = true,
@@ -330,7 +370,7 @@ internal sealed unsafe class ModelPass : IDisposable
         // Transparent parts render into the two OIT targets, not into the scene color.
         GraphicsPipelineBuilder TransparentBuilder(VkCullModeFlags cullMode) => new()
         {
-            Code = ShaderBytecode.Transparent.Code.ToArray(),
+            Code = context.Device.RayTracing ? ShaderBytecode.TransparentRt.Code.ToArray() : ShaderBytecode.Transparent.Code.ToArray(),
             VertexEntry = ShaderBytecode.Transparent.VertexMain,
             FragmentEntry = ShaderBytecode.Transparent.FragmentMain,
             ColorFormats = [SceneTargets.OitAccumFormat, SceneTargets.OitRevealFormat],
@@ -343,11 +383,27 @@ internal sealed unsafe class ModelPass : IDisposable
             FrontFace = VkFrontFace.Clockwise,
         };
 
+        // Depth-only glass layer for transparent decals (see RecordGlassDepth).
+        GraphicsPipelineBuilder GlassDepthBuilder(VkCullModeFlags cullMode) => new()
+        {
+            Code = ShaderBytecode.Transparent.Code.ToArray(),
+            VertexEntry = ShaderBytecode.Transparent.VertexMain,
+            FragmentEntry = null,
+            DepthFormat = SceneTargets.DepthFormat,
+            DepthTest = true,
+            DepthWrite = true,
+            DepthCompare = VkCompareOp.GreaterOrEqual, // Reverse Z
+            CullMode = cullMode,
+            FrontFace = VkFrontFace.Clockwise,
+        };
+        pipelineGlassDepth = GlassDepthBuilder(VkCullModeFlags.Back).Build(context, "glass-depth");
+        pipelineGlassDepthNoCull = GlassDepthBuilder(VkCullModeFlags.None).Build(context, "glass-depth-nocull");
+
         pipeline = Builder(VkCullModeFlags.Back, samples).Build(context, "model");
         pipelineNoCull = Builder(VkCullModeFlags.None, samples).Build(context, "model-nocull");
         // Probe faces are single-sample, so they cannot use the main MSAA pipelines.
-        probePipeline = Builder(VkCullModeFlags.Back, VkSampleCountFlags.Count1).Build(context, "model-probe");
-        probePipelineNoCull = Builder(VkCullModeFlags.None, VkSampleCountFlags.Count1)
+        probePipeline = Builder(VkCullModeFlags.Back, VkSampleCountFlags.Count1, mainPass: false).Build(context, "model-probe");
+        probePipelineNoCull = Builder(VkCullModeFlags.None, VkSampleCountFlags.Count1, mainPass: false)
             .Build(context, "model-probe-nocull");
         pipelineTransparent = TransparentBuilder(VkCullModeFlags.Back).Build(context, "transparent");
         pipelineTransparentNoCull = TransparentBuilder(VkCullModeFlags.None).Build(context, "transparent-nocull");
@@ -378,7 +434,7 @@ internal sealed unsafe class ModelPass : IDisposable
             };
 
             VkPipeline pipeline;
-            api.vkCreateComputePipelines(VkPipelineCache.Null, 1, &createInfo, null, &pipeline)
+            api.vkCreateComputePipelines(context.Device.PipelineCache, 1, &createInfo, null, &pipeline)
                 .CheckResult($"vkCreateComputePipelines ({name})");
             return pipeline;
         }
@@ -525,30 +581,102 @@ internal sealed unsafe class ModelPass : IDisposable
     public uint ShadowSlot => shadowMaps?[0].Slot ?? 0;
     public uint ShadowSlotAt(int cascade) => shadowMaps?[cascade].Slot ?? 0;
     // Cascades rendered this frame use the fresh matrix; a cascade reused from an earlier frame (interleaved
-    // far cascades) uses the matrix it was rendered with, shifted by the camera movement since then.
-    public Matrix ShadowViewProjectionAt(int cascade) =>
-        shadowRenderThisFrame[cascade] || !shadowHasContent[cascade]
-            ? shadowViewProjections[cascade]
-            : Matrix.CreateTranslation((Vector3)(shadowCameraNow - renderedShadowCamera[cascade])) *
-              renderedShadowViewProjections[cascade];
+    // Camera-relative cascade view-projections for this frame: the static layer's matrix, shifted by the camera
+    // movement since it was rendered (identical to a fresh matrix on frames that re-render it).
+    public Matrix ShadowViewProjectionAt(int cascade) => shadowViewProjections[cascade];
 
-    public float ShadowExtentAt(int cascade) =>
-        shadowRenderThisFrame[cascade] || !shadowHasContent[cascade]
-            ? ShadowMap.Extents[cascade]
-            : renderedShadowExtents[cascade];
+    public float ShadowExtentAt(int cascade) => staticShadowExtents[cascade];
 
-    // Far-cascade interleaving: cascades 0-1 every frame, cascades 2 and 3 on alternate frames
-    // (VULKAN_SHADOW_INTERLEAVE=0 renders all every frame). Re-rendered at once on first use or when
-    // the sun moves.
-    private readonly Matrix[] renderedShadowViewProjections = new Matrix[ShadowMap.Count];
-    private readonly Vector3D[] renderedShadowCamera = new Vector3D[ShadowMap.Count];
-    private readonly float[] renderedShadowExtents = new float[ShadowMap.Count];
-    private readonly bool[] shadowHasContent = new bool[ShadowMap.Count];
-    private readonly bool[] shadowRenderThisFrame = { true, true, true, true };
-    private readonly bool shadowInterleave = Environment.GetEnvironmentVariable("VULKAN_SHADOW_INTERLEAVE") != "0";
+    // Shadow caching (VULKAN_SHADOW_CACHE=0 disables): each cascade keeps a static layer (unmoving grids, voxels)
+    // that is re-rendered only when the camera leaves the cascade's margin, the sun turns or the static scene
+    // changes; every frame it is copied into the sampled map and only dynamic casters are drawn on top.
+    private readonly bool shadowCacheRequested = Environment.GetEnvironmentVariable("VULKAN_SHADOW_CACHE") != "0";
+    private ShadowMap[] staticShadowMaps;
+    private readonly Matrix[] staticShadowViewProjections = new Matrix[ShadowMap.Count];
+    private readonly Vector3D[] staticShadowCamera = new Vector3D[ShadowMap.Count];
+    private readonly float[] staticShadowExtents = new float[ShadowMap.Count];
+    private readonly bool[] staticShadowValid = new bool[ShadowMap.Count];
+    private readonly bool[] staticShadowRender = new bool[ShadowMap.Count];
+    private uint staticCascadeMask = 0xFu;
+    private uint staticShadowDirtyMask = 0xFu;
     private Vector3D shadowCameraNow;
-    private Vector3D lastShadowSun;
-    private int shadowFrameCounter;
+    private bool shadowCachingThisFrame;
+    private Vector3D staticShadowSun;
+    private long seenExternalStaticRevision = -1;
+    private long frameIndex;
+
+    // Bumped by the caller when non-model static casters change (voxel cells).
+    public long ExternalStaticShadowRevision { get; set; }
+
+    // Statistics: static cascade layers re-rendered this frame.
+    public int StaticShadowRenders { get; private set; }
+
+    private bool ShadowCachingAvailable => shadowCacheRequested && gpuDraws.CascadeListsEnabled;
+
+    private void InvalidateStaticShadows([System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+    {
+        staticShadowDirtyMask = 0xFu;
+        if (shadowStats)
+            invalidationLines[line] = invalidationLines.GetValueOrDefault(line) + 1;
+    }
+
+    private readonly Dictionary<int, int> invalidationLines = new();
+
+    // Only the cascades whose light-space footprint overlaps the actor (absolute bounding sphere) are re-rendered.
+    private void InvalidateStaticShadows(Vector4 bounds, [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
+    {
+        if (!shadowsEnabled)
+            return;
+        var center = new Vector3(bounds.X, bounds.Y, bounds.Z) - (Vector3)shadowCameraNow;
+        for (var cascade = 0; cascade < ShadowMap.Count; cascade++)
+        {
+            var m = shadowViewProjections[cascade];
+            var x = center.X * m.M11 + center.Y * m.M21 + center.Z * m.M31 + m.M41;
+            var y = center.X * m.M12 + center.Y * m.M22 + center.Z * m.M32 + m.M42;
+            var rx = bounds.W * new Vector3(m.M11, m.M21, m.M31).Length();
+            var ry = bounds.W * new Vector3(m.M12, m.M22, m.M32).Length();
+            if (MathF.Abs(x) <= 1f + rx && MathF.Abs(y) <= 1f + ry)
+                staticShadowDirtyMask |= 1u << cascade;
+        }
+        if (shadowStats)
+            invalidationLines[line] = invalidationLines.GetValueOrDefault(line) + 1;
+    }
+
+    // Actors that have been still for DynamicHoldFrames go back into the static layers (re-baked once).
+    private void DemoteStillActors()
+    {
+        for (var i = dynamicCached.Count - 1; i >= 0; i--)
+        {
+            var index = dynamicCached[i];
+            var cached = cachedActors[index];
+            // Not moved this frame: no motion for TAA (previous = current). Written only when it differs: a by-ref access
+            // marks the record for upload, and hundreds of idle turret parts stay in this list.
+            if (cached.LastChangeFrame != frameIndex)
+            {
+                ref readonly var current = ref actorStates.Peek(index);
+                if (current.PrevWorld0 != current.World0 || current.PrevWorld1 != current.World1 ||
+                    current.PrevWorld2 != current.World2)
+                {
+                    ref var state = ref actorStates[index];
+                    state.PrevWorld0 = state.World0;
+                    state.PrevWorld1 = state.World1;
+                    state.PrevWorld2 = state.World2;
+                }
+            }
+            if (!cached.Dead && frameIndex - cached.LastChangeFrame < DynamicHoldFrames)
+                continue;
+            // Moved again and again (turrets idling, rotors): stay a dynamic caster; every pause would re-bake the static
+            // shadow layers it is part of twice (once to put it in, once when it starts moving again).
+            if (!cached.Dead && cached.MoveEpisodes >= 2)
+                continue;
+            cached.Dynamic = false;
+            dynamicCached.RemoveAt(i);
+            if (cached.Dead)
+                continue;
+            actorStates[index].Flags &= ~GpuSceneActor.Dynamic;
+            InvalidateStaticShadows(actorStates.Peek(index).Bounds);
+        }
+    }
     public bool ShadowsReady
     {
         get
@@ -570,6 +698,8 @@ internal sealed unsafe class ModelPass : IDisposable
     public bool ShadowPassRecorded { get; private set; }
 
     public GpuDiagnosticsCounters Diagnostics => gpuDraws.Counters;
+    public GpuDiagnosticsCounters OcclusionDiagnostics => gpuDraws.OcclusionCounters;
+    public GpuDiagnosticsCounters ProbeDiagnostics => gpuDraws.ProbeCounters;
 
     public void DumpDrawBuckets(int frameSlot)
     {
@@ -580,6 +710,13 @@ internal sealed unsafe class ModelPass : IDisposable
     // CPU profiling for the diagnostics log.
     public double LastSkinningMs { get; private set; }
     public double LastPrepareMs { get; private set; }
+    private (double Cache, double States, double Materials, double Generic, double Upload) lastPrepareParts;
+
+    // For the frame-hitch log: where RecordPrepare's CPU time went (the rest is shadows/transparent/setup).
+    public string LastPrepareBreakdown =>
+        $"cache {lastPrepareParts.Cache:0.0}, dirty states {lastPrepareParts.States:0.0}, " +
+        $"materials {lastPrepareParts.Materials:0.0}, generic cull {lastPrepareParts.Generic:0.0}, " +
+        $"part upload {lastPrepareParts.Upload:0.0}";
     public double LastEnsureMs { get; private set; }
     public double LastActorLoopMs { get; private set; }
     public double LastRecordMs { get; private set; }
@@ -590,67 +727,51 @@ internal sealed unsafe class ModelPass : IDisposable
     public int GenericInstancesVisible { get; private set; }
     public int GenericInstancesCulled { get; private set; }
 
-    // Rebuilds the persistent opaque parts when actors/models/materials change. The per-frame path then
+    // Keeps the persistent opaque parts in sync with actors/models/materials. The per-frame path then
     // uploads only actor world/colour/visibility state; the GPU selects the LOD and appends part draws.
+    // A world change (SceneActors.Clear) or first use resets the cache and re-adds every live actor through
+    // the time-budgeted incremental path: a 10.9k-actor world used to block one frame for 0.8-1.7 s.
+    // Only a forced rebuild (part layout of a cached actor changed) still rebuilds synchronously.
     private void EnsureCache(SceneActors actors)
     {
         var forced = forceCacheRebuild;
         forceCacheRebuild = false;
 
-        var fullRevision = actors.FullRevision;
-        if (!forced && fullRevision == cachedFullRevision)
+        if (!forced)
         {
+            if (actors.FullRevision != cachedFullRevision)
+                ResetCache(actors);
+
+            var start = Stopwatch.GetTimestamp();
+            var gcStart = GC.GetTotalPauseDuration();
+            var removedCount = actors.RemovedActorIds.Count;
+            var recreatedCount = actors.RecreatedActors.Count;
             ProcessRemovedActors(actors);
+            var removedTicks = Stopwatch.GetTimestamp() - start;
             ProcessRecreatedActors(actors);
+            var recreatedTicks = Stopwatch.GetTimestamp() - start - removedTicks;
             ProcessCreatedActors(actors);
+            var totalMs = TicksToMs(Stopwatch.GetTimestamp() - start);
+            // The steps are time-budgeted between actors; a long frame means one item was expensive.
+            if (totalMs > 30)
+                RenderLog.Warning($"Part cache update took {totalMs:0.0} ms: removed {TicksToMs(removedTicks):0.0} " +
+                                  $"({removedCount} queued), recreated {TicksToMs(recreatedTicks):0.0} ({recreatedCount} queued), " +
+                                  $"gc pause {(GC.GetTotalPauseDuration() - gcStart).TotalMilliseconds:0.0}");
             return;
         }
 
-        var now = Stopwatch.GetTimestamp();
-        if (!forced && fullRevision != pendingFullRevision)
-        {
-            if (pendingSince == 0)
-                pendingSince = now;
-            pendingFullRevision = fullRevision;
-
-            var elapsed = (now - pendingSince) / (double)Stopwatch.Frequency;
-            if (elapsed < MaxDeferSeconds)
-                return;
-        }
-        else if (!forced)
-        {
-            // Wait for model builds to settle and avoid rebuilding on every streamed removal.
-            if (models.HasPendingUploads)
-                return;
-
-            var sinceRebuild = (now - lastRebuild) / (double)Stopwatch.Frequency;
-            if (sinceRebuild < MinRebuildIntervalSeconds)
-                return;
-        }
-
-        pendingSince = 0;
-        lastRebuild = now;
-        cachedFullRevision = fullRevision;
+        cachedFullRevision = actors.FullRevision;
         var rebuildWatch = Stopwatch.StartNew();
-        cachedActors.Clear();
-        cachedParts.Clear();
-        cachedRanges.Clear();
-        directActors.Clear();
-        transparentActors.Clear();
-        cachedByActor.Clear();
-        deferredActors.Clear();
-        lastTriedModelVersion = models.Version;
+        rebuildPartTicks = rebuildStateTicks = rebuildBoundsTicks = rebuildTextureTicks = 0;
+        ClearCacheLists();
 
         foreach (var actor in actors.All)
         {
             if (AddActorToCache(actors, actor))
                 continue;
 
-            if (!string.IsNullOrEmpty(actor.Model) && models.Get(actor.Model) == null &&
-                !deferredActors.Contains(actor))
-            {
-                deferredActors.Add(actor);
-            }
+            if (!string.IsNullOrEmpty(actor.Model) && models.Get(actor.Model) == null)
+                AddDeferredActor(actor);
         }
 
         cachedPartCount = cachedParts.Count;
@@ -665,13 +786,80 @@ internal sealed unsafe class ModelPass : IDisposable
 
         if (rebuildWatch.Elapsed.TotalMilliseconds > 50)
             RenderLog.Warning($"Part cache rebuild took {rebuildWatch.Elapsed.TotalMilliseconds:F1} ms " +
-                              $"({cachedActors.Count} actors, {cachedPartCount} parts; {actors.RevisionCounters})");
+                              $"({cachedActors.Count} actors, {cachedPartCount} parts; " +
+                              $"parts {TicksToMs(rebuildPartTicks):F1} ms (textures {TicksToMs(rebuildTextureTicks):F1} ms), " +
+                              $"actor states {TicksToMs(rebuildStateTicks):F1} ms (instance bounds {TicksToMs(rebuildBoundsTicks):F1} ms); " +
+                              $"{actors.RevisionCounters})");
     }
+
+    private void ClearCacheLists()
+    {
+        visibilityNeedsClear = true;
+        actorStates.Clear(); // reused indices must not inherit another actor's previous world (TAA)
+        cubeJobsDirty = true;
+        cachedActors.Clear();
+        skinnedCached.Clear();
+        dynamicCached.Clear();
+        InvalidateStaticShadows();
+        instancedCached.Clear();
+        cachedParts.Clear();
+        cachedRanges.Clear();
+        directActors.Clear();
+        directActorSet.Clear();
+        transparentActors.Clear();
+        transparentGpuDirty = true;
+        cachedByActor.Clear();
+        deferredActors.Clear();
+        deferredActorSet.Clear();
+        lastTriedModelVersion = models.Version;
+    }
+
+    // Empties the cache and queues every live actor as newly created. Actor records are built from the
+    // actor's current state when it is added, so pending dirty/material/removal lists are dropped.
+    private void ResetCache(SceneActors actors)
+    {
+        cachedFullRevision = actors.FullRevision;
+        ClearCacheLists();
+        cachedPartCount = 0;
+        cacheVersion++;
+        partsVersion++;
+        instanceRevisionSeen = instanceBuffers.Revision;
+        actors.ClearDirty();
+        actors.ClearMaterialDirty();
+        actors.ClearRemovedActors();
+        actors.ClearRecreatedActors();
+        actors.RequeueAllAsCreated();
+        if (actors.CreatedActors.Count > 0)
+        {
+            RenderLog.Info($"Part cache reset: {actors.CreatedActors.Count} actors queued for incremental build");
+            resetStarted = Stopwatch.GetTimestamp();
+        }
+    }
+
+    // Start of the incremental build after a reset (0 = none in progress); logged when the backlog is empty.
+    private long resetStarted;
+    private int slowActorReports;
+
+    // Rebuild profiling (logged with the "Part cache rebuild took" warning).
+    private long rebuildPartTicks, rebuildStateTicks, rebuildBoundsTicks, rebuildTextureTicks;
+
+    private static double TicksToMs(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
 
     private GpuScenePart BuildGpuPart(SceneActor actor, ModelPart part, GpuLod lod, bool instanced,
         RenderFlags materialFlags, bool visible)
     {
+        var start = Stopwatch.GetTimestamp();
+        var result = BuildGpuPartCore(actor, part, lod, instanced, materialFlags, visible);
+        rebuildPartTicks += Stopwatch.GetTimestamp() - start;
+        return result;
+    }
+
+    private GpuScenePart BuildGpuPartCore(SceneActor actor, ModelPart part, GpuLod lod, bool instanced,
+        RenderFlags materialFlags, bool visible)
+    {
+        var textureStart = Stopwatch.GetTimestamp();
         ResolveTextures(actor, part, out var cm, out var ng, out var ext, out var alpha);
+        rebuildTextureTicks += Stopwatch.GetTimestamp() - textureStart;
 
         var material = BuildMaterial(actor, part, lod, instanced, cm, ng, ext, alpha,
             (materialFlags & RenderFlags.MetalnessColorable) != 0);
@@ -691,6 +879,25 @@ internal sealed unsafe class ModelPass : IDisposable
         };
     }
 
+    private readonly List<ModelPart> transparentSignature = new();
+
+    // True when the actor's rebuilt transparent lists hold the same parts as before (transparentSignature).
+    private bool TransparentListsMatch(CachedActor cached)
+    {
+        var index = 0;
+        foreach (var list in cached.TransparentByLod)
+        {
+            foreach (var entry in list)
+            {
+                if (index >= transparentSignature.Count || !ReferenceEquals(transparentSignature[index++], entry.Part))
+                    return false;
+            }
+            if (index >= transparentSignature.Count || transparentSignature[index++] != null)
+                return false;
+        }
+        return index == transparentSignature.Count;
+    }
+
     // Rebuilds one actor's cached part/materials in place. Part count/order must stay unchanged;
     // otherwise the cache is rebuilt structurally on the next frame.
     private void RefreshActorMaterial(CachedActor cached)
@@ -704,8 +911,17 @@ internal sealed unsafe class ModelPass : IDisposable
         var end = cached.PartStart + cached.PartCount;
         var instanced = actor.HasInstances;
 
+        // Colour/emissive refreshes (status lights, screens) run every frame and do not change transparent materials;
+        // the GPU transparent records are rebuilt only when this actor's transparent parts or texture changes do.
+        transparentSignature.Clear();
         foreach (var list in cached.TransparentByLod)
+        {
+            foreach (var entry in list)
+                transparentSignature.Add(entry.Part);
+            transparentSignature.Add(null);
             list.Clear();
+        }
+        var shadowRelevantChange = false;
 
         for (var lodIndex = 0; lodIndex < model.LodCount; lodIndex++)
         {
@@ -737,7 +953,14 @@ internal sealed unsafe class ModelPass : IDisposable
                     return;
                 }
 
-                cachedParts[partIndex++] = BuildGpuPart(actor, part, lod, instanced, materialFlags, visible);
+                var previous = cachedParts[partIndex];
+                var rebuilt = BuildGpuPart(actor, part, lod, instanced, materialFlags, visible);
+                // Shadow casters only change with visibility or the alpha mask (colour/emissive updates of status
+                // lights and screens happen every frame and must not re-render the cached static shadows).
+                if (previous.IndexCount != rebuilt.IndexCount || previous.Material.Alphamask != rebuilt.Material.Alphamask ||
+                    ((previous.Material.Flags ^ rebuilt.Material.Flags) & DrawMaterial.AlphaMasked) != 0)
+                    shadowRelevantChange = true;
+                cachedParts[partIndex++] = rebuilt;
             }
         }
 
@@ -746,6 +969,16 @@ internal sealed unsafe class ModelPass : IDisposable
             forceCacheRebuild = true;
             return;
         }
+
+        var transparentListsChanged = !TransparentListsMatch(cached);
+        var transparentTexturesChanged = !ReferenceEquals(cached.TransparentTextureChanges, actor.TextureChanges) ||
+                                         cached.TransparentTextureChangeCount != (actor.TextureChanges?.Count ?? 0);
+        cached.TransparentTextureChanges = actor.TextureChanges;
+        cached.TransparentTextureChangeCount = actor.TextureChanges?.Count ?? 0;
+        // (The signature holds one null per LOD, so a longer one means the actor had transparent parts.)
+        if (transparentListsChanged ||
+            (transparentTexturesChanged && transparentSignature.Count > cached.TransparentByLod.Length))
+            transparentGpuDirty = true;
 
         var hasTransparent = false;
         foreach (var list in cached.TransparentByLod)
@@ -771,7 +1004,43 @@ internal sealed unsafe class ModelPass : IDisposable
             }
         }
 
-        partsVersion++;
+        MarkPartsDirty(cached.PartStart, end);
+        if (shadowRelevantChange)
+            InvalidateStaticShadows();
+    }
+
+    // In-place part changes: each slot re-copies only the touched range on its next upload.
+    private void MarkPartsDirty(int start, int end)
+    {
+        if (start >= end)
+            return;
+        foreach (var ranges in slotDirtyRanges)
+        {
+            if (ranges.Count > 0)
+            {
+                var last = ranges[ranges.Count - 1];
+                if (start <= last.End && end >= last.Start)
+                {
+                    ranges[ranges.Count - 1] = (Math.Min(start, last.Start), Math.Max(end, last.End));
+                    continue;
+                }
+            }
+            if (ranges.Count >= MaxDirtyRanges)
+            {
+                // Too many scattered changes: collapse to one span (the old behaviour).
+                var min = start;
+                var max = end;
+                foreach (var range in ranges)
+                {
+                    min = Math.Min(min, range.Start);
+                    max = Math.Max(max, range.End);
+                }
+                ranges.Clear();
+                ranges.Add((min, max));
+                continue;
+            }
+            ranges.Add((start, end));
+        }
     }
 
     private void UpdateDirtyMaterials(SceneActors actors)
@@ -811,7 +1080,7 @@ internal sealed unsafe class ModelPass : IDisposable
         }
 
         var processed = 0;
-        foreach (var actor in actors.MaterialDirtyActors)
+        foreach (var actor in actors.MaterialDirtyActorSpan)
         {
             if (forceCacheRebuild || watch.Elapsed.TotalMilliseconds >= 2.0)
                 break;
@@ -821,7 +1090,13 @@ internal sealed unsafe class ModelPass : IDisposable
                 continue;
 
             foreach (var index in indices)
+            {
                 RefreshActorMaterial(cachedActors[index]);
+                // Ray-traced reflection hits read the actor's emissive state from the BLAS table: refresh the entry
+                // here (event-driven) instead of re-reading every actor's overrides every frame.
+                if (index < blasTable.Length && blasTable[index].Blas != 0)
+                    blasTable[index].Emissive = ActorEmissive(cachedActors[index].Actor);
+            }
         }
 
         actors.TrimMaterialDirty(processed);
@@ -839,7 +1114,9 @@ internal sealed unsafe class ModelPass : IDisposable
             actorStates[index].Flags &= ~GpuSceneActor.Visible;
             cachedActors[index].Dead = true;
             transparentActors.Remove(cachedActors[index]);
+            transparentGpuDirty = true;
         }
+        cubeJobsDirty = true;
 
         cachedByActor.Remove(actor.Id);
     }
@@ -862,15 +1139,20 @@ internal sealed unsafe class ModelPass : IDisposable
             {
                 foreach (var index in indices)
                 {
+                    // A dynamic record is not in the static shadow layers: nothing to re-bake when it goes away.
+                    if (!cachedActors[index].Dynamic)
+                        InvalidateStaticShadows(actorStates.Peek(index).Bounds);
                     actorStates[index].Flags &= ~GpuSceneActor.Visible;
                     cachedActors[index].Dead = true;
                     transparentActors.Remove(cachedActors[index]);
+                    transparentGpuDirty = true;
                 }
+                cubeJobsDirty = true;
                 cachedByActor.Remove(id);
             }
 
-            directActors.RemoveAll(a => a.Id == id);
-            deferredActors.RemoveAll(a => a.Id == id);
+            RemoveById(directActors, directActorSet, id);
+            RemoveById(deferredActors, deferredActorSet, id);
         }
 
         actors.TrimRemovedActors(processed);
@@ -896,74 +1178,84 @@ internal sealed unsafe class ModelPass : IDisposable
             {
                 changed = true;
             }
-            else if (!string.IsNullOrEmpty(actor.Model) && models.Get(actor.Model) == null &&
-                     !deferredActors.Contains(actor))
+            else if (!string.IsNullOrEmpty(actor.Model) && models.Get(actor.Model) == null)
             {
                 // The replacement model is still loading; retry when the model version changes.
-                deferredActors.Add(actor);
+                AddDeferredActor(actor);
             }
         }
 
         actors.TrimRecreatedActors(processed);
+        // Killed records only change actor state; new records are appended (see UploadPartData).
         if (changed)
-        {
             cachedPartCount = cachedParts.Count;
-            cacheVersion++;
-            partsVersion++;
-        }
+        if (processed > 0)
+            InvalidateStaticShadows();
     }
 
     // Uploads the persistent part/range/LOD-state data to the current frame slot's buffers. Only
     // the slot whose fence was waited on is written, so the other in-flight slot is untouched.
+    // cacheVersion (reset/rebuild) and partsVersion (in-place material refresh) force a full copy;
+    // otherwise records appended since the slot's last upload are copied (incremental world loads
+    // append every frame, and a full copy of ~200k parts would cost several ms each time).
     private void UploadPartData(int frameSlot)
     {
         if (cachedPartCount == 0)
             return;
 
-        var partsStale = slotPartsVersion[frameSlot] != partsVersion;
-        var cacheStale = slotCacheVersion[frameSlot] != cacheVersion;
-        if (!partsStale && !cacheStale)
+        var full = slotCacheVersion[frameSlot] != cacheVersion;
+        var partsFull = full || slotPartsVersion[frameSlot] != partsVersion;
+        var dirtyRanges = slotDirtyRanges[frameSlot];
+        if (!partsFull && slotPartCount[frameSlot] == cachedPartCount && dirtyRanges.Count == 0 &&
+            slotRangeCount[frameSlot] == cachedRanges.Count && slotActorCount[frameSlot] == cachedActors.Count)
             return;
 
-        var partBytes = (ulong)(cachedPartCount * GpuScenePart.Size);
-        if (partBuffers[frameSlot] == null || partBuffers[frameSlot].Size < partBytes)
+        var partFrom = partsFull ? 0 : slotPartCount[frameSlot];
+        if (EnsureSlotBuffer(partBuffers, frameSlot, (ulong)cachedPartCount * GpuScenePart.Size))
+            partFrom = 0;
+        var parts = CollectionsMarshal.AsSpan(cachedParts);
+        var mapped = new Span<GpuScenePart>(partBuffers[frameSlot].Mapped, cachedPartCount);
+        parts.Slice(partFrom, cachedPartCount - partFrom).CopyTo(mapped.Slice(partFrom));
+        foreach (var (rangeStart, rangeEnd) in dirtyRanges)
         {
-            partBuffers[frameSlot]?.Dispose();
-            partBuffers[frameSlot] = GpuBuffer.Create(context, partBytes,
-                VkBufferUsageFlags.StorageBuffer, hostVisible: true);
+            var copyEnd = Math.Min(Math.Min(rangeEnd, partFrom), cachedPartCount);
+            if (rangeStart < copyEnd)
+                parts.Slice(rangeStart, copyEnd - rangeStart).CopyTo(mapped.Slice(rangeStart));
         }
+        dirtyRanges.Clear();
 
-        CollectionsMarshal.AsSpan(cachedParts).CopyTo(
-            new Span<GpuScenePart>(partBuffers[frameSlot].Mapped, cachedPartCount));
+        var rangeFrom = full ? 0 : slotRangeCount[frameSlot];
+        if (EnsureSlotBuffer(rangeBuffers, frameSlot, (ulong)(cachedRanges.Count * sizeof(GpuLodRange))))
+            rangeFrom = 0;
+        CollectionsMarshal.AsSpan(cachedRanges).Slice(rangeFrom, cachedRanges.Count - rangeFrom).CopyTo(
+            new Span<GpuLodRange>(rangeBuffers[frameSlot].Mapped, cachedRanges.Count).Slice(rangeFrom));
 
-        if (cacheStale)
-        {
-            var rangeBytes = (ulong)(cachedRanges.Count * sizeof(GpuLodRange));
-            if (rangeBuffers[frameSlot] == null || rangeBuffers[frameSlot].Size < rangeBytes)
-            {
-                rangeBuffers[frameSlot]?.Dispose();
-                rangeBuffers[frameSlot] = GpuBuffer.Create(context, rangeBytes,
-                    VkBufferUsageFlags.StorageBuffer, hostVisible: true);
-            }
-            CollectionsMarshal.AsSpan(cachedRanges).CopyTo(
-                new Span<GpuLodRange>(rangeBuffers[frameSlot].Mapped, cachedRanges.Count));
+        var actorFrom = full ? 0 : slotActorCount[frameSlot];
+        if (EnsureSlotBuffer(lodStateBuffers, frameSlot, (ulong)(cachedActors.Count * sizeof(uint))))
+            actorFrom = 0;
+        var states = new Span<uint>(lodStateBuffers[frameSlot].Mapped, cachedActors.Count);
+        for (var i = actorFrom; i < cachedActors.Count; i++)
+            states[i] = (uint)Math.Clamp(cachedActors[i].Actor.Lod, 0, cachedActors[i].Model.LodCount - 1);
 
-            var lodBytes = (ulong)(cachedActors.Count * sizeof(uint));
-            if (lodStateBuffers[frameSlot] == null || lodStateBuffers[frameSlot].Size < lodBytes)
-            {
-                lodStateBuffers[frameSlot]?.Dispose();
-                lodStateBuffers[frameSlot] = GpuBuffer.Create(context, lodBytes,
-                    VkBufferUsageFlags.StorageBuffer, hostVisible: true);
-            }
-
-            var states = new Span<uint>(lodStateBuffers[frameSlot].Mapped, cachedActors.Count);
-            for (var i = 0; i < cachedActors.Count; i++)
-                states[i] = (uint)Math.Clamp(cachedActors[i].Actor.Lod, 0, cachedActors[i].Model.LodCount - 1);
-
-            slotCacheVersion[frameSlot] = cacheVersion;
-        }
-
+        slotCacheVersion[frameSlot] = cacheVersion;
         slotPartsVersion[frameSlot] = partsVersion;
+        slotPartCount[frameSlot] = cachedPartCount;
+        slotRangeCount[frameSlot] = cachedRanges.Count;
+        slotActorCount[frameSlot] = cachedActors.Count;
+    }
+
+    // Grows a per-slot host-visible buffer with 50% headroom (incremental loads grow it every frame).
+    // Returns true when a new buffer was created, i.e. its contents must be written from the start.
+    private bool EnsureSlotBuffer(GpuBuffer[] buffers, int frameSlot, ulong bytes)
+    {
+        bytes = Math.Max(bytes, 256);
+        if (buffers[frameSlot] != null && buffers[frameSlot].Size >= bytes)
+            return false;
+
+        buffers[frameSlot]?.Dispose();
+        buffers[frameSlot] = GpuBuffer.Create(context, bytes + bytes / 2, VkBufferUsageFlags.StorageBuffer,
+            hostVisible: true, deviceLocalPreferred: true);
+        return true;
     }
 
     private void EnsureActorStateCapacity(int count)
@@ -972,9 +1264,12 @@ internal sealed unsafe class ModelPass : IDisposable
             return;
 
         var capacity = Math.Max(count, Math.Max(1024, actorStates.Length * 2));
-        Array.Resize(ref actorStates, capacity);
+        actorStates.Resize(capacity);
         Array.Resize(ref actorWorlds, capacity);
     }
+
+    // Set by ProcessCreatedActors while a few actors appear in an already populated scene.
+    private bool addAsDynamic;
 
     private void AddCachedActor(SceneActors actors, SceneActor actor, GpuModel model, uint rangeBase,
         int staticIndex, List<CachedTransparentPart>[] transparentByLod, bool hasTransparent,
@@ -995,12 +1290,29 @@ internal sealed unsafe class ModelPass : IDisposable
             Skinned = skinned,
         };
 
+        cached.Environment = IsEnvironmentModel(actor.Model);
+        if (addAsDynamic)
+        {
+            // Created while the scene is running (missiles, debris, a block just built): it will move or vanish soon;
+            // baking it into the static shadow layers would re-render them twice (on creation, on removal).
+            cached.Dynamic = true;
+            cached.DynamicSince = frameIndex;
+            cached.LastChangeFrame = frameIndex;
+            dynamicCached.Add(index);
+        }
         cachedActors.Add(cached);
+        if (skinned)
+            skinnedCached.Add(index);
         EnsureActorStateCapacity(index + 1);
+        var stateStart = Stopwatch.GetTimestamp();
         BuildActorState(actors, cached, index);
+        rebuildStateTicks += Stopwatch.GetTimestamp() - stateStart;
 
         if (hasTransparent)
+        {
             transparentActors.Add(cached);
+            transparentGpuDirty = true;
+        }
 
         if (!cachedByActor.TryGetValue(actor.Id, out var indices))
             cachedByActor[actor.Id] = indices = new List<int>(1);
@@ -1011,21 +1323,26 @@ internal sealed unsafe class ModelPass : IDisposable
     // shader overrides their vertex pointer with the skinning pass output.
     private bool AddActorToCache(SceneActors actors, SceneActor actor)
     {
-        if (cachedByActor.ContainsKey(actor.Id))
+        // A queued actor can be removed before the budgeted created list reaches it; caching it would
+        // leave a ghost record and block a new actor that reuses the ID.
+        if (actor.Removed || cachedByActor.ContainsKey(actor.Id))
+            return false;
+
+        // VULKAN_TEST_NO_TURRETS=1 (measurement only): leave turret models out of the scene to cost the set of
+        // continuously updated actors.
+        if (testNoTurrets && actor.Model != null && actor.Model.Contains("Turret", StringComparison.OrdinalIgnoreCase))
             return false;
 
         if (string.IsNullOrEmpty(actor.Model))
         {
-            if (!directActors.Contains(actor))
-                directActors.Add(actor);
+            AddDirectActor(actor);
             return false;
         }
 
         var model = models.Get(actor.Model);
         if (model == null || model.LodCount == 0)
         {
-            if (!directActors.Contains(actor))
-                directActors.Add(actor);
+            AddDirectActor(actor);
             return false;
         }
 
@@ -1038,8 +1355,7 @@ internal sealed unsafe class ModelPass : IDisposable
         if (skinnedModel &&
             (actor.Flags & (RenderFlags.SkipInMainView | RenderFlags.SkipInForward)) != 0)
         {
-            if (!directActors.Contains(actor))
-                directActors.Add(actor);
+            AddDirectActor(actor);
             return false;
         }
 
@@ -1070,6 +1386,14 @@ internal sealed unsafe class ModelPass : IDisposable
                         transparent.Add(new CachedTransparentPart { Lod = lod, Part = part });
                     continue;
                 }
+
+                if (debugModelFilter != null && actor.Model != null &&
+                    actor.Model.Contains(debugModelFilter, StringComparison.OrdinalIgnoreCase) &&
+                    debugModelLogged.Add($"{actor.Model}|{lodIndex}|{part.MaterialName}"))
+                    RenderLog.Info($"Model parts: {actor.Model} LOD {lodIndex}/{model.LodCount} material " +
+                                   $"{part.MaterialName} technique {part.Technique} indices {part.IndexCount} " +
+                                   $"visible {visible} drawn {IsOpaque(part.Technique)} alphamask " +
+                                   $"{part.Alphamask?.Status.ToString() ?? "none"}");
 
                 if (!IsOpaque(part.Technique))
                     continue;
@@ -1120,8 +1444,34 @@ internal sealed unsafe class ModelPass : IDisposable
                 hasTransparent, partStart, partCount, skinnedModel);
         }
 
-        directActors.Remove(actor);
+        if (directActorSet.Remove(actor))
+            directActors.Remove(actor);
         return true;
+    }
+
+    // directActors/deferredActors keep their order (draw order, retry order) in the lists; the sets make
+    // membership tests O(1). A full rebuild of a large world used to spend most of its time in List.Contains.
+    private void AddDirectActor(SceneActor actor)
+    {
+        if (!actor.Removed && directActorSet.Add(actor))
+            directActors.Add(actor);
+    }
+
+    private void AddDeferredActor(SceneActor actor)
+    {
+        if (!actor.Removed && deferredActorSet.Add(actor))
+            deferredActors.Add(actor);
+    }
+
+    private static void RemoveById(List<SceneActor> list, HashSet<SceneActor> set, uint id)
+    {
+        for (var i = list.Count - 1; i >= 0; i--)
+        {
+            if (list[i].Id != id)
+                continue;
+            set.Remove(list[i]);
+            list.RemoveAt(i);
+        }
     }
 
     private void ProcessCreatedActors(SceneActors actors)
@@ -1132,59 +1482,87 @@ internal sealed unsafe class ModelPass : IDisposable
             return;
 
         var changed = false;
+        var staticAdded = false;
         var watch = Stopwatch.StartNew();
+        addAsDynamic = resetStarted == 0 && created.Count <= 64 && cachedActors.Count > 256;
+        // A world load queues thousands of actors at once; spend more per frame until the backlog is gone.
+        var budgetMs = created.Count > 1000 ? 8.0 : 4.0;
         var processed = 0;
         for (var i = 0; i < created.Count; i++)
         {
-            if (watch.Elapsed.TotalMilliseconds >= 4.0)
+            if (watch.Elapsed.TotalMilliseconds >= budgetMs)
                 break;
 
             var actor = created[i];
             processed++;
-            if (cachedByActor.ContainsKey(actor.Id))
+            if (actor.Removed || cachedByActor.ContainsKey(actor.Id))
                 continue;
 
             if (string.IsNullOrEmpty(actor.Model))
             {
-                if (!directActors.Contains(actor))
-                    directActors.Add(actor);
+                AddDirectActor(actor);
                 continue;
             }
 
+            var addStart = Stopwatch.GetTimestamp();
             if (AddActorToCache(actors, actor))
             {
                 changed = true;
+                staticAdded |= !addAsDynamic;
+                var addMs = TicksToMs(Stopwatch.GetTimestamp() - addStart);
+                if (addMs > 20 && slowActorReports++ < 10)
+                    RenderLog.Warning($"Slow part-cache add: {addMs:0.0} ms for {actor.Model} ({actor.Id}): " +
+                                      $"static {actor.StaticMatrices?.Length ?? 0}, instances {actor.InstanceCount} " +
+                                      $"(buffer {actor.InstanceBufferId}), parts {cachedByActor[actor.Id].Count} records");
             }
-            else if (models.Get(actor.Model) == null && !deferredActors.Contains(actor))
+            else if (models.Get(actor.Model) == null)
             {
-                deferredActors.Add(actor);
+                AddDeferredActor(actor);
             }
         }
         actors.TrimCreatedActors(processed);
 
         // Deferred models can become ready at any time; retry under the same budget.
-        if (watch.Elapsed.TotalMilliseconds < 4.0)
+        if (watch.Elapsed.TotalMilliseconds < budgetMs)
         {
-            for (var i = deferredActors.Count - 1; i >= 0 && watch.Elapsed.TotalMilliseconds < 4.0; i--)
+            for (var i = deferredActors.Count - 1; i >= 0 && watch.Elapsed.TotalMilliseconds < budgetMs; i--)
             {
                 var actor = deferredActors[i];
+                if (actor.Removed || cachedByActor.ContainsKey(actor.Id))
+                {
+                    deferredActors.RemoveAt(i);
+                    deferredActorSet.Remove(actor);
+                    continue;
+                }
                 if (models.Get(actor.Model) == null)
                     continue;
 
                 if (AddActorToCache(actors, actor))
                 {
                     deferredActors.RemoveAt(i);
+                    deferredActorSet.Remove(actor);
                     changed = true;
+                    staticAdded |= !addAsDynamic;
                 }
             }
         }
         lastTriedModelVersion = models.Version;
 
+        // Appended records are uploaded incrementally by UploadPartData (count comparison).
+        addAsDynamic = false;
         if (changed)
         {
             cachedPartCount = cachedParts.Count;
-            cacheVersion++;
-            partsVersion++;
+            if (staticAdded)
+                InvalidateStaticShadows();
+        }
+
+        if (resetStarted != 0 && created.Count == 0)
+        {
+            RenderLog.Info($"Part cache incremental build finished in " +
+                           $"{TicksToMs(Stopwatch.GetTimestamp() - resetStarted):F0} ms ({cachedActors.Count} actor records, " +
+                           $"{cachedPartCount} parts, {deferredActors.Count} waiting for models)");
+            resetStarted = 0;
         }
     }
 
@@ -1194,16 +1572,23 @@ internal sealed unsafe class ModelPass : IDisposable
     {
         var actor = cached.Actor;
         var model = cached.Model;
+        if (actor.HasInstances && !cached.InstancedListed)
+        {
+            cached.InstancedListed = true;
+            instancedCached.Add(index);
+        }
 
+        // Translations relative to the render origin, subtracted in double (RenderOrigin): absolute float positions
+        // ~280 km from the world origin step in 3 cm, so moving grids visibly vibrated.
         Matrix world;
         if (cached.StaticIndex >= 0)
         {
             world = actor.StaticMatrices[cached.StaticIndex];
-            world.Translation += (Vector3)actor.StaticTranslation;
+            world.Translation += (Vector3)(actor.StaticTranslation - renderOrigin);
         }
         else
         {
-            world = BuildAbsoluteWorld(actors.GetWorldMatrix(actor), actor.Scale);
+            world = BuildWorld(actors.GetWorldMatrix(actor), actor.Scale, renderOrigin);
         }
         actorWorlds[index] = world;
 
@@ -1242,12 +1627,14 @@ internal sealed unsafe class ModelPass : IDisposable
         // Environment sectors: derive the bounds from the actual instance matrices. The bounds in
         // SetInstanceBuffer are not updated for every tree model, and the fallback model bounds sit
         // at the sector origin, so the whole sector would vanish when that origin is off-screen.
+        var boundsStart = Stopwatch.GetTimestamp();
         if (instances?.Type == MyRenderInstanceBufferType.Generic && instanceCount > 0 &&
             instanceBuffers.TryGetGenericBounds(actor.InstanceBufferId, instanceStart, instanceCount,
                 model.Bounds, out var instanceBounds))
         {
             localBounds = instanceBounds;
         }
+        rebuildBoundsTicks += Stopwatch.GetTimestamp() - boundsStart;
 
         var worldBounds = localBounds.Transform(world);
         var center = (worldBounds.Min + worldBounds.Max) * 0.5f;
@@ -1265,7 +1652,8 @@ internal sealed unsafe class ModelPass : IDisposable
                 lodDistances1[i - 4] = threshold;
         }
 
-        var flags = (actor.Flags & RenderFlags.NoBackFaceCulling) != 0 ? GpuSceneActor.NoBackFaceCulling : 0u;
+        var flags = (actor.Flags & RenderFlags.NoBackFaceCulling) != 0 || (!NoTwoSidedMask && model.HasTwoSidedMaskedPart)
+            ? GpuSceneActor.NoBackFaceCulling : 0u;
         if (instances?.Type == MyRenderInstanceBufferType.Generic)
             flags |= GpuSceneActor.GenericInstances;
         if ((actor.Flags & RenderFlags.DrawOutsideViewDistance) != 0)
@@ -1274,6 +1662,10 @@ internal sealed unsafe class ModelPass : IDisposable
             flags |= GpuSceneActor.Visible;
         if (cached.Skinned)
             flags |= GpuSceneActor.Skinned;
+        if (cached.Dynamic)
+            flags |= GpuSceneActor.Dynamic;
+        if (cached.Environment)
+            flags |= GpuSceneActor.Environment;
 
         if (debugInstances && loggedTreeStates < 30 && IsEnvironmentModel(actor.Model))
         {
@@ -1282,15 +1674,46 @@ internal sealed unsafe class ModelPass : IDisposable
                            $"instances {instanceAddress:X} {instanceStart}+{instanceCount}, " +
                            $"buffer {instances?.Id}/{instances?.Type}/{instances?.Count}, " +
                            $"world {world.Translation}, bounds {center} r {radius}");
+            // Tree orientation check: decoded instance up (local Y through the instance and sector
+            // rotation) against the planet up at the instance. The shader must not need re-levelling.
+            if (instances?.Type == MyRenderInstanceBufferType.Generic && instanceCount > 0)
+            {
+                for (var k = 0; k < Math.Min(instanceCount, 3); k++)
+                {
+                    if (!instanceBuffers.TryGetGenericInstanceMatrix(actor.InstanceBufferId, instanceStart + k,
+                            out var local))
+                        continue;
+                    var instanceWorld = local * world;
+                    var gravity = Sandbox.Game.GameSystems.MyGravityProviderSystem
+                        .CalculateNaturalGravityInPoint((Vector3D)instanceWorld.Translation + renderOrigin);
+                    if (gravity.LengthSquared() < 1e-6f)
+                        continue;
+                    var planetUp = -Vector3.Normalize(gravity);
+                    var up = Vector3.Normalize(instanceWorld.Up);
+                    var angle = MathHelper.ToDegrees(MathF.Acos(Math.Clamp(Vector3.Dot(up, planetUp), -1f, 1f)));
+                    RenderLog.Info($"Tree tilt {actor.Model} instance {instanceStart + k}: {angle:F1} deg " +
+                                   $"(instance up {up}, planet up {planetUp}, scale {instanceWorld.Up.Length():F2})");
+                }
+            }
         }
 
+        // TAA motion: the record's previous world is what it had before this rebuild (new records: current).
+        var oldState = actorStates.Peek(index);
+        // After a render-origin shift the old rows are in the previous origin's space: no motion for that frame.
+        var hadState = !rebasingOrigin && (oldState.World0 != Vector4.Zero || oldState.World1 != Vector4.Zero);
+        var newWorld0 = new Vector4(worldT.M11, worldT.M12, worldT.M13, worldT.M14);
+        var newWorld1 = new Vector4(worldT.M21, worldT.M22, worldT.M23, worldT.M24);
+        var newWorld2 = new Vector4(worldT.M31, worldT.M32, worldT.M33, worldT.M34);
         actorStates[index] = new GpuSceneActor
         {
+            PrevWorld0 = hadState ? oldState.World0 : newWorld0,
+            PrevWorld1 = hadState ? oldState.World1 : newWorld1,
+            PrevWorld2 = hadState ? oldState.World2 : newWorld2,
             World0 = new Vector4(worldT.M11, worldT.M12, worldT.M13, worldT.M14),
             World1 = new Vector4(worldT.M21, worldT.M22, worldT.M23, worldT.M24),
             World2 = new Vector4(worldT.M31, worldT.M32, worldT.M33, worldT.M34),
             World3 = new Vector4(worldT.M41, worldT.M42, worldT.M43, worldT.M44),
-            ColorMaskHsv = new Vector4(actor.ColorMaskHsv, 0),
+            ColorMaskHsv = new Vector4(actor.ColorMaskHsv, actor.Dithering), // w: dithering/hologram (Model.slang)
             Bounds = new Vector4(center, radius),
             Origin = new Vector4(world.Translation, actor.Scale),
             LodDistances0 = lodDistances0,
@@ -1308,9 +1731,157 @@ internal sealed unsafe class ModelPass : IDisposable
                 ? float.MaxValue
                 : actor.MaxViewDistance,
         };
+        CarryCubeJob(oldState, hadState, ref actorStates[index]);
+    }
+
+    // VULKAN_DEBUG_INSTANCES=1 (at capture time): environment instances as the GPU records place them (cached
+    // world + instance data), flagged when the record no longer matches the live actor for its ID.
+    public void LogCachedGenericNear(SceneActors actors, Vector3D cameraPosition, float maxDistance)
+    {
+        var lines = 0;
+        var stale = 0;
+        for (var i = 0; i < cachedActors.Count; i++)
+        {
+            var cached = cachedActors[i];
+            if (cached.Dead || !cached.Actor.HasInstances)
+                continue;
+            var actor = cached.Actor;
+            var live = actors.Find(actor.Id);
+            var isStale = actor.Removed || !ReferenceEquals(live, actor);
+            if (isStale)
+                stale++;
+            var buffer = instanceBuffers.Get(actor.InstanceBufferId);
+            if (buffer?.GenericData == null)
+                continue;
+            var world = actorWorlds[i];
+            var end = Math.Min(cached.SourceInstanceStart + cached.SourceInstanceCount, buffer.GenericData.Length);
+            for (var k = cached.SourceInstanceStart; k < end; k++)
+            {
+                if (!instanceBuffers.TryGetGenericInstanceMatrix(actor.InstanceBufferId, k, out var local) ||
+                    local.Up.LengthSquared() < 1e-6f)
+                    continue;
+                var position = (Vector3D)Vector3.Transform(local.Translation, world) + renderOrigin;
+                var distance = (position - cameraPosition).Length();
+                if (distance > maxDistance || lines++ > 100)
+                    continue;
+                RenderLog.Info($"GPU record instance: {actor.Model} record {i} actor {actor.Id} stale {isStale} " +
+                               $"(removed {actor.Removed}, live {(live == null ? "none" : live.Model)}) visible " +
+                               $"{(actorStates.Peek(i).Flags & GpuSceneActor.Visible) != 0} buffer {actor.InstanceBufferId} [{k}] " +
+                               $"distance {distance:F1} record world {world.Translation}");
+            }
+        }
+        RenderLog.Info($"GPU records: {cachedActors.Count}, stale alive records {stale}");
     }
 
     // Refreshes only records the game changed plus actors whose instance buffer was replaced.
+    // ---- Occlusion feedback for the update throttle ----------------------------------------------------------------
+    // The GPU occlusion pass leaves one visibility word per actor record. A copy of it is read back (3 frames late, per
+    // frame slot) so the CPU knows which actors have not been seen for a while (behind the hull, outside the frustum).
+    private readonly GpuBuffer[] visibilityReadback = new GpuBuffer[FrameLoop.FramesInFlight];
+    private readonly uint[] readbackCount = new uint[FrameLoop.FramesInFlight];
+    private readonly long[] readbackCacheVersion = new long[FrameLoop.FramesInFlight];
+    private long[] actorLastSeen = [];
+    private long lastSeenCacheVersion = -1;
+    private const long SeenWindowFrames = 20;
+
+    private void ReadVisibilityFeedback(int frameSlot)
+    {
+        if (lastSeenCacheVersion != cacheVersion || actorLastSeen.Length < cachedActors.Count)
+        {
+            // Records were rebuilt (or added): nothing is known yet, treat them as just seen.
+            var grown = new long[Math.Max(cachedActors.Count + cachedActors.Count / 4, 1024)];
+            Array.Fill(grown, frameIndex);
+            if (lastSeenCacheVersion == cacheVersion)
+                actorLastSeen.AsSpan().CopyTo(grown);
+            actorLastSeen = grown;
+            lastSeenCacheVersion = cacheVersion;
+        }
+        var buffer = visibilityReadback[frameSlot];
+        var count = readbackCount[frameSlot];
+        readbackCount[frameSlot] = 0;
+        if (buffer == null || count == 0 || readbackCacheVersion[frameSlot] != cacheVersion)
+            return;
+        var visible = new ReadOnlySpan<uint>(buffer.Mapped, (int)Math.Min(count, (uint)actorLastSeen.Length));
+        for (var i = 0; i < visible.Length; i++)
+        {
+            if (visible[i] != 0)
+                actorLastSeen[i] = frameIndex;
+        }
+    }
+
+    private void RecordVisibilityReadback(VkCommandBuffer commands)
+    {
+        if (lastActorCount == 0 || visibilityBuffer == null || noUpdateThrottle)
+            return;
+        var bytes = (ulong)lastActorCount * 4;
+        var buffer = visibilityReadback[lastFrameSlot];
+        if (buffer == null || buffer.Size < bytes)
+        {
+            buffer?.Dispose();
+            buffer = visibilityReadback[lastFrameSlot] = GpuBuffer.Create(context, bytes + bytes / 2,
+                VkBufferUsageFlags.TransferDst, hostVisible: true, hostCached: true);
+        }
+        var api = context.Device.Api;
+        var barrier = new VkMemoryBarrier2
+        {
+            srcStageMask = VkPipelineStageFlags2.ComputeShader,
+            srcAccessMask = VkAccessFlags2.ShaderWrite,
+            dstStageMask = VkPipelineStageFlags2.Transfer,
+            dstAccessMask = VkAccessFlags2.TransferRead,
+        };
+        var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
+        api.vkCmdPipelineBarrier2(commands, &dependency);
+        var region = new VkBufferCopy { size = bytes };
+        api.vkCmdCopyBuffer(commands, visibilityBuffer.Handle, buffer.Handle, 1, &region);
+        readbackCount[lastFrameSlot] = lastActorCount;
+        readbackCacheVersion[lastFrameSlot] = cacheVersion;
+    }
+
+    private const long ThrottleFrames = 4;
+    private const long ThrottleAfterFrames = 90; // continuously dynamic this long = constantly moving
+    private const float ThrottleMinDistance = 30f;
+    private static readonly bool noUpdateThrottle = Environment.GetEnvironmentVariable("VULKAN_NO_UPDATE_THROTTLE") == "1";
+    private readonly Dictionary<SceneActor, long> throttledDirty = new();
+    private readonly List<SceneActor> dueScratch = [];
+    private readonly int[] throttleStats = new int[4]; // near/unseen, far/unseen, near/seen, far/seen (debug)
+
+    // Rebuilds the cached GPU records of one changed actor (and demotes it into the dynamic shadow set when needed).
+    private void ApplyDirtyActor(SceneActors actors, SceneActor actor)
+    {
+        if (actor.Removed || !cachedByActor.TryGetValue(actor.Id, out var indices))
+            return;
+
+        foreach (var index in indices)
+        {
+            var cached = cachedActors[index];
+            if (debugActorDirty)
+            {
+                var name = actor.Model ?? "?";
+                dirtyModelCounts[name] = dirtyModelCounts.GetValueOrDefault(name) + 1;
+            }
+            cached.LastChangeFrame = frameIndex;
+            if (!cached.Dynamic)
+            {
+                // Its old position is baked into the static shadow layers: rebuild them without it.
+                cached.Dynamic = true;
+                cached.DynamicSince = frameIndex;
+                cached.MoveEpisodes++;
+                dynamicCached.Add(index);
+                var oldBounds = actorStates.Peek(index).Bounds;
+                BuildActorState(actors, cached, index);
+                InvalidateStaticShadows(oldBounds);
+                continue;
+            }
+            var buildStart = debugActorDirty ? Stopwatch.GetTimestamp() : 0;
+            BuildActorState(actors, cached, index);
+            if (debugActorDirty)
+            {
+                buildTicks += Stopwatch.GetTimestamp() - buildStart;
+                buildCalls++;
+            }
+        }
+    }
+
     private void UpdateDirtyActorStates(SceneActors actors)
     {
         if (cachedActors.Count == 0)
@@ -1322,6 +1893,7 @@ internal sealed unsafe class ModelPass : IDisposable
         if (instanceRevisionSeen != instanceBuffers.Revision)
         {
             instanceRevisionSeen = instanceBuffers.Revision;
+            instanceRescans++;
             for (var i = 0; i < cachedActors.Count; i++)
             {
                 var cached = cachedActors[i];
@@ -1334,22 +1906,76 @@ internal sealed unsafe class ModelPass : IDisposable
                 if (buffer?.Revision == cached.InstanceRevision)
                     continue;
                 BuildActorState(actors, cached, i);
+                // Block added/removed/damaged (cube instance buffers) changes static casters; environment
+                // instances are dynamic casters anyway.
+                if ((actorStates.Peek(i).Flags & GpuSceneActor.GenericInstances) == 0)
+                    InvalidateStaticShadows();
             }
         }
 
         var watch = Stopwatch.StartNew();
+        // Updates held back for far, off-screen, constantly moving actors (below) come due every few frames.
+        if (throttledDirty.Count > 0)
+        {
+            dueScratch.Clear();
+            foreach (var (held, due) in throttledDirty)
+            {
+                if (due <= frameIndex)
+                    dueScratch.Add(held);
+            }
+            foreach (var held in dueScratch)
+            {
+                throttledDirty.Remove(held);
+                ApplyDirtyActor(actors, held);
+            }
+        }
+
+        // Relevance test for the throttle: last frame's camera position (render-origin relative) and the GPU occlusion
+        // feedback (ReadVisibilityFeedback).
+        var throttleActive = !noUpdateThrottle && lastCullCamera != null && lastCullCamera.HasValue;
+        var throttleCamera = Vector3.Zero;
+        if (throttleActive)
+            throttleCamera = (Vector3)(lastCullCamera.Position - renderOrigin);
+
         var processed = 0;
-        foreach (var actor in actors.DirtyActors)
+        foreach (var actor in actors.DirtyActorSpan)
         {
             if (watch.Elapsed.TotalMilliseconds >= 2.0)
                 break;
 
             processed++;
-            if (!cachedByActor.TryGetValue(actor.Id, out var indices))
+            if (actor.Removed || !cachedByActor.TryGetValue(actor.Id, out var indices))
                 continue;
 
-            foreach (var index in indices)
-                BuildActorState(actors, cachedActors[index], index);
+            // Anything that moves all the time (idle turrets, rotors) and is neither in view nor near cannot change a
+            // visible pixel directly; its shadow and its ray-traced reflection/shadow contribution tolerate a few frames
+            // of lag. Rebuild such records every ThrottleFrames instead of every frame (the game updates ~450 turret parts
+            // per frame in the user's base).
+            if (throttleActive && indices.Count > 0)
+            {
+                var first = cachedActors[indices[0]];
+                // Only plain model actors: the occlusion feedback is not maintained for block-culled grids (their
+                // visibility is decided per block) or instanced sectors, and a moving ship must never be throttled.
+                ref readonly var firstState = ref actorStates.Peek(indices[0]);
+                if (first.Dynamic && !first.Dead && firstState.Instances == 0 && firstState.CubeJob == 0 &&
+                    (firstState.Flags & (GpuSceneActor.GenericInstances | GpuSceneActor.Skinned)) == 0 &&
+                    (first.MoveEpisodes >= 2 || frameIndex - first.DynamicSince > ThrottleAfterFrames))
+                {
+                    var bounds = actorStates.Peek(indices[0]).Bounds;
+                    var center = new Vector3(bounds.X, bounds.Y, bounds.Z) - throttleCamera;
+                    var far = center.Length() - bounds.W > ThrottleMinDistance;
+                    var seen = indices[0] >= actorLastSeen.Length || frameIndex - actorLastSeen[indices[0]] <= SeenWindowFrames;
+                    if (debugActorDirty)
+                        throttleStats[(far ? 1 : 0) + (seen ? 2 : 0)]++;
+                    if (far && !seen)
+                    {
+                        throttledDirty.TryAdd(actor, frameIndex + ThrottleFrames);
+                        continue;
+                    }
+                }
+            }
+
+            ApplyDirtyActor(actors, actor);
         }
 
         actors.TrimDirty(processed);
@@ -1360,161 +1986,564 @@ internal sealed unsafe class ModelPass : IDisposable
     // exactly like static actors, for both the main view and the reflection probe.
     private void UpdateSkinnedActorStates()
     {
-        for (var i = 0; i < cachedActors.Count; i++)
+        foreach (var i in CollectionsMarshal.AsSpan(skinnedCached))
         {
             var cached = cachedActors[i];
-            if (!cached.Skinned || cached.Dead)
+            if (cached.Dead)
                 continue;
 
             var actor = cached.Actor;
-            var state = actorStates[cached.LodStateIndex];
+            var stateIndex = (int)cached.LodStateIndex;
+            // Compute the new values from the current record (Peek does not mark it) and write only what changed: ~5,600
+            // skinned records were marked for upload every frame by an unconditional rewrite of identical values.
+            ref readonly var current = ref actorStates.Peek(stateIndex);
+            var flags = current.Flags;
             var skip = (actor.Flags & (RenderFlags.SkipInMainView | RenderFlags.SkipInForward)) != 0;
             // BuildActorState leaves Instances 0 when the actor's instance range is missing or not a
             // cube buffer. Do not re-enable it here: parts carry the Instanced material flag from
             // HasInstances, and drawing them without an instance buffer fetches from address 0.
-            var instancesValid = !actor.HasInstances || state.Instances != 0;
+            var instancesValid = !actor.HasInstances || current.Instances != 0;
             if (!actor.Visible || skip || !instancesValid)
-                state.Flags &= ~GpuSceneActor.Visible;
+                flags &= ~GpuSceneActor.Visible;
             else
-                state.Flags |= GpuSceneActor.Visible;
+                flags |= GpuSceneActor.Visible;
 
             var lod = Math.Clamp(actor.Lod, 0, cached.Model.LodCount - 1);
             var lodModel = cached.Model.Lods[lod];
+            ulong skinnedVertices;
+            uint forcedLod;
             if (lodModel.Skinned && actor.SkinnedVertexAddress != 0)
             {
-                state.Flags |= GpuSceneActor.Skinned;
-                state.SkinnedVertices = actor.SkinnedVertexAddress;
-                state.ForcedLod = (uint)lod;
+                flags |= GpuSceneActor.Skinned;
+                skinnedVertices = actor.SkinnedVertexAddress;
+                forcedLod = (uint)lod;
             }
             else
             {
-                state.Flags &= ~GpuSceneActor.Skinned;
-                state.SkinnedVertices = 0;
-                state.ForcedLod = 0;
+                flags &= ~GpuSceneActor.Skinned;
+                skinnedVertices = 0;
+                forcedLod = 0;
             }
-            actorStates[cached.LodStateIndex] = state;
+
+            if (flags == current.Flags && skinnedVertices == current.SkinnedVertices && forcedLod == current.ForcedLod)
+                continue;
+            ref var state = ref actorStates[stateIndex];
+            state.Flags = flags;
+            state.SkinnedVertices = skinnedVertices;
+            state.ForcedLod = forcedLod;
         }
     }
 
-    // Per-instance frustum culling for generic environment instances. The game submits a whole tree
-    // sector as one object; culling it by the sector AABB draws every tree in that sector even when
-    // most are behind the camera, and cannot drop the individual ones that are outside the view.
-    // Compact the instances that intersect the camera frustum into this frame's transient buffer and
-    // point each generic actor's range at the compacted list.
+    // Per-instance frustum culling for generic environment instances (trees/bushes), on the GPU. The game submits a
+    // whole tree sector as one object; culling it by the sector bounds draws every tree in it. The CPU only rejects
+    // whole sectors and builds one job per remaining sector; Scene/InstanceCull.slang tests every instance and
+    // compacts the visible ones into this frame's buffer, counting them straight into the GPU actor record. (The
+    // previous CPU loop over every instance cost ~2.2 ms per frame in the user's world.)
+    [StructLayout(LayoutKind.Sequential)]
+    private struct InstanceCullJob
+    {
+        public Vector4 World0;
+        public Vector4 World1;
+        public Vector4 World2;
+        public Vector3 BoundsCenter;
+        public float Radius;
+        public ulong Source;
+        public ulong Count;
+        public uint SourceStart;
+        public uint SourceCount;
+        public uint OutputOffset;
+        public uint VisibilityBase; // persistent tree visibility slot of SourceStart (ModelTreeCull)
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct InstanceCullPush
+    {
+        public Vector4 Plane0;
+        public Vector4 Plane1;
+        public Vector4 Plane2;
+        public Vector4 Plane3;
+        public Vector4 Plane4;
+        public ulong Jobs;
+        public ulong Output;
+        public uint JobCount;
+        public uint Pad;
+        public ulong Occlusion; // TreeOcclusionParams, 0 = frustum only
+    }
+
+    private static readonly bool noGenericCull =
+        Environment.GetEnvironmentVariable("VULKAN_NO_GENERIC_CULL") == "1";
+    private static readonly uint InstanceCountOffset =
+        (uint)Marshal.OffsetOf<GpuSceneActor>(nameof(GpuSceneActor.InstanceCount));
+    private readonly List<(int Index, InstanceCullJob Job)> instanceJobs = new();
+    private readonly List<int> instancedCached = new();
+    private uint instanceJobMaxCount;
+    private VkPipeline instanceCullPipeline;
+
     private void CullGenericInstances(CameraState camera)
     {
         GenericInstancesVisible = 0;
         GenericInstancesCulled = 0;
-        if (cachedActors.Count == 0)
+        instanceJobs.Clear();
+        instanceJobMaxCount = 0;
+        // VULKAN_NO_GENERIC_CULL=1: draw the game's instance ranges unmodified (A/B for the compaction).
+        if (instancedCached.Count == 0 || noGenericCull)
             return;
 
-        var total = 0;
-        for (var i = 0; i < cachedActors.Count; i++)
-        {
-            var cached = cachedActors[i];
-            if (cached.Dead || !cached.Actor.HasInstances)
-                continue;
-            var instances = instanceBuffers.Get(cached.Actor.InstanceBufferId);
-            if (instances?.Type == MyRenderInstanceBufferType.Generic && instances.GenericData != null)
-                total += cached.SourceInstanceCount;
-        }
-        if (total == 0)
-            return;
-
-        var allocation = context.Transient.Allocate<GenericInstanceGpu>(total);
-        var compacted = allocation.AsSpan<GenericInstanceGpu>(total);
-        // The infinite reverse-Z projection has no far plane; BoundingFrustum's sixth plane is
-        // degenerate and would let every instance through. Use the five-plane stock frustum.
         var frustum = new Frustum(camera.CullingViewProjection);
-        var cameraPosition = (Vector3)camera.Position;
-        var write = 0;
-
-        for (var i = 0; i < cachedActors.Count; i++)
+        var cameraPosition = (Vector3)(camera.Position - renderOrigin);
+        var total = 0u;
+        foreach (var i in CollectionsMarshal.AsSpan(instancedCached))
         {
             var cached = cachedActors[i];
             var actor = cached.Actor;
-            if (cached.Dead || !actor.HasInstances)
+            // Peek first: this list also holds the block grids, which this loop does not touch (a by-ref access marks
+            // the record for upload).
+            if (cached.Dead || (actorStates.Peek(i).Flags & GpuSceneActor.GenericInstances) == 0)
                 continue;
+            ref var state = ref actorStates[i];
             var instances = instanceBuffers.Get(actor.InstanceBufferId);
-            if (instances?.Type != MyRenderInstanceBufferType.Generic || instances.GenericData == null)
+            if (instances?.Buffer == null)
                 continue;
 
-            var state = actorStates[i];
             var gameVisible = actor.Visible &&
                               (actor.Flags & (RenderFlags.SkipInMainView | RenderFlags.SkipInForward)) == 0;
-            if (!gameVisible)
+            var start = cached.SourceInstanceStart;
+            var count = cached.SourceInstanceCount;
+            if (!gameVisible || start < 0 || count <= 0 || start + count > instances.Count)
             {
                 state.Flags &= ~GpuSceneActor.Visible;
-                actorStates[i] = state;
                 continue;
             }
 
-            var start = cached.SourceInstanceStart;
-            var count = cached.SourceInstanceCount;
-            if (start < 0 || count <= 0 || start + count > instances.GenericData.Length)
-                continue;
-
-            // Cheap actor-level reject first: most sectors are behind the camera. The sector bounds
-            // contain every instance, so this is conservative.
+            // Cheap sector-level reject first: most sectors are behind the camera.
             var sectorCenter = new Vector3(state.Bounds.X, state.Bounds.Y, state.Bounds.Z) - cameraPosition;
             if (!frustum.Intersects(new BoundingSphere(sectorCenter, state.Bounds.W)))
             {
                 GenericInstancesCulled += count;
                 state.Flags &= ~GpuSceneActor.Visible;
-                actorStates[i] = state;
                 continue;
             }
 
+            var visibilityBase = TreeVisibilityBase(actor.InstanceBufferId, instances.Count) + (uint)start;
             var world = actorWorlds[i];
+            world.Translation -= cameraPosition;
+            var t = Matrix.Transpose(world);
             var bounds = cached.Model.Bounds;
-            var modelRadius = (bounds.Max - bounds.Min).Length() * 0.5f *
-                              MathF.Max(actor.Scale, 1e-3f);
-            var first = write;
-            var visible = 0;
-            for (var j = 0; j < count; j++)
+            instanceJobs.Add((i, new InstanceCullJob
             {
-                var instance = instances.GenericData[start + j];
-                // MyInstanceData stores local-matrix columns; reconstruct the row-vector matrix.
-                var localMatrix = new Matrix(
-                    instance.Row0.X, instance.Row1.X, instance.Row2.X, 0f,
-                    instance.Row0.Y, instance.Row1.Y, instance.Row2.Y, 0f,
-                    instance.Row0.Z, instance.Row1.Z, instance.Row2.Z, 0f,
-                    instance.Row0.W, instance.Row1.W, instance.Row2.W, 1f);
-                // Center the sphere on the model bounds, not the instance origin: trees pivot at
-                // their base, so a base-centered sphere can leave the canopy outside the frustum
-                // while it is still on screen (tree disappears when approached).
-                var localCenter = Vector3.Transform(bounds.Center, localMatrix);
-                var center = Vector3.Transform(localCenter, world) - cameraPosition;
-                var scale = MathF.Max(
-                    new Vector3(instance.Row0.X, instance.Row0.Y, instance.Row0.Z).Length(),
-                    MathF.Max(
-                        new Vector3(instance.Row1.X, instance.Row1.Y, instance.Row1.Z).Length(),
-                        new Vector3(instance.Row2.X, instance.Row2.Y, instance.Row2.Z).Length()));
-                if (!frustum.Intersects(new BoundingSphere(center, modelRadius * scale)))
-                {
-                    GenericInstancesCulled++;
-                    continue;
-                }
-
-                compacted[write++] = instance;
-                visible++;
-            }
-
-            if (visible == 0)
-            {
-                state.Flags &= ~GpuSceneActor.Visible;
-                actorStates[i] = state;
-                continue;
-            }
-
-            GenericInstancesVisible += visible;
-            state.Flags |= GpuSceneActor.Visible;
-            state.Instances = allocation.Address;
-            state.InstanceStart = (uint)first;
-            state.InstanceCount = (uint)visible;
-            actorStates[i] = state;
+                World0 = new Vector4(t.M11, t.M12, t.M13, t.M14),
+                World1 = new Vector4(t.M21, t.M22, t.M23, t.M24),
+                World2 = new Vector4(t.M31, t.M32, t.M33, t.M34),
+                BoundsCenter = bounds.Center,
+                Radius = (bounds.Max - bounds.Min).Length() * 0.5f * MathF.Max(actor.Scale, 1e-3f),
+                Source = instances.Buffer.DeviceAddress,
+                SourceStart = (uint)start,
+                SourceCount = (uint)count,
+                OutputOffset = total,
+                VisibilityBase = visibilityBase,
+            }));
+            instanceJobMaxCount = Math.Max(instanceJobMaxCount, (uint)count);
+            total += (uint)count;
         }
 
+        if (instanceJobs.Count == 0)
+            return;
+        var output = context.Transient.Allocate<GenericInstanceGpu>((int)total);
+        var treeOcclusion = TreeOcclusionActive;
+        var jobs = CollectionsMarshal.AsSpan(instanceJobs);
+        for (var j = 0; j < jobs.Length; j++)
+        {
+            var (index, job) = jobs[j];
+            ref var state = ref actorStates[index];
+            state.Flags |= GpuSceneActor.Visible;
+            state.Instances = output.Address;
+            state.InstanceStart = job.OutputOffset;
+            state.InstanceCount = 0; // filled by Scene/InstanceCull.slang
+            // Per-tree occlusion lists: same draw path as the per-block lists (Culling.slang cubeCulled).
+            state.CubeJob = treeOcclusion ? (uint)(j + 1) | TreeJobFlag : 0u;
+            state.CubeIndexOffset = job.OutputOffset;
+            state.CubeIndexTotal = total;
+        }
+        instanceOutput = output.Address;
+        instanceOutputTotal = total;
+    }
+
+    private ulong instanceOutput;
+
+    // Records the per-instance cull after the actor array was copied to transient memory (the shader counts into it).
+    private void RecordInstanceCull(VkCommandBuffer commands, CameraState camera, ulong actorArray)
+    {
+        if (instanceJobs.Count == 0)
+            return;
+        var api = context.Device.Api;
+        if (instanceCullPipeline == VkPipeline.Null)
+            instanceCullPipeline = BuildComputePipeline(context, ShaderBytecode.InstanceCull.Code,
+                ShaderBytecode.InstanceCull.CullMain, "instance-cull");
+
+        var jobs = context.Transient.Allocate<InstanceCullJob>(instanceJobs.Count);
+        var destination = jobs.AsSpan<InstanceCullJob>(instanceJobs.Count);
+        for (var j = 0; j < instanceJobs.Count; j++)
+        {
+            var (index, job) = instanceJobs[j];
+            job.Count = actorArray + (ulong)index * (ulong)sizeof(GpuSceneActor) + InstanceCountOffset;
+            destination[j] = job;
+        }
+
+        Span<Vector4> planes = stackalloc Vector4[5];
+        new Frustum(camera.CullingViewProjection).WritePlanes(planes);
+        instanceJobsAddress = jobs.Address;
+        var push = new InstanceCullPush
+        {
+            Plane0 = planes[0], Plane1 = planes[1], Plane2 = planes[2], Plane3 = planes[3], Plane4 = planes[4],
+            Jobs = jobs.Address,
+            Output = instanceOutput,
+            JobCount = (uint)instanceJobs.Count,
+            Occlusion = PrepareTreeOcclusion(commands),
+        };
+        api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Compute, instanceCullPipeline);
+        api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0,
+            (uint)sizeof(InstanceCullPush), &push);
+        api.vkCmdDispatch(commands, (instanceJobMaxCount + 63) / 64, (uint)instanceJobs.Count, 1);
+
+        // The scene cull reads the counts; the vertex shaders read the compacted instances.
+        var barrier = new VkMemoryBarrier2
+        {
+            srcStageMask = VkPipelineStageFlags2.ComputeShader,
+            srcAccessMask = VkAccessFlags2.ShaderWrite,
+            dstStageMask = VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.VertexShader,
+            dstAccessMask = VkAccessFlags2.ShaderRead,
+        };
+        var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
+        api.vkCmdPipelineBarrier2(commands, &dependency);
+    }
+
+    // Two-phase occlusion culling (VULKAN_NO_OCCLUSION=1 disables). Phase 1 (the main cull dispatch) forward-draws
+    // only the records that were visible last frame; after the opaque models and voxels the frame builds a depth
+    // pyramid (Scene/HiZ.slang) and phase 2 (GpuSceneDraws.DispatchOcclusion) tests the remaining frustum-visible
+    // records against it, appends the newly visible ones to buckets 6/7 and records every record's visibility.
+    private static readonly bool occlusionRequested = Environment.GetEnvironmentVariable("VULKAN_NO_OCCLUSION") != "1";
+    private GpuBuffer visibilityBuffer;
+    private uint visibilityCapacity;
+    private bool visibilityNeedsClear = true;
+    private GpuBuffer hizBuffer;
+    private VkExtent2D hizExtent;
+    private readonly uint[] hizMips = new uint[64];
+    private uint hizMipCount;
+    private VkPipeline hizPipeline;
+    private ulong lastActorArray;
+    private uint lastActorCount;
+    private int lastFrameSlot;
+
+    // Phase 6 TLAS inputs: per actor record, the LOD0 BLAS address of its model (0 = none); rebuilt when the part
+    // cache or the BLAS set changes. The instance capacity (upper bound of TLAS instances) is summed every frame.
+    [StructLayout(LayoutKind.Sequential)]
+    private struct BlasEntry // Scene/TlasInstances.slang BlasEntry (32 bytes)
+    {
+        public ulong Blas;
+        public uint GeometryBase;
+        public uint Pad;
+        public Vector4 Emissive; // rgb: ColorMul, w: emissivity (RT reflection hits; written every frame)
+    }
+
+    private BlasEntry[] blasTable = [];
+    private long blasTableCacheVersion = -1;
+    private long blasTableRtVersion = -1;
+
+    public bool PrepareTlasInputs(AccelerationStructures rt, int frameSlot, out ulong actors, out uint actorCount,
+        out ulong table, out uint capacity)
+    {
+        actors = 0;
+        actorCount = 0;
+        table = 0;
+        capacity = 0;
+        if (rt == null || lastActorArray == 0 || lastFrameSlot != frameSlot || lastActorCount == 0)
+            return false;
+        var count = (int)lastActorCount;
+        if (blasTable.Length < count || blasTableCacheVersion != cacheVersion || blasTableRtVersion != rt.Version)
+        {
+            if (blasTable.Length < count)
+                blasTable = new BlasEntry[Math.Max(count, blasTable.Length * 2)];
+            rtVariantActors.Clear();
+            for (var i = 0; i < count; i++)
+            {
+                var model = i < cachedActors.Count ? cachedActors[i].Model : null;
+                blasTable[i] = model?.Lods != null && model.Lods.Length > 0 && model.Lods[0] != null &&
+                               rt.TryGet(model.Lods[0], out var blas)
+                    ? new BlasEntry
+                    {
+                        Blas = blas.Address,
+                        GeometryBase = RtGeometryFor(rt, cachedActors[i].Actor, blas, i),
+                        // Emissive afterwards follows material changes (UpdateDirtyMaterials).
+                        Emissive = ActorEmissive(cachedActors[i].Actor),
+                    }
+                    : default;
+            }
+            blasTableCacheVersion = cacheVersion;
+            blasTableRtVersion = rt.Version;
+            rtVariantRefreshFrame = frameIndex;
+        }
+        else if (rtVariantActors.Count > 0 && frameIndex - rtVariantRefreshFrame >= 20)
+        {
+            // Screens that were not ready (generated target created later, resized) pick up their slot.
+            rtVariantRefreshFrame = frameIndex;
+            foreach (var index in rtVariantActors)
+            {
+                if (index >= count || index >= cachedActors.Count)
+                    continue;
+                var model = cachedActors[index].Model;
+                if (model?.Lods is { Length: > 0 } lods && lods[0] != null && rt.TryGet(lods[0], out var blas))
+                    blasTable[index].GeometryBase = RtGeometryFor(rt, cachedActors[index].Actor, blas);
+            }
+        }
+        // TLAS capacity from last frames' real demand (the instance shader counts every instance it wants to write),
+        // not from a scan of every actor record (~13 MB of GpuSceneActor per frame). Too small for a frame or two after
+        // a surge (a big grid appears): the surplus is dropped and counted, then the capacity follows.
+        var instanceCapacityHint = rt.SuggestedCapacity;
+        var allocation = context.Transient.Allocate<BlasEntry>(count);
+        blasTable.AsSpan(0, count).CopyTo(allocation.AsSpan<BlasEntry>(count));
+        actors = lastActorArray;
+        actorCount = (uint)count;
+        table = allocation.Address;
+        capacity = instanceCapacityHint;
+        return true;
+    }
+    // RT geometry records of an actor: the model's own, or (ChangeMaterialTexture: LCD / cockpit screens, skins) its
+    // private copy with the swapped textures, so reflections show the screen's content, not the model's default image.
+    // Skins share one converted change table between many actors: those share one variant per (table, model).
+    private readonly Dictionary<(object Key, uint Blas), uint> rtVariants = new();
+    private readonly List<int> rtVariantActors = [];
+    private long rtVariantRefreshFrame;
+
+    private uint RtGeometryFor(AccelerationStructures rt, SceneActor actor, AccelerationStructures.Blas blas, int index = -1)
+    {
+        if (actor == null || actor.TextureChanges is not { Count: > 0 } || actor.VoxelDebrisMaterial >= 0)
+            return blas.GeometryBase;
+        object key = actor.TextureChangesShared ? actor.TextureChanges : actor;
+        rtVariants.TryGetValue((key, blas.GeometryBase), out var variant);
+        variant = rt.ResolveVariant(blas, variant, part =>
+        {
+            ResolveTextures(actor, part, out var colorMetal, out _, out var extensions, out _);
+            var cm = colorMetal != null && !ReferenceEquals(colorMetal, part.ColorMetal) &&
+                     colorMetal.Status == TextureCache.State.Ready
+                ? colorMetal.Slot
+                : 0u;
+            var ext = extensions != null && !ReferenceEquals(extensions, part.Extensions) &&
+                      extensions.Status == TextureCache.State.Ready
+                ? extensions.Slot
+                : 0u;
+            return (cm, ext, cm != 0 && colorMetal.IsGenerated);
+        });
+        rtVariants[(key, blas.GeometryBase)] = variant;
+        if (index >= 0 && variant != blas.GeometryBase)
+            rtVariantActors.Add(index);
+        return variant;
+    }
+
+    // One emissive state per actor for RT reflection hits (the BLAS is shared per model, so per-part overrides are
+    // folded): the strongest material override that sets emissivity (light blocks drive their "Emissive" material
+    // this way: colour + on/off), else the actor's own ColorMul/Emissivity.
+    private static Vector4 ActorEmissive(SceneActor actor)
+    {
+        if (actor == null)
+            return new Vector4(1f, 1f, 1f, 1f);
+        var colorMul = actor.ColorMul;
+        var emissivity = actor.Emissivity;
+        if (actor.MaterialOverrides != null)
+        {
+            var best = -1f;
+            foreach (var material in actor.MaterialOverrides.Values)
+            {
+                if (!material.Emissivity.HasValue || material.Emissivity.Value <= best)
+                    continue;
+                best = material.Emissivity.Value;
+                emissivity = best;
+                colorMul = material.ColorMul ?? actor.ColorMul;
+            }
+        }
+        return new Vector4(colorMul, emissivity);
+    }
+
+    private CameraState lastCullCamera;
+    private MyNewLoddingSettings lastLodding;
+    private bool occlusionThisFrame;
+
+    // True when this frame's main dispatch ran as occlusion phase 1 (the caller must run phase 2).
+    public bool OcclusionPending => occlusionThisFrame;
+
+    // Thruster flames (stock MyThrustFlameAnimator skips actors whose occlusion query says occluded): the actor's
+    // record index and this frame's per-record visibility (written by occlusion phase 2; 0 = no occlusion).
+    public int RecordIndexOf(uint actorId) =>
+        cachedByActor.TryGetValue(actorId, out var records) && records.Count > 0 ? records[0] : -1;
+
+    // Phase 2 clears occlusionThisFrame once its draws are recorded, so keep whether this frame's visibility is valid.
+    public ulong OcclusionVisibility => occlusionVisibilityValid && visibilityBuffer != null ? visibilityBuffer.DeviceAddress : 0;
+    private bool occlusionVisibilityValid;
+
+    private ulong PrepareVisibility(VkCommandBuffer commands, uint actorCount)
+    {
+        if (!occlusionRequested || actorCount == 0)
+            return 0;
+        if (visibilityBuffer == null || visibilityCapacity < actorCount)
+        {
+            visibilityBuffer?.Dispose();
+            visibilityCapacity = Math.Max(actorCount + actorCount / 2, 4096u);
+            visibilityBuffer = GpuBuffer.Create(context, visibilityCapacity * 4ul,
+                VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst | VkBufferUsageFlags.TransferSrc,
+                hostVisible: false);
+            visibilityBuffer.DebugName = "occlusion visibility";
+            visibilityNeedsClear = true;
+        }
+        if (visibilityNeedsClear)
+        {
+            // Unknown visibility: everything goes through phase 2 once.
+            var api = context.Device.Api;
+            api.vkCmdFillBuffer(commands, visibilityBuffer.Handle, 0, visibilityCapacity * 4ul, 0);
+            var barrier = new VkMemoryBarrier2
+            {
+                srcStageMask = VkPipelineStageFlags2.Transfer,
+                srcAccessMask = VkAccessFlags2.TransferWrite,
+                dstStageMask = VkPipelineStageFlags2.ComputeShader,
+                dstAccessMask = VkAccessFlags2.ShaderRead | VkAccessFlags2.ShaderWrite,
+            };
+            var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
+            api.vkCmdPipelineBarrier2(commands, &dependency);
+            visibilityNeedsClear = false;
+        }
+        return visibilityBuffer.DeviceAddress;
+    }
+
+    // Between the two halves of the opaque pass: depth pyramid from the (resolved, sampled-layout) scene depth,
+    // then the phase-2 cull. depthSlot must be readable by compute.
+    public void RecordOcclusionPhase2(VkCommandBuffer commands, SceneTargets targets)
+    {
+        if (!occlusionThisFrame)
+            return;
+        var api = context.Device.Api;
+        EnsureHiZ(targets.Extent);
+        if (hizPipeline == VkPipeline.Null)
+            hizPipeline = BuildComputePipeline(context, ShaderBytecode.HiZ.Code, ShaderBytecode.HiZ.BuildMain, "hiz");
+
+        var depthBarrier = new VkMemoryBarrier2
+        {
+            srcStageMask = VkPipelineStageFlags2.LateFragmentTests | VkPipelineStageFlags2.ColorAttachmentOutput,
+            srcAccessMask = VkAccessFlags2.DepthStencilAttachmentWrite | VkAccessFlags2.ColorAttachmentWrite,
+            dstStageMask = VkPipelineStageFlags2.ComputeShader,
+            dstAccessMask = VkAccessFlags2.ShaderRead,
+        };
+        var depthDependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &depthBarrier };
+        api.vkCmdPipelineBarrier2(commands, &depthDependency);
+
+        api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Compute, hizPipeline);
+        context.Bindless.Bind(commands, VkPipelineBindPoint.Compute);
+        var sourceWidth = targets.Extent.width;
+        var sourceHeight = targets.Extent.height;
+        ulong source = 0;
+        for (var mip = 0; mip < hizMipCount; mip++)
+        {
+            var width = hizMips[mip * 4 + 1];
+            var height = hizMips[mip * 4 + 2];
+            var destination = hizBuffer.DeviceAddress + hizMips[mip * 4] * 4ul;
+            var push = new HiZPush
+            {
+                Source = source,
+                Destination = destination,
+                DepthSlot = targets.DepthSlot,
+                SourceWidth = sourceWidth,
+                SourceHeight = sourceHeight,
+                Width = width,
+                Height = height,
+            };
+            api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0,
+                (uint)sizeof(HiZPush), &push);
+            api.vkCmdDispatch(commands, (width + 7) / 8, (height + 7) / 8, 1);
+            var barrier = new VkMemoryBarrier2
+            {
+                srcStageMask = VkPipelineStageFlags2.ComputeShader,
+                srcAccessMask = VkAccessFlags2.ShaderWrite,
+                dstStageMask = VkPipelineStageFlags2.ComputeShader,
+                dstAccessMask = VkAccessFlags2.ShaderRead,
+            };
+            var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
+            api.vkCmdPipelineBarrier2(commands, &dependency);
+            source = destination;
+            sourceWidth = width;
+            sourceHeight = height;
+        }
+
+        RecordCubeCullPhase2(commands);
+        RecordTreeOcclusion(commands);
+        gpuDraws.DispatchOcclusion(commands, lastCullCamera.CullingViewProjection, lastCullCamera.Position - renderOrigin,
+            lastCullCamera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f), lastActorArray, lastActorCount,
+            partBuffers[lastFrameSlot].DeviceAddress, rangeBuffers[lastFrameSlot].DeviceAddress,
+            lodStateBuffers[lastFrameSlot].DeviceAddress, lastLodding, context.Bindless.WrittenTextureSlotCount,
+            visibilityBuffer.DeviceAddress, hizBuffer.DeviceAddress, hizMips, hizMipCount, CubeIndicesAddress,
+            CubeCountsAddress, TreeIndicesAddress, TreeCountsAddress);
+        occlusionVisibilityValid = true;
+        RecordVisibilityReadback(commands);
+    }
+
+    // Second half of the opaque pass: the actors phase 2 found newly visible (buckets 6/7).
+    public void RecordOcclusionDraws(VkCommandBuffer commands, SceneTargets targets, ulong frameConstants)
+    {
+        if (!occlusionThisFrame)
+            return;
+        occlusionThisFrame = false;
+        var api = context.Device.Api;
+        var viewport = new VkViewport(0, 0, targets.Extent.width, targets.Extent.height, 0, 1);
+        var scissor = new VkRect2D(0, 0, targets.Extent.width, targets.Extent.height);
+        api.vkCmdSetViewport(commands, 0, 1, &viewport);
+        api.vkCmdSetScissor(commands, 0, 1, &scissor);
+        for (var bucket = 6; bucket < 8; bucket++)
+        {
+            api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics, bucket == 6 ? pipeline : pipelineNoCull);
+            context.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
+            var push = new ModelPushConstants { Frame = frameConstants, DrawData = gpuDraws.DrawDataAddress(bucket) };
+            api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0,
+                (uint)sizeof(ModelPushConstants), &push);
+            api.vkCmdBindIndexBuffer(commands, models.IndexPool.Buffer.Handle, 0, VkIndexType.Uint32);
+            api.vkCmdDrawIndexedIndirectCount(commands, gpuDraws.BucketBuffer(bucket),
+                (ulong)GpuSceneDraws.CommandOffset, gpuDraws.BucketBuffer(bucket), 0,
+                gpuDraws.MaxParts, (uint)GpuSceneDraws.CommandStride);
+        }
+    }
+
+    private void EnsureHiZ(VkExtent2D extent)
+    {
+        if (hizBuffer != null && hizExtent.width == extent.width && hizExtent.height == extent.height)
+            return;
+        hizExtent = extent;
+        var width = Math.Max(1u, (extent.width + 1) / 2);
+        var height = Math.Max(1u, (extent.height + 1) / 2);
+        var total = 0u;
+        hizMipCount = 0;
+        while (hizMipCount < 16)
+        {
+            hizMips[hizMipCount * 4] = total;
+            hizMips[hizMipCount * 4 + 1] = width;
+            hizMips[hizMipCount * 4 + 2] = height;
+            hizMips[hizMipCount * 4 + 3] = 0;
+            total += width * height;
+            hizMipCount++;
+            if (width == 1 && height == 1)
+                break;
+            width = Math.Max(1u, (width + 1) / 2);
+            height = Math.Max(1u, (height + 1) / 2);
+        }
+        hizBuffer?.Dispose();
+        hizBuffer = GpuBuffer.Create(context, total * 4ul, VkBufferUsageFlags.StorageBuffer, hostVisible: false);
+        hizBuffer.DebugName = "depth pyramid";
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct HiZPush
+    {
+        public ulong Source;
+        public ulong Destination;
+        public uint DepthSlot;
+        public uint SourceWidth;
+        public uint SourceHeight;
+        public uint Width;
+        public uint Height;
     }
 
     // Builds per-frame actor state and dispatches the GPU culling/LOD compute. Parts/materials are persistent.
@@ -1527,57 +2556,134 @@ internal sealed unsafe class ModelPass : IDisposable
 
     public void RecordPrepare(VkCommandBuffer commands, int frameSlot, CameraState camera,
         MyNewLoddingSettings lodding, SceneActors actors, Vector3D sunDirection,
-        bool publishVisibility = true)
+        bool publishVisibility = true, Action<string> mark = null)
     {
         ShadowPassRecorded = false;
         var profile = Stopwatch.StartNew();
         EnsureCache(actors);
         LastEnsureMs = profile.Elapsed.TotalMilliseconds;
+        mark?.Invoke("prep-cache");
+        frameIndex++;
+        ReadVisibilityFeedback(frameSlot);
         if (shadowsEnabled)
         {
             ShadowMap.Configure(ClientPlugin.Config.Current.ShadowDistance);
-            var cameraForward = -new Vector3(camera.ViewAt0.M31, camera.ViewAt0.M32, camera.ViewAt0.M33);
-            if (cameraForward.LengthSquared() < 1e-8f)
-                cameraForward = -Vector3.Forward;
-            cameraForward.Normalize();
-            for (var cascade = 0; cascade < ShadowMap.Count; cascade++)
-            {
-                var near = cascade == 0 ? 0f : ShadowMap.SplitEnds[cascade - 1];
-                var far = ShadowMap.SplitEnds[cascade];
-                var center = cameraForward * ((near + far) * 0.5f);
-                ShadowMap.Extents[cascade] = ShadowMap.FitExtent(camera, near, far, sunDirection);
-                shadowViewProjections[cascade] =
-                    ShadowMap.BuildViewProjection(sunDirection, center, ShadowMap.Extents[cascade]);
-            }
-
-            shadowFrameCounter++;
             shadowCameraNow = camera.Position;
             var sun = sunDirection.LengthSquared() > 1e-12 ? Vector3D.Normalize(sunDirection) : Vector3D.Down;
-            var sunMoved = Vector3D.Dot(sun, lastShadowSun) < 0.99999;
-            lastShadowSun = sun;
-            for (var cascade = 0; cascade < ShadowMap.Count; cascade++)
+            var sunMoved = Vector3D.Dot(sun, staticShadowSun) < 0.99999;
+            if (ExternalStaticShadowRevision != seenExternalStaticRevision)
             {
-                shadowRenderThisFrame[cascade] = cascade < 2 || !shadowInterleave || sunMoved ||
-                                                 !shadowHasContent[cascade] ||
-                                                 shadowFrameCounter % 2 == cascade - 2;
+                seenExternalStaticRevision = ExternalStaticShadowRevision;
+                InvalidateStaticShadows();
             }
+
+            shadowCachingThisFrame = ShadowCachingAvailable;
+            if (shadowCachingThisFrame && staticShadowMaps == null)
+            {
+                staticShadowMaps = new ShadowMap[ShadowMap.Count];
+                for (var i = 0; i < staticShadowMaps.Length; i++)
+                {
+                    staticShadowMaps[i] = new ShadowMap(context, ShadowMap.Extents[i]);
+                    staticShadowMaps[i].Ensure();
+                }
+            }
+
+            staticCascadeMask = 0;
+            StaticShadowRenders = 0;
+            if (sunMoved)
+            {
+                // The sun turns slowly; re-bake the cascades one per frame like any other scene change.
+                staticShadowDirtyMask = 0xFu;
+                staticShadowSun = sun;
+            }
+            var optionalRendered = false;
+            for (var i = 0; i < ShadowMap.Count; i++)
+            {
+                // Round-robin start so the optional re-renders cycle through the cascades.
+                var cascade = (int)((i + frameIndex) % ShadowMap.Count);
+                var extent = ShadowMap.StableExtent(cascade);
+                var movedSq = Vector3D.DistanceSquared(camera.Position, staticShadowCamera[cascade]);
+                var limit = ShadowMap.CacheMargin * ShadowMap.SplitEnds[cascade] * 0.9;
+                // Mandatory: no valid layer or the camera left its coverage. Optional (scene/sun changes): at most
+                // one cascade per frame, so a change does not re-render every cascade in one frame.
+                var mandatory = !shadowCachingThisFrame || !staticShadowValid[cascade] || movedSq > limit * limit ||
+                                extent != staticShadowExtents[cascade];
+                var optional = !mandatory && (staticShadowDirtyMask & (1u << cascade)) != 0 && !optionalRendered;
+                var render = mandatory || optional;
+                if (optional)
+                    optionalRendered = true;
+                if (render)
+                {
+                    staticShadowViewProjections[cascade] =
+                        ShadowMap.BuildStableViewProjection(staticShadowSun, camera.Position, extent);
+                    staticShadowCamera[cascade] = camera.Position;
+                    staticShadowExtents[cascade] = extent;
+                    staticShadowValid[cascade] = true;
+                    staticCascadeMask |= 1u << cascade;
+                    staticShadowDirtyMask &= ~(1u << cascade);
+                    StaticShadowRenders++;
+                }
+                staticShadowRender[cascade] = render;
+                ShadowMap.Extents[cascade] = extent;
+                shadowViewProjections[cascade] =
+                    Matrix.CreateTranslation((Vector3)(camera.Position - staticShadowCamera[cascade])) *
+                    staticShadowViewProjections[cascade];
+            }
+            if (!shadowCachingThisFrame)
+                staticCascadeMask = 0xFu;
         }
+        var dirtyDebug = debugActorDirty ? new System.Text.StringBuilder() : null;
+        dirtyDebug?.Append($"start {actorStates.DirtyCount()}");
+        UpdateRenderOrigin(actors, camera.Position);
+        dirtyDebug?.Append($", origin {actorStates.DirtyCount()}");
         var loopStart = profile.Elapsed;
         UpdateDirtyActorStates(actors);
+        dirtyDebug?.Append($", dirty-states {actorStates.DirtyCount()}");
+        DemoteStillActors();
+        dirtyDebug?.Append($", demote {actorStates.DirtyCount()}");
+        var statesMs = (profile.Elapsed - loopStart).TotalMilliseconds;
+        mark?.Invoke("prep-dirty-states");
         UpdateDirtyMaterials(actors);
+        var materialsMs = (profile.Elapsed - loopStart).TotalMilliseconds - statesMs;
+        mark?.Invoke("prep-materials");
         if (forceCacheRebuild)
         {
             EnsureCache(actors);
             UpdateDirtyActorStates(actors);
         }
         UpdateSkinnedActorStates();
+        dirtyDebug?.Append($", skinned {actorStates.DirtyCount()}");
+        mark?.Invoke("prep-skinned-states");
+        var genericStart = profile.Elapsed;
         CullGenericInstances(camera);
+        dirtyDebug?.Append($", generic {actorStates.DirtyCount()}");
+        var genericMs = (profile.Elapsed - genericStart).TotalMilliseconds;
+        mark?.Invoke("prep-tree-cull");
 
         var settings = MyGlobalLoddingSettings.Default;
         var frustum = new Frustum(camera.CullingViewProjection);
         transparentDraws.Clear();
         gpuSubmitted = false;
+        PrepareTransparentGpu();
+        dirtyDebug?.Append($", transparent {actorStates.DirtyCount()}");
+        if (dirtyDebug != null && Environment.TickCount64 - lastDirtyDebug > 5000)
+        {
+            lastDirtyDebug = Environment.TickCount64;
+            var (updateMessagesSeen, updatesRedundant) = actors.TakeUpdateStats();
+            RenderLog.Info($"BuildActorState (last 5 s): {buildCalls:N0} calls, {TicksToMs(buildTicks):F1} ms total ({(buildCalls > 0 ? TicksToMs(buildTicks) * 1000 / buildCalls : 0):F2} us each)");
+            buildTicks = 0;
+            buildCalls = 0;
+            RenderLog.Info($"Instance-revision rescans of all cached actors (last 5 s): {instanceRescans}");
+            instanceRescans = 0;
+            RenderLog.Info($"Transform updates (last 5 s): {updateMessagesSeen:N0}, identical to the stored matrix {updatesRedundant:N0}");
+            RenderLog.Info($"Update throttle (near-unseen/far-unseen/near-seen/far-seen, last 5 s): {throttleStats[0]}/{throttleStats[1]}/{throttleStats[2]}/{throttleStats[3]}");
+            Array.Clear(throttleStats);
+            RenderLog.Info("Actor dirty records: " + dirtyDebug + "; by model: " +
+                           string.Join(", ", dirtyModelCounts.OrderByDescending(p => p.Value).Take(8).Select(p => $"{System.IO.Path.GetFileNameWithoutExtension(p.Key)} {p.Value}")));
+            dirtyModelCounts.Clear();
+        }
         gpuDraws.Begin(frameSlot, Math.Max(cachedPartCount, 1));
+        mark?.Invoke("prep-gpu-begin");
 
         // The game calls Render.Draw only for IDs reported visible; publish them once per frame.
         if (publishVisibility)
@@ -1588,9 +2694,11 @@ internal sealed unsafe class ModelPass : IDisposable
                     MyRenderProxy.VisibleObjectsWrite.Add(actor.Id);
             }
         }
+        mark?.Invoke("prep-publish-visibility");
 
-        // Transparent parts keep the direct path and still need a CPU LOD/cull selection.
-        foreach (var cached in transparentActors)
+        // Direct path only (VULKAN_CPU_TRANSPARENT=1): CPU LOD/cull selection per transparent actor. The GPU path
+        // (ModelTransparentGpu) culls them with the actor's opaque parts.
+        foreach (var cached in TransparentOnGpu ? EmptyCachedActors : transparentActors)
         {
             var actor = cached.Actor;
             if (!actor.Visible || (actor.Flags & (RenderFlags.SkipInMainView | RenderFlags.SkipInForward)) != 0)
@@ -1613,7 +2721,7 @@ internal sealed unsafe class ModelPass : IDisposable
             }
 
             var world = actorWorlds[cached.LodStateIndex];
-            world.Translation -= (Vector3)camera.Position;
+            world.Translation -= (Vector3)(camera.Position - renderOrigin);
             var distance = world.Translation.Length();
             var localBounds = actor.LocalAabb ?? model.Bounds;
             var worldBounds = localBounds.Transform(world);
@@ -1646,22 +2754,43 @@ internal sealed unsafe class ModelPass : IDisposable
         }
 
         LastActorLoopMs = (profile.Elapsed - loopStart).TotalMilliseconds;
+        mark?.Invoke("prep-transparent-loop");
+        var uploadStart = profile.Elapsed;
         UploadPartData(frameSlot);
+        mark?.Invoke("prep-part-upload");
         LastPrepareMs = profile.Elapsed.TotalMilliseconds;
+        lastPrepareParts = (LastEnsureMs, statesMs, materialsMs, genericMs,
+            (profile.Elapsed - uploadStart).TotalMilliseconds);
 
         if (cachedActors.Count == 0 || cachedPartCount == 0 || partBuffers[frameSlot] == null ||
             rangeBuffers[frameSlot] == null || lodStateBuffers[frameSlot] == null)
             return;
 
+        UpdateCubeJobs();
         var actorCount = cachedActors.Count;
-        var allocation = context.Transient.Allocate<GpuSceneActor>(actorCount);
-        actorStates.AsSpan(0, actorCount).CopyTo(allocation.AsSpan<GpuSceneActor>(actorCount));
+        var actorArray = UploadActorStates(commands, actorCount);
+        mark?.Invoke("prep-actor-copy");
+        RecordInstanceCull(commands, camera, actorArray);
+        var visibility = PrepareVisibility(commands, (uint)actorCount);
+        if (visibility != 0)
+            RecordCubeCullPhase1(commands, camera, actorArray);
+        else
+            cubeCullThisFrame = false;
 
-        gpuDraws.Dispatch(commands, camera.CullingViewProjection, camera.Position,
+        gpuDraws.Dispatch(commands, camera.CullingViewProjection, camera.Position - renderOrigin,
             camera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f),
-            allocation.Address, (uint)actorCount, partBuffers[frameSlot].DeviceAddress,
+            actorArray, (uint)actorCount, partBuffers[frameSlot].DeviceAddress,
             rangeBuffers[frameSlot].DeviceAddress, lodStateBuffers[frameSlot].DeviceAddress, lodding,
-            context.Bindless.WrittenTextureSlotCount, shadowsEnabled ? shadowViewProjections : null);
+            context.Bindless.WrittenTextureSlotCount, shadowsEnabled ? shadowViewProjections : null,
+            staticCascadeMask, visibility, CubeIndicesAddress, CubeCountsAddress, TreeIndicesAddress,
+            TreeCountsAddress);
+        occlusionThisFrame = visibility != 0;
+        occlusionVisibilityValid = false; // set once phase 2 has written this frame's visibility
+        lastActorArray = actorArray;
+        lastActorCount = (uint)actorCount;
+        lastFrameSlot = frameSlot;
+        lastCullCamera = camera;
+        lastLodding = lodding;
         gpuSubmitted = true;
     }
 
@@ -1671,36 +2800,112 @@ internal sealed unsafe class ModelPass : IDisposable
          model.Contains("Models/Environment", StringComparison.OrdinalIgnoreCase) ||
          model.Contains("Tree", StringComparison.OrdinalIgnoreCase));
 
-    // Uploads the actor state once for a whole-cube capture. All six probe faces share it.
+    // Probe faces skip actors smaller than this many radians as seen from the probe (~4 texels of a 512 px face).
+    // VULKAN_PROBE_MIN_ANGULAR=<rad> overrides (0 = off).
+    private static readonly float probeMinAngular =
+        float.TryParse(Environment.GetEnvironmentVariable("VULKAN_PROBE_MIN_ANGULAR"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var minAngular) ? minAngular : 0.012f;
+    private static readonly bool probeEnvironment =
+        Environment.GetEnvironmentVariable("VULKAN_PROBE_ENVIRONMENT") == "1";
+
+    // ---- Persistent GPU actor array ----------------------------------------------------------------------------------
+    // The actor records live in one device-local buffer for all frames; each frame only the records that changed are
+    // copied in (ActorStateBuffer tracks them). Before, every record of every actor (~12 MB for a big ship) was copied
+    // into transient memory each frame, and the reflection probe built a second compacted copy for every face.
+    // VULKAN_FULL_ACTOR_UPLOAD=1 uploads everything every frame (A/B).
+    private static readonly bool debugActorDirty = Environment.GetEnvironmentVariable("VULKAN_DEBUG_ACTOR_DIRTY") == "1";
+    private long lastDirtyDebug;
+    private int instanceRescans;
+    private long buildTicks;
+    private int buildCalls;
+    private static readonly bool testNoTurrets = Environment.GetEnvironmentVariable("VULKAN_TEST_NO_TURRETS") == "1";
+    private readonly Dictionary<string, int> dirtyModelCounts = new();
+    private static readonly bool fullActorUpload = Environment.GetEnvironmentVariable("VULKAN_FULL_ACTOR_UPLOAD") == "1";
+    private GpuBuffer actorGpu;
+    private int actorGpuCapacity;
+    private uint actorGpuCount;
+    private readonly List<(int Start, int Count)> actorUploadRanges = [];
+    private VkBufferCopy[] actorUploadRegions = new VkBufferCopy[64];
+    public int LastActorUploadRecords { get; private set; }
+    public int LastActorUploadRegions { get; private set; }
+
+    private ulong UploadActorStates(VkCommandBuffer commands, int count)
+    {
+        var api = context.Device.Api;
+        var stride = (ulong)sizeof(GpuSceneActor);
+        if (actorGpu == null || actorGpuCapacity < count)
+        {
+            actorGpu?.Dispose(); // frames in flight may still read it: Dispose defers
+            actorGpuCapacity = Math.Max(count + count / 4, 4096);
+            actorGpu = GpuBuffer.Create(context, (ulong)actorGpuCapacity * stride,
+                VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst, hostVisible: false);
+            actorGpu.DebugName = "actor records";
+            actorStates.MarkAllDirty();
+        }
+
+        var covered = actorStates.TakeDirtyRanges(count, actorUploadRanges, fullActorUpload);
+        LastActorUploadRecords = covered;
+        LastActorUploadRegions = actorUploadRanges.Count;
+        actorGpuCount = (uint)count;
+        if (covered == 0)
+            return actorGpu.DeviceAddress;
+
+        var staging = context.Transient.Allocate(stride * (ulong)covered);
+        if (actorUploadRegions.Length < actorUploadRanges.Count)
+            actorUploadRegions = new VkBufferCopy[Math.Max(actorUploadRanges.Count, actorUploadRegions.Length * 2)];
+        var records = actorStates.Records(count);
+        var destination = (GpuSceneActor*)staging.Pointer;
+        var written = 0;
+        var ranges = CollectionsMarshal.AsSpan(actorUploadRanges);
+        for (var r = 0; r < ranges.Length; r++)
+        {
+            var (start, length) = ranges[r];
+            records.Slice(start, length).CopyTo(new Span<GpuSceneActor>(destination + written, length));
+            actorUploadRegions[r] = new VkBufferCopy
+            {
+                srcOffset = staging.Offset + (ulong)written * stride,
+                dstOffset = (ulong)start * stride,
+                size = (ulong)length * stride,
+            };
+            written += length;
+        }
+
+        // Earlier frames' compute passes read (and InstanceCull writes) the array: order the copy after them, and the
+        // passes of this frame after the copy.
+        var before = new VkMemoryBarrier2
+        {
+            srcStageMask = VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.Transfer,
+            srcAccessMask = VkAccessFlags2.ShaderRead | VkAccessFlags2.ShaderWrite | VkAccessFlags2.TransferWrite,
+            dstStageMask = VkPipelineStageFlags2.Transfer,
+            dstAccessMask = VkAccessFlags2.TransferWrite,
+        };
+        var beforeInfo = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &before };
+        api.vkCmdPipelineBarrier2(commands, &beforeInfo);
+        fixed (VkBufferCopy* regions = actorUploadRegions)
+            api.vkCmdCopyBuffer(commands, staging.Buffer, actorGpu.Handle, (uint)ranges.Length, regions);
+        var after = new VkMemoryBarrier2
+        {
+            srcStageMask = VkPipelineStageFlags2.Transfer,
+            srcAccessMask = VkAccessFlags2.TransferWrite,
+            dstStageMask = VkPipelineStageFlags2.ComputeShader,
+            dstAccessMask = VkAccessFlags2.ShaderRead | VkAccessFlags2.ShaderWrite,
+        };
+        var afterInfo = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &after };
+        api.vkCmdPipelineBarrier2(commands, &afterInfo);
+        return actorGpu.DeviceAddress;
+    }
+
+    // The probe-view actor list is the main array itself (same records, same indices): records flagged Environment are
+    // skipped by the cull shader (CullParams.SkipEnvironment). Valid after RecordPrepare of the same frame, which runs
+    // before every probe-bucket view (sky-occlusion map, spot-light shadows, reflection probe).
     public ulong PrepareProbeActorStates(int frameSlot, out uint actorCount)
     {
         actorCount = 0;
-        if (cachedActors.Count == 0 || cachedPartCount == 0 || partBuffers[frameSlot] == null ||
-            rangeBuffers[frameSlot] == null || lodStateBuffers[frameSlot] == null)
+        if (actorGpu == null || actorGpuCount == 0 || cachedActors.Count == 0 || cachedPartCount == 0 ||
+            partBuffers[frameSlot] == null || rangeBuffers[frameSlot] == null || lodStateBuffers[frameSlot] == null)
             return 0;
-
-        // Environment vegetation is numerous and some planet tree models are not safe to capture
-        // in a cube face during streaming; they contribute little to ship reflections. Skip them
-        // unless explicitly requested for diagnostics.
-        var includeEnvironment = Environment.GetEnvironmentVariable("VULKAN_PROBE_ENVIRONMENT") == "1";
-        var probeCount = 0;
-        for (var i = 0; i < cachedActors.Count; i++)
-        {
-            if (!includeEnvironment && IsEnvironmentModel(cachedActors[i].Actor.Model))
-                continue;
-            probeCount++;
-        }
-        actorCount = (uint)probeCount;
-        var allocation = context.Transient.Allocate<GpuSceneActor>(Math.Max(1, probeCount));
-        var destination = allocation.AsSpan<GpuSceneActor>(Math.Max(1, probeCount));
-        var write = 0;
-        for (var i = 0; i < cachedActors.Count; i++)
-        {
-            if (!includeEnvironment && IsEnvironmentModel(cachedActors[i].Actor.Model))
-                continue;
-            destination[write++] = actorStates[i];
-        }
-        return allocation.Address;
+        actorCount = actorGpuCount;
+        return actorGpu.DeviceAddress;
     }
 
     // Builds a small, independent cull list for a reflection-probe face. It deliberately skips
@@ -1711,11 +2916,15 @@ internal sealed unsafe class ModelPass : IDisposable
         if (actorCount == 0)
             return;
 
-        gpuDraws.DispatchProbe(commands, camera.CullingViewProjection, camera.Position,
+        gpuDraws.DispatchProbe(commands, camera.CullingViewProjection, camera.Position - renderOrigin,
             camera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f),
             actors, actorCount, partBuffers[frameSlot].DeviceAddress,
             rangeBuffers[frameSlot].DeviceAddress, lodStateBuffers[frameSlot].DeviceAddress, lodding,
-            skinnedOffset, context.Bindless.WrittenTextureSlotCount);
+            skinnedOffset, context.Bindless.WrittenTextureSlotCount,
+            // Stock probes use the Forward pass lodding (Environment.sbc: MinLod/LodShift 10 = coarsest LOD).
+            // VULKAN_PROBE_FULL_LOD=1 keeps the main view's LODs (A/B).
+            lodMode: probeFullLod || lodding == null ? 0u : 3u, passLodding: lodding?.Forward ?? default,
+            skipEnvironment: !probeEnvironment, probeMinAngular: probeMinAngular);
         gpuSubmitted = true;
     }
 
@@ -1755,19 +2964,26 @@ internal sealed unsafe class ModelPass : IDisposable
 
     // Culls the cached opaque actors (trees excluded, as for the probe) for the sky-occlusion map view
     // into the probe buckets. Must be recorded outside a rendering pass; the probe re-culls later.
+    private static readonly bool probeFullLod = Environment.GetEnvironmentVariable("VULKAN_PROBE_FULL_LOD") == "1";
+
     public bool DispatchSkyOcclusion(VkCommandBuffer commands, int frameSlot, CameraState camera,
-        MyNewLoddingSettings lodding)
+        MyNewLoddingSettings lodding) => DispatchDepthView(commands, frameSlot, camera, lodding, 2u);
+
+    // Probe-bucket cull for a depth-only view (sky-occlusion map: coarsest LODs = lodMode 2; spot-light shadows:
+    // the main view's LODs = 0). Drawn with DrawSkyOcclusion.
+    public bool DispatchDepthView(VkCommandBuffer commands, int frameSlot, CameraState camera,
+        MyNewLoddingSettings lodding, uint lodMode)
     {
         if (!gpuSubmitted)
             return false;
         var actors = PrepareProbeActorStates(frameSlot, out var actorCount);
         if (actorCount == 0)
             return false;
-        gpuDraws.DispatchProbe(commands, camera.CullingViewProjection, camera.Position,
+        gpuDraws.DispatchProbe(commands, camera.CullingViewProjection, camera.Position - renderOrigin,
             camera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f),
             actors, actorCount, partBuffers[frameSlot].DeviceAddress,
             rangeBuffers[frameSlot].DeviceAddress, lodStateBuffers[frameSlot].DeviceAddress, lodding,
-            Vector3.Zero, context.Bindless.WrittenTextureSlotCount);
+            Vector3.Zero, context.Bindless.WrittenTextureSlotCount, lodMode: lodMode, skipEnvironment: !probeEnvironment);
         return true;
     }
 
@@ -1804,125 +3020,184 @@ internal sealed unsafe class ModelPass : IDisposable
 
     // Records the sun depth map. Reuses the opaque pass draw data (same culled set, LOD0 caster
     // bucket), so it costs one extra vertex-only pass per cascade and no CPU-side draw loop.
-    public unsafe void RecordShadow(VkCommandBuffer commands, CameraState camera, Action<string> mark = null)
+    // extraCasters draws additional depth-only casters (voxel terrain) into a cascade's static content:
+    // (commands, cascade, camera-relative light view-projection).
+    public unsafe void RecordShadow(VkCommandBuffer commands, CameraState camera, Action<string> mark = null,
+        Action<VkCommandBuffer, int, Matrix> extraCasters = null)
     {
         if (!shadowsEnabled || !gpuSubmitted || !ShadowsReady)
             return;
 
-        var api = context.Device.Api;
-        var viewport = new VkViewport(0, 0, ShadowMap.Size, ShadowMap.Size, 0, 1);
-        var scissor = new VkRect2D(0, 0, ShadowMap.Size, ShadowMap.Size);
-
+        var caching = shadowCachingThisFrame && staticShadowMaps != null;
         for (var cascade = 0; cascade < shadowMaps.Length; cascade++)
         {
-            if (!shadowRenderThisFrame[cascade])
-            {
-                mark?.Invoke($"shadow{cascade}");
-                continue;
-            }
-            renderedShadowViewProjections[cascade] = shadowViewProjections[cascade];
-            renderedShadowCamera[cascade] = camera.Position;
-            renderedShadowExtents[cascade] = ShadowMap.Extents[cascade];
-            shadowHasContent[cascade] = true;
             var map = shadowMaps[cascade];
-            var image = map.Image;
-            var firstUse = map.Layout == VkImageLayout.Undefined;
-            var toAttachment = new VkImageMemoryBarrier2
+            if (caching)
             {
-                srcStageMask = firstUse ? VkPipelineStageFlags2.None : VkPipelineStageFlags2.FragmentShader,
-                srcAccessMask = firstUse ? VkAccessFlags2.None : VkAccessFlags2.ShaderSampledRead,
-                dstStageMask = VkPipelineStageFlags2.EarlyFragmentTests,
-                dstAccessMask = VkAccessFlags2.DepthStencilAttachmentWrite,
-                oldLayout = map.Layout,
-                newLayout = VkImageLayout.DepthAttachmentOptimal,
-                image = image.Handle,
-                subresourceRange = image.FullRange,
-                srcQueueFamilyIndex = uint.MaxValue,
-                dstQueueFamilyIndex = uint.MaxValue,
-            };
-            var toAttachmentInfo = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &toAttachment };
-            api.vkCmdPipelineBarrier2(commands, &toAttachmentInfo);
-
-            var depthAttachment = new VkRenderingAttachmentInfo
-            {
-                imageView = image.View,
-                imageLayout = VkImageLayout.DepthAttachmentOptimal,
-                loadOp = VkAttachmentLoadOp.Clear,
-                storeOp = VkAttachmentStoreOp.Store,
-                clearValue = new VkClearValue { depthStencil = new VkClearDepthStencilValue(0f, 0) },
-            };
-            var renderingInfo = new VkRenderingInfo
-            {
-                renderArea = new VkRect2D(0, 0, ShadowMap.Size, ShadowMap.Size),
-                layerCount = 1,
-                colorAttachmentCount = 0,
-                pDepthAttachment = &depthAttachment,
-            };
-            api.vkCmdBeginRendering(commands, &renderingInfo);
-            api.vkCmdSetViewport(commands, 0, 1, &viewport);
-            api.vkCmdSetScissor(commands, 0, 1, &scissor);
-
-            var vp = Matrix.Transpose(shadowViewProjections[cascade]);
-            var cascadeLists = gpuDraws.CascadeListsEnabled;
-            for (var bucket = 2; bucket < 4; bucket++)
-            {
-                var kind = bucket - 2; // 0: back-face culled casters, 1: no culling
-                api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics,
-                    bucket == 2 ? shadowPipeline : shadowPipelineNoCull);
-                context.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
-                var push = new ModelPushConstants
+                // Static layer: unmoving models (list kinds 0/1) and voxels, only when it is stale.
+                var staticMap = staticShadowMaps[cascade];
+                if (staticShadowRender[cascade])
                 {
-                    World0 = new Vector4(vp.M11, vp.M12, vp.M13, vp.M14),
-                    World1 = new Vector4(vp.M21, vp.M22, vp.M23, vp.M24),
-                    World2 = new Vector4(vp.M31, vp.M32, vp.M33, vp.M34),
-                    World3 = new Vector4(vp.M41, vp.M42, vp.M43, vp.M44),
-                    // x = 1: the draw-data slot comes from firstInstance (per-cascade lists)
-                    ColorMaskHsv = new Vector4(cascadeLists ? 1f : 0f, 0f, 0f, 0f),
-                    Frame = currentFrameConstants,
-                    DrawData = gpuDraws.DrawDataAddress(bucket),
-                    InstanceStart = (uint)cascade, // cascade index for the caster mask in shadowMain
-                };
-                api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
-                    0, (uint)sizeof(ModelPushConstants), &push);
-                api.vkCmdBindIndexBuffer(commands, models.IndexPool.Buffer.Handle, 0, VkIndexType.Uint32);
-                if (cascadeLists)
-                {
-                    // Only this cascade's casters are launched.
-                    api.vkCmdDrawIndexedIndirectCount(commands, gpuDraws.CascadeListBuffer,
-                        gpuDraws.CascadeListCommandOffset(kind, cascade), gpuDraws.CascadeListBuffer,
-                        GpuSceneDraws.CascadeListCountOffset(kind, cascade), gpuDraws.MaxParts,
-                        (uint)GpuSceneDraws.CommandStride);
+                    BeginShadowLayer(commands, staticMap, clear: true);
+                    DrawShadowCasters(commands, cascade, 0, 1);
+                    extraCasters?.Invoke(commands, cascade, shadowViewProjections[cascade]);
+                    context.Device.Api.vkCmdEndRendering(commands);
                 }
-                else
-                {
-                    api.vkCmdDrawIndexedIndirectCount(commands, gpuDraws.BucketBuffer(bucket),
-                        (ulong)GpuSceneDraws.CommandOffset, gpuDraws.BucketBuffer(bucket), 0,
-                        gpuDraws.MaxParts, (uint)GpuSceneDraws.CommandStride);
-                }
+                // Every frame: static layer -> sampled map, then the dynamic casters (kinds 2/3) on top.
+                CopyShadowLayer(commands, staticMap, map);
+                BeginShadowLayer(commands, map, clear: false);
+                DrawShadowCasters(commands, cascade, 2, 3);
+                context.Device.Api.vkCmdEndRendering(commands);
+            }
+            else
+            {
+                BeginShadowLayer(commands, map, clear: true);
+                DrawShadowCasters(commands, cascade, 0, 1);
+                extraCasters?.Invoke(commands, cascade, shadowViewProjections[cascade]);
+                context.Device.Api.vkCmdEndRendering(commands);
             }
 
-            api.vkCmdEndRendering(commands);
-
-            var toSampled = new VkImageMemoryBarrier2
-            {
-                srcStageMask = VkPipelineStageFlags2.LateFragmentTests,
-                srcAccessMask = VkAccessFlags2.DepthStencilAttachmentWrite,
-                dstStageMask = VkPipelineStageFlags2.FragmentShader,
-                dstAccessMask = VkAccessFlags2.ShaderSampledRead,
-                oldLayout = VkImageLayout.DepthAttachmentOptimal,
-                newLayout = VkImageLayout.ShaderReadOnlyOptimal,
-                image = image.Handle,
-                subresourceRange = image.FullRange,
-                srcQueueFamilyIndex = uint.MaxValue,
-                dstQueueFamilyIndex = uint.MaxValue,
-            };
-            var toSampledInfo = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &toSampled };
-            api.vkCmdPipelineBarrier2(commands, &toSampledInfo);
-            map.Layout = VkImageLayout.ShaderReadOnlyOptimal;
+            TransitionShadow(commands, map, VkImageLayout.ShaderReadOnlyOptimal,
+                VkPipelineStageFlags2.LateFragmentTests, VkAccessFlags2.DepthStencilAttachmentWrite,
+                VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead);
             mark?.Invoke($"shadow{cascade}");
         }
 
         ShadowPassRecorded = true;
+        if (shadowStats)
+        {
+            shadowStatFrames++;
+            shadowStatRenders += StaticShadowRenders;
+            if (Environment.TickCount64 - shadowStatTime > 5000)
+            {
+                RenderLog.Info($"Shadow cache: {shadowStatRenders} static cascade renders in {shadowStatFrames} frames " +
+                               $"(caching {(caching ? "on" : "off")}, {dynamicCached.Count} dynamic records; invalidations by line: " +
+                               string.Join(", ", invalidationLines.Select(p => $"{p.Key}:{p.Value}")) + ")");
+                invalidationLines.Clear();
+                shadowStatTime = Environment.TickCount64;
+                shadowStatFrames = shadowStatRenders = 0;
+            }
+        }
+    }
+
+    private static readonly bool shadowStats = Environment.GetEnvironmentVariable("VULKAN_SHADOW_STATS") == "1";
+    private long shadowStatTime;
+    private int shadowStatFrames;
+    private int shadowStatRenders;
+
+    private unsafe void TransitionShadow(VkCommandBuffer commands, ShadowMap map, VkImageLayout layout,
+        VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage,
+        VkAccessFlags2 dstAccess)
+    {
+        var firstUse = map.Layout == VkImageLayout.Undefined;
+        var barrier = new VkImageMemoryBarrier2
+        {
+            srcStageMask = firstUse ? VkPipelineStageFlags2.None : srcStage,
+            srcAccessMask = firstUse ? VkAccessFlags2.None : srcAccess,
+            dstStageMask = dstStage,
+            dstAccessMask = dstAccess,
+            oldLayout = map.Layout,
+            newLayout = layout,
+            image = map.Image.Handle,
+            subresourceRange = map.Image.FullRange,
+            srcQueueFamilyIndex = uint.MaxValue,
+            dstQueueFamilyIndex = uint.MaxValue,
+        };
+        var dependency = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &barrier };
+        context.Device.Api.vkCmdPipelineBarrier2(commands, &dependency);
+        map.Layout = layout;
+    }
+
+    // Any previous use (sampling, copy) -> depth attachment, then begins rendering into it.
+    private unsafe void BeginShadowLayer(VkCommandBuffer commands, ShadowMap map, bool clear)
+    {
+        TransitionShadow(commands, map, VkImageLayout.DepthAttachmentOptimal,
+            VkPipelineStageFlags2.FragmentShader | VkPipelineStageFlags2.Transfer,
+            VkAccessFlags2.ShaderSampledRead | VkAccessFlags2.TransferRead | VkAccessFlags2.TransferWrite,
+            VkPipelineStageFlags2.EarlyFragmentTests | VkPipelineStageFlags2.LateFragmentTests,
+            VkAccessFlags2.DepthStencilAttachmentWrite | VkAccessFlags2.DepthStencilAttachmentRead);
+        var depthAttachment = new VkRenderingAttachmentInfo
+        {
+            imageView = map.Image.View,
+            imageLayout = VkImageLayout.DepthAttachmentOptimal,
+            loadOp = clear ? VkAttachmentLoadOp.Clear : VkAttachmentLoadOp.Load,
+            storeOp = VkAttachmentStoreOp.Store,
+            clearValue = new VkClearValue { depthStencil = new VkClearDepthStencilValue(0f, 0) },
+        };
+        var renderingInfo = new VkRenderingInfo
+        {
+            renderArea = new VkRect2D(0, 0, ShadowMap.Size, ShadowMap.Size),
+            layerCount = 1,
+            pDepthAttachment = &depthAttachment,
+        };
+        var api = context.Device.Api;
+        api.vkCmdBeginRendering(commands, &renderingInfo);
+        var viewport = new VkViewport(0, 0, ShadowMap.Size, ShadowMap.Size, 0, 1);
+        var scissor = new VkRect2D(0, 0, ShadowMap.Size, ShadowMap.Size);
+        api.vkCmdSetViewport(commands, 0, 1, &viewport);
+        api.vkCmdSetScissor(commands, 0, 1, &scissor);
+    }
+
+    private unsafe void CopyShadowLayer(VkCommandBuffer commands, ShadowMap source, ShadowMap destination)
+    {
+        TransitionShadow(commands, source, VkImageLayout.TransferSrcOptimal,
+            VkPipelineStageFlags2.LateFragmentTests, VkAccessFlags2.DepthStencilAttachmentWrite,
+            VkPipelineStageFlags2.Transfer, VkAccessFlags2.TransferRead);
+        TransitionShadow(commands, destination, VkImageLayout.TransferDstOptimal,
+            VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead,
+            VkPipelineStageFlags2.Transfer, VkAccessFlags2.TransferWrite);
+        var region = new VkImageCopy
+        {
+            srcSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Depth, 0, 0, 1),
+            dstSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Depth, 0, 0, 1),
+            extent = new VkExtent3D(ShadowMap.Size, ShadowMap.Size, 1),
+        };
+        context.Device.Api.vkCmdCopyImage(commands, source.Image.Handle, VkImageLayout.TransferSrcOptimal,
+            destination.Image.Handle, VkImageLayout.TransferDstOptimal, 1, &region);
+    }
+
+    // Model casters of one cascade: list kinds firstKind..lastKind (0/1 static culled/no-cull, 2/3 dynamic) when
+    // per-cascade lists exist, otherwise the shadow buckets with the cascade mask.
+    private unsafe void DrawShadowCasters(VkCommandBuffer commands, int cascade, int firstKind, int lastKind)
+    {
+        var api = context.Device.Api;
+        var vp = Matrix.Transpose(shadowViewProjections[cascade]);
+        var cascadeLists = gpuDraws.CascadeListsEnabled;
+        for (var kind = firstKind; kind <= lastKind; kind++)
+        {
+            var noCull = (kind & 1) != 0;
+            api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics, noCull ? shadowPipelineNoCull : shadowPipeline);
+            context.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
+            var bucket = noCull ? 3 : 2;
+            var push = new ModelPushConstants
+            {
+                World0 = new Vector4(vp.M11, vp.M12, vp.M13, vp.M14),
+                World1 = new Vector4(vp.M21, vp.M22, vp.M23, vp.M24),
+                World2 = new Vector4(vp.M31, vp.M32, vp.M33, vp.M34),
+                World3 = new Vector4(vp.M41, vp.M42, vp.M43, vp.M44),
+                // x = 1: the draw-data slot comes from firstInstance (per-cascade lists)
+                ColorMaskHsv = new Vector4(cascadeLists ? 1f : 0f, 0f, 0f, 0f),
+                Frame = currentFrameConstants,
+                DrawData = gpuDraws.DrawDataAddress(bucket),
+                InstanceStart = (uint)cascade, // cascade index for the caster mask in shadowMain
+            };
+            api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
+                0, (uint)sizeof(ModelPushConstants), &push);
+            api.vkCmdBindIndexBuffer(commands, models.IndexPool.Buffer.Handle, 0, VkIndexType.Uint32);
+            if (cascadeLists)
+            {
+                api.vkCmdDrawIndexedIndirectCount(commands, gpuDraws.CascadeListBuffer,
+                    gpuDraws.CascadeListCommandOffset(kind, cascade), gpuDraws.CascadeListBuffer,
+                    GpuSceneDraws.CascadeListCountOffset(kind, cascade), gpuDraws.MaxParts,
+                    (uint)GpuSceneDraws.CommandStride);
+            }
+            else if (kind < 2)
+            {
+                api.vkCmdDrawIndexedIndirectCount(commands, gpuDraws.BucketBuffer(bucket),
+                    (ulong)GpuSceneDraws.CommandOffset, gpuDraws.BucketBuffer(bucket), 0,
+                    gpuDraws.MaxParts, (uint)GpuSceneDraws.CommandStride);
+            }
+        }
     }
 
     // Skinned actors are normally in directActors, but a character can receive its skeleton after
@@ -2056,7 +3331,8 @@ internal sealed unsafe class ModelPass : IDisposable
             if (publishVisibility && actor.VisibilityUpdates)
                 MyRenderProxy.VisibleObjectsWrite.Add(actor.Id);
 
-            var actorPipeline = (actor.Flags & RenderFlags.NoBackFaceCulling) != 0 ? pipelineNoCull : pipeline;
+            var actorPipeline = (actor.Flags & RenderFlags.NoBackFaceCulling) != 0 || (!NoTwoSidedMask && model.HasTwoSidedMaskedPart)
+                ? pipelineNoCull : pipeline;
             if (actorPipeline != boundPipeline)
             {
                 api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics, actorPipeline);
@@ -2069,7 +3345,7 @@ internal sealed unsafe class ModelPass : IDisposable
             for (var instance = 0; instance < staticCount; instance++)
             {
                 var matrix = staticCount == 1 ? world : BuildStaticWorld(actor, camera.Position, instance);
-                var colorMask = new Vector4(actor.ColorMaskHsv, 0);
+                var colorMask = new Vector4(actor.ColorMaskHsv, actor.Dithering);
 
                 foreach (var part in lodModel.Parts)
                 {
@@ -2228,7 +3504,7 @@ internal sealed unsafe class ModelPass : IDisposable
             if (lodModel.Vertices is not { DeviceAddress: not 0 } ||
                 lodModel.Indices is not { DeviceAddress: not 0 })
                 continue;
-            var actorPipeline = (actor.Flags & RenderFlags.NoBackFaceCulling) != 0
+            var actorPipeline = (actor.Flags & RenderFlags.NoBackFaceCulling) != 0 || (!NoTwoSidedMask && model.HasTwoSidedMaskedPart)
                 ? probePipelineNoCull
                 : probePipeline;
             if (actorPipeline != boundPipeline)
@@ -2243,7 +3519,7 @@ internal sealed unsafe class ModelPass : IDisposable
             for (var instance = 0; instance < staticCount; instance++)
             {
                 var matrix = staticCount == 1 ? world : BuildStaticWorld(actor, camera.Position, instance);
-                var colorMask = new Vector4(actor.ColorMaskHsv, 0);
+                var colorMask = new Vector4(actor.ColorMaskHsv, actor.Dithering);
 
                 foreach (var part in lodModel.Parts)
                 {
@@ -2302,8 +3578,22 @@ internal sealed unsafe class ModelPass : IDisposable
 
     // Transparent pass into the OIT accumulation/reveal targets. Order-independent, so the CPU no
     // longer sorts; the composite pass resolves it over the opaque color.
+    private static readonly bool debugTransparent = Environment.GetEnvironmentVariable("VULKAN_DEBUG_TRANSPARENT") == "1";
+    private long debugTransparentLog;
+
     public int RecordTransparent(VkCommandBuffer commands, SceneTargets targets, ulong frameConstants)
     {
+        if (TransparentOnGpu)
+        {
+            var viewportGpu = new VkViewport(0, 0, targets.Extent.width, targets.Extent.height, 0, 1);
+            var scissorGpu = new VkRect2D(0, 0, targets.Extent.width, targets.Extent.height);
+            context.Device.Api.vkCmdSetViewport(commands, 0, 1, &viewportGpu);
+            context.Device.Api.vkCmdSetScissor(commands, 0, 1, &scissorGpu);
+            RecordTransparentGpu(commands, frameConstants);
+            LastTransparentMs = 0;
+            return 0;
+        }
+
         if (transparentDraws.Count == 0)
         {
             LastTransparentMs = 0;
@@ -2343,11 +3633,11 @@ internal sealed unsafe class ModelPass : IDisposable
             if (SceneActors.TryGetTextureChange(draw.Actor, draw.Part.MaterialName, out var textureChange))
             {
                 if (!string.IsNullOrEmpty(textureChange.ColorMetalFileName))
-                    colorTexture = textures.Get(NormalizeAssetPath(textureChange.ColorMetalFileName),
-                        waitTillLoaded: false, TextureCache.TextureKind.ColorMetal);
+                    colorTexture = GetChangedTexture(textureChange.ColorMetalFileName,
+                        TextureCache.TextureKind.ColorMetal);
                 if (!string.IsNullOrEmpty(textureChange.NormalGlossFileName))
-                    glossTexture = textures.Get(NormalizeAssetPath(textureChange.NormalGlossFileName),
-                        waitTillLoaded: false, TextureCache.TextureKind.NormalGloss);
+                    glossTexture = GetChangedTexture(textureChange.NormalGlossFileName,
+                        TextureCache.TextureKind.NormalGloss);
             }
 
             var materialData = new DrawTransparentMaterial
@@ -2387,6 +3677,13 @@ internal sealed unsafe class ModelPass : IDisposable
             draws++;
         }
 
+        // VULKAN_DEBUG_TRANSPARENT=1: transparent path counts every 5 s.
+        if (debugTransparent && Environment.TickCount64 - debugTransparentLog > 5000)
+        {
+            debugTransparentLog = Environment.TickCount64;
+            RenderLog.Info($"Transparent: {transparentActors.Count} actors, {transparentDraws.Count} draws listed, " +
+                           $"{draws} recorded");
+        }
         transparentDraws.Clear();
         LastTransparentMs = profile.Elapsed.TotalMilliseconds;
         return draws;
@@ -2419,23 +3716,42 @@ internal sealed unsafe class ModelPass : IDisposable
         return lod;
     }
 
-    private static Matrix BuildAbsoluteWorld(MatrixD worldD, float scale)
-    {
-        var world = (Matrix)worldD;
-        if (scale != 1f)
-        {
-            world.M11 *= scale;
-            world.M12 *= scale;
-            world.M13 *= scale;
-            world.M21 *= scale;
-            world.M22 *= scale;
-            world.M23 *= scale;
-            world.M31 *= scale;
-            world.M32 *= scale;
-            world.M33 *= scale;
-        }
+    // Render origin: GPU actor records store translations relative to this double-precision point near the camera;
+    // every camera position handed to the GPU culling / record consumers is made relative to it as well. It moves
+    // (and every record is rebuilt once) when the camera is more than RebaseDistance away: 8 km keeps float steps
+    // under 0.5 mm. VULKAN_ABSOLUTE_RECORDS=1 keeps the origin at zero (old behaviour, for comparison).
+    private const double RebaseDistance = 8000.0;
+    private static readonly bool absoluteRecords = Environment.GetEnvironmentVariable("VULKAN_ABSOLUTE_RECORDS") == "1";
+    private Vector3D renderOrigin;
+    private bool renderOriginSet;
+    private bool rebasingOrigin;
 
-        return world;
+    public Vector3D RenderOrigin => renderOrigin;
+
+    private void UpdateRenderOrigin(SceneActors actors, Vector3D cameraPosition)
+    {
+        if (absoluteRecords)
+            return;
+        if (renderOriginSet && Vector3D.DistanceSquared(cameraPosition, renderOrigin) <= RebaseDistance * RebaseDistance)
+            return;
+        var start = Stopwatch.GetTimestamp();
+        renderOrigin = cameraPosition;
+        renderOriginSet = true;
+        rebasingOrigin = true;
+        try
+        {
+            for (var i = 0; i < cachedActors.Count; i++)
+            {
+                if (!cachedActors[i].Dead)
+                    BuildActorState(actors, cachedActors[i], i);
+            }
+        }
+        finally
+        {
+            rebasingOrigin = false;
+        }
+        RenderLog.Info($"Render origin moved to {renderOrigin}: {cachedActors.Count} records rebuilt in " +
+                       $"{(Stopwatch.GetTimestamp() - start) * 1000.0 / Stopwatch.Frequency:F1} ms");
     }
 
     private static Matrix BuildWorld(MatrixD worldD, float scale, Vector3D cameraPosition)
@@ -2477,26 +3793,68 @@ internal sealed unsafe class ModelPass : IDisposable
         extensions = part.Extensions;
         alphamask = part.Alphamask;
 
+        // Voxel debris (ore/stone floating objects): the voxel material's near texture set, side (XZnY) maps for
+        // colour/normal/extensions and the top (Y) colour map in the alphamask slot (Scene/Model.slang).
+        if (actor.VoxelDebrisMaterial >= 0)
+        {
+            var materials = VoxelMaterials?.Invoke();
+            if (materials != null && actor.VoxelDebrisMaterial < materials.Length &&
+                materials[actor.VoxelDebrisMaterial].TextureSets is { Length: > 0 } sets)
+            {
+                var set = sets[0];
+                // Stock near texture scale (Voxel.slang sampleMaterial: DistanceAndScale.x x TilingMultiplier 2).
+                var tiling = materials[actor.VoxelDebrisMaterial].StandardTilingSetup;
+                if (tiling.DistanceAndScale.X <= 0f)
+                    tiling = materials[actor.VoxelDebrisMaterial].SimpleTilingSetup;
+                actor.VoxelDebrisScale = tiling.DistanceAndScale.X > 0f ? tiling.DistanceAndScale.X * 2f : 4f;
+                colorMetal = DebrisTexture(set.ColorMetalXZnY, TextureCache.TextureKind.ColorMetal);
+                normalGloss = DebrisTexture(set.NormalGlossXZnY, TextureCache.TextureKind.NormalGloss);
+                extensions = DebrisTexture(set.ExtXZnY, TextureCache.TextureKind.Extensions);
+                alphamask = DebrisTexture(set.ColorMetalY, TextureCache.TextureKind.ColorMetal) ?? colorMetal;
+            }
+            return;
+        }
+
         if (!SceneActors.TryGetTextureChange(actor, part.MaterialName, out var change))
             return;
 
-
         if (!string.IsNullOrEmpty(change.ColorMetalFileName))
-            colorMetal = textures.Get(NormalizeAssetPath(change.ColorMetalFileName), waitTillLoaded: false,
-                TextureCache.TextureKind.ColorMetal);
+            colorMetal = GetChangedTexture(change.ColorMetalFileName, TextureCache.TextureKind.ColorMetal);
         if (!string.IsNullOrEmpty(change.NormalGlossFileName))
-            normalGloss = textures.Get(NormalizeAssetPath(change.NormalGlossFileName), waitTillLoaded: false,
-                TextureCache.TextureKind.NormalGloss);
+            normalGloss = GetChangedTexture(change.NormalGlossFileName, TextureCache.TextureKind.NormalGloss);
         if (!string.IsNullOrEmpty(change.ExtensionsFileName))
-            extensions = textures.Get(NormalizeAssetPath(change.ExtensionsFileName), waitTillLoaded: false,
-                TextureCache.TextureKind.Extensions);
+            extensions = GetChangedTexture(change.ExtensionsFileName, TextureCache.TextureKind.Extensions);
         if (!string.IsNullOrEmpty(change.AlphamaskFileName))
-            alphamask = textures.Get(NormalizeAssetPath(change.AlphamaskFileName), waitTillLoaded: false,
-                TextureCache.TextureKind.Alphamask);
+            alphamask = GetChangedTexture(change.AlphamaskFileName, TextureCache.TextureKind.Alphamask);
+    }
+
+    // ChangeMaterialTexture (skins, LCDs) resolves the same few file names for thousands of parts; the
+    // TextureCache lookup normalizes the path and builds a key string every time (measured: ~0.7 s of a
+    // 10.9k-actor part-cache rebuild). File-backed entries are memoized by raw name; generated targets and
+    // misses are not cached (a generated name can be created later), and unloaded entries are re-resolved.
+    private readonly Dictionary<(string Name, TextureCache.TextureKind Kind), TextureCache.Entry> changedTextures = new();
+
+    private TextureCache.Entry GetChangedTexture(string fileName, TextureCache.TextureKind kind)
+    {
+        if (changedTextures.TryGetValue((fileName, kind), out var cachedEntry) && !cachedEntry.Unloaded)
+            return cachedEntry;
+
+        var entry = textures.Get(NormalizeAssetPath(fileName), waitTillLoaded: false, kind);
+        if (entry is { IsGenerated: false })
+            changedTextures[(fileName, kind)] = entry;
+        else
+            changedTextures.Remove((fileName, kind));
+        return entry;
     }
 
     private static string NormalizeAssetPath(string path) =>
         path.Replace('\\', Path.DirectorySeparatorChar).Replace('/', Path.DirectorySeparatorChar);
+
+    // The game's voxel materials (VoxelPass.Materials), for voxel-debris actors.
+    public Func<VRage.MyRenderVoxelMaterialData[]> VoxelMaterials { get; set; }
+
+    private TextureCache.Entry DebrisTexture(string path, TextureCache.TextureKind kind) =>
+        string.IsNullOrWhiteSpace(path) ? null : GetChangedTexture(path, kind);
 
     private static DrawMaterial BuildMaterial(SceneActor actor, ModelPart part, GpuLod lod, bool instanced,
         TextureCache.Entry colorMetal, TextureCache.Entry normalGloss,
@@ -2523,6 +3881,22 @@ internal sealed unsafe class ModelPass : IDisposable
         // and rely on their emissive add map, which is what keeps the display readable in shadow.
         if (colorMetal is { IsGenerated: true })
             flags |= DrawMaterial.Screen;
+        if (actor.VoxelDebrisMaterial >= 0)
+        {
+            // Triplanar voxel material: no model tangents, no alpha test; the emissive slot carries the tiling.
+            flags = (flags & ~(DrawMaterial.HasTangent | DrawMaterial.AlphaMasked | DrawMaterial.HasAlphamask)) |
+                    DrawMaterial.VoxelDebris;
+            return new DrawMaterial
+            {
+                ColorMulEmissive = new Vector4(Vector3.One, actor.VoxelDebrisScale),
+                ColorMetal = TextureCache.SlotOf(colorMetal),
+                NormalGloss = TextureCache.SlotOf(normalGloss),
+                Extensions = TextureCache.SlotOf(extensions),
+                Alphamask = TextureCache.SlotOf(alphamask),
+                Flags = flags,
+                DepthBias = actor.DepthBias,
+            };
+        }
 
         var colorMul = actor.ColorMul;
         var emissivity = actor.Emissivity;
@@ -2546,6 +3920,14 @@ internal sealed unsafe class ModelPass : IDisposable
             DepthBias = actor.DepthBias,
         };
     }
+
+    // VULKAN_DEBUG_MODEL=<substring>: logs every part (material, technique, drawn) of matching models once.
+    private static readonly string debugModelFilter =
+        Environment.GetEnvironmentVariable("VULKAN_DEBUG_MODEL") is { Length: > 0 } filter ? filter : null;
+    private static readonly HashSet<string> debugModelLogged = new();
+
+    // VULKAN_NO_TWO_SIDED_MASK=1: the old behaviour (ALPHA_MASKED parts culled unless the actor has NoBackFaceCulling).
+    private static readonly bool NoTwoSidedMask = Environment.GetEnvironmentVariable("VULKAN_NO_TWO_SIDED_MASK") == "1";
 
     private static bool IsOpaque(MyMeshDrawTechnique technique) =>
         technique is MyMeshDrawTechnique.MESH
@@ -2571,10 +3953,28 @@ internal sealed unsafe class ModelPass : IDisposable
             foreach (var map in shadowMaps)
                 map.Dispose();
         }
+        if (staticShadowMaps != null)
+        {
+            foreach (var map in staticShadowMaps)
+                map.Dispose();
+        }
         if (shadowPipeline != VkPipeline.Null)
             context.Release(() => context.Device.Api.vkDestroyPipeline(shadowPipeline, null));
         if (shadowPipelineNoCull != VkPipeline.Null)
             context.Release(() => context.Device.Api.vkDestroyPipeline(shadowPipelineNoCull, null));
+        visibilityBuffer?.Dispose();
+        foreach (var readback in visibilityReadback)
+            readback?.Dispose();
+        hizBuffer?.Dispose();
+        DisposeCubeCull();
+        DisposeTransparentGpu();
+        DisposeTreeCull();
+        var hizHandle = hizPipeline;
+        if (hizHandle != VkPipeline.Null)
+            context.Release(() => context.Device.Api.vkDestroyPipeline(hizHandle, null));
+        var instanceCullHandle = instanceCullPipeline;
+        if (instanceCullHandle != VkPipeline.Null)
+            context.Release(() => context.Device.Api.vkDestroyPipeline(instanceCullHandle, null));
         var skyOcclusionHandle = skyOcclusionPipeline;
         context.Release(() => context.Device.Api.vkDestroyPipeline(skyOcclusionHandle, null));
         var cullHandle = pipeline;
@@ -2583,6 +3983,8 @@ internal sealed unsafe class ModelPass : IDisposable
         var probeNoCullHandle = probePipelineNoCull;
         var transparentCull = pipelineTransparent;
         var transparentNoCull = pipelineTransparentNoCull;
+        var glassDepth = pipelineGlassDepth;
+        var glassDepthNoCull = pipelineGlassDepthNoCull;
         var skinning = skinningPipeline;
         var palette = palettePipeline;
         context.Release(() =>
@@ -2593,6 +3995,8 @@ internal sealed unsafe class ModelPass : IDisposable
             api.vkDestroyPipeline(probeNoCullHandle, null);
             api.vkDestroyPipeline(transparentCull, null);
             api.vkDestroyPipeline(transparentNoCull, null);
+            api.vkDestroyPipeline(glassDepth, null);
+            api.vkDestroyPipeline(glassDepthNoCull, null);
             api.vkDestroyPipeline(skinning, null);
             api.vkDestroyPipeline(palette, null);
         });

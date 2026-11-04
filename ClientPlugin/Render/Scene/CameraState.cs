@@ -84,7 +84,7 @@ internal struct FrameConstants
     public uint ShadowMap;      // cascade 0 bindless slot
     public uint ShadowSize;
     public uint ShadowEnabled;
-    public uint ShadowPad;
+    public uint RtShadowQuality; // 0 off, 1 low (beyond the cascades), 2 medium, 3 high (soft)
     public Vector4 ShadowParams; // x: strength, y: depth bias, z: PCF texel scale, w: softness
 
     // Cascades 1-3, plus the split/extent table. Cascade 0 uses the fields above.
@@ -105,7 +105,7 @@ internal struct FrameConstants
     public uint ShadowMap1;
     public uint ShadowMap2;
     public uint ShadowMap3;
-    public uint ShadowPad1;
+    public uint RtShadowMask; // previous frame's ray-traced sun mask slot (Scene/RtShadowMask.slang), 0 = none
 
     // Bindless slots used by screen-space reflections.
     public uint SceneColor;
@@ -138,6 +138,56 @@ internal struct FrameConstants
 
     // rgb: linear SunSpecularColorRaw (stock directionalLightSpecularColor).
     public Vector4 SunSpecularColor;
+
+    // Long-range voxel terrain shadow map (TerrainShadowMap): camera-relative light view-projection rows
+    // (transposed), bindless slot (0 = none), world size of a texel and the depth bias in depth units.
+    public Vector4 TerrainShadow0;
+    public Vector4 TerrainShadow1;
+    public Vector4 TerrainShadow2;
+    public Vector4 TerrainShadow3;
+    public uint TerrainShadowMap;
+    public float TerrainShadowTexel;
+    public float TerrainShadowBias;
+    public float TerrainShadowPad;
+
+    // TAA: xy = this frame's projection jitter in NDC (already applied to ViewProjection), zw unused.
+    public Vector4 Jitter;
+    // Previous frame's unjittered view-projection, relative to the previous camera (transposed rows), and the
+    // camera movement since then (xyz = current - previous camera position).
+    public Vector4 PrevViewProjection0;
+    public Vector4 PrevViewProjection1;
+    public Vector4 PrevViewProjection2;
+    public Vector4 PrevViewProjection3;
+    public Vector4 CameraDelta;
+    // Absolute camera position modulo 4096 m (xyz): stable world-space patterns (lattices dividing 4096 m tile
+    // seamlessly) without double precision on the GPU.
+    public Vector4 CameraWrapped;
+    // x: SkyboxBrightness (stock background multiplier, 1 by default; EnvSkyboxBrightness in SkyboxParams is the
+    // environment-lighting one), yzw unused.
+    public Vector4 BackgroundParams;
+    // Clustered lights (see Environment.slang): grid size, depth slicing, camera forward, cluster mask buffer.
+    public Vector4 ClusterGrid;
+    public Vector4 ClusterDepth;
+    public Vector4 CameraForward;
+    public ulong LightClusters;
+    public ulong Tlas; // Phase 6: this frame's TLAS device address (camera-relative instances), 0 = none
+    // Nearest planet: camera-relative centre (xyz) and radius (w; 0 = none). The planet occludes the sun where it is
+    // below the local horizon (Common/Lighting.slang planetSunOcclusion).
+    public Vector4 PlanetCenter;
+    // Ray-traced light shadow bits (see Common/Environment.slang): RtLight0/1 = 64-bit read mask (lights whose previous-frame
+    // bit is valid), RtLightTrace0/1 = 64-bit mask of the lights the mask pass traces this frame; RtLight2/3 and
+    // RtLightTrace2/3 are unused padding.
+    public uint RtLight0, RtLight1, RtLight2, RtLight3;
+    public uint RtLightTrace0, RtLightTrace1, RtLightTrace2, RtLightTrace3;
+    public ulong RtGeometry; // AccelerationStructures.GeometryInfoAddress (RT alpha test)
+    public uint RtLightMask;
+    public uint RtReflections; // this frame's ray-traced reflection texture slot (Scene/RtReflections.slang), 0 = none
+    public ulong RtInstanceColors; // AccelerationStructures.InstanceColorsAddress (paint of each TLAS instance)
+    public ulong RtVoxelMaterials; // VoxelPass material buffer (terrain colours for RT reflection hits)
+    public uint RtGi;              // previous frame's ray-traced GI texture slot (Scene/RtGi.slang), 0 = none
+    public float RtGiStrength;     // user strength multiplier
+    public uint RtGiPad0;
+    public uint RtGiPad1;
 }
 
 // Camera from MyRenderMessageSetCameraViewMatrix, plus the stock projection and camera-relative setup.
@@ -165,6 +215,29 @@ internal sealed class CameraState
 
     // MyCommon.MoveToNextFrame: scales LOD switching distances by FOV and resolution
     public float LodCoefficient { get; private set; } = 1f;
+
+    // TAA projection jitter for the next BuildFrameConstants (NDC units; zero = off).
+    public Vector2 Jitter { get; set; }
+
+    // VULKAN_SKY_VARIANT=1..8: skybox orientation variants (test; Scene/Skybox.slang). 0 = stock-equivalent lookup.
+    private static readonly float DebugSkyVariant =
+        float.TryParse(Environment.GetEnvironmentVariable("VULKAN_SKY_VARIANT"), out var skyVariant) ? skyVariant : 0f;
+    private static readonly bool DebugNoFog = Environment.GetEnvironmentVariable("VULKAN_NO_FOG") == "1";
+
+    // Camera-relative view-projection including the TAA jitter: for passes that build their own matrices and
+    // depth-test against the jittered scene.
+    public Matrix JitteredViewProjectionAt0
+    {
+        get
+        {
+            if (Jitter == Vector2.Zero)
+                return ViewProjectionAt0;
+            var jitter = Matrix.Identity;
+            jitter.M41 = Jitter.X;
+            jitter.M42 = Jitter.Y;
+            return ViewProjectionAt0 * jitter;
+        }
+    }
 
     public void Set(MyRenderMessageSetCameraViewMatrix message, Vector2I resolution)
     {
@@ -274,6 +347,9 @@ internal sealed class CameraState
         };
     }
 
+    // The main view's forward-pass ambient (stock forwardPassAmbient), used only by the probe faces.
+    public static float LastForwardAmbient;
+
     public FrameConstants BuildProbeFrameConstants(FrameConstants source, uint iblMipCount)
     {
         var viewProjection = Matrix.Transpose(ViewProjectionAt0);
@@ -286,6 +362,7 @@ internal sealed class CameraState
         Matrix viewProjection, Matrix invViewProjection)
     {
         var constants = source;
+        constants.LightClusters = 0; // clusters are built for the main camera; probe faces test all lights
         constants.ViewProjection0 = new Vector4(viewProjection.M11, viewProjection.M12, viewProjection.M13, viewProjection.M14);
         constants.ViewProjection1 = new Vector4(viewProjection.M21, viewProjection.M22, viewProjection.M23, viewProjection.M24);
         constants.ViewProjection2 = new Vector4(viewProjection.M31, viewProjection.M32, viewProjection.M33, viewProjection.M34);
@@ -296,6 +373,13 @@ internal sealed class CameraState
         constants.InvViewProjection3 = new Vector4(invViewProjection.M41, invViewProjection.M42, invViewProjection.M43, invViewProjection.M44);
         constants.SkyboxParams = new Vector4(source.SkyboxParams.X, iblMipCount, source.SkyboxParams.Z,
             source.SkyboxParams.W);
+        // Stock renders its environment probe with the forward pass, which adds forwardPassAmbient.
+        constants.AmbientColor = new Vector4(1f, 1f, 1f,
+            Environment.GetEnvironmentVariable("VULKAN_PROBE_NO_AMBIENT") == "1" ? 0f : LastForwardAmbient);
+        // VULKAN_PROBE_NO_SUN=1: probe faces without the sun (night-lighting diagnosis).
+        if (Environment.GetEnvironmentVariable("VULKAN_PROBE_NO_SUN") == "1")
+            constants.SunDirection = new Vector4(constants.SunDirection.X, constants.SunDirection.Y,
+                constants.SunDirection.Z, 0f);
         // The probe reuses the main frame's shadow maps but does not need to sample them; skipping
         // the cascade lookups saves six shadow-PCF evaluations per captured texel.
         constants.ShadowEnabled = 0;
@@ -358,12 +442,23 @@ internal sealed class CameraState
         // Stock adds MyEnvironmentProbe.LastAmbient to AmbientForwardPass (MyCommon.cs:427), which needs the
         // env probe we do not render yet. Until then use the game's own probe ambient floor, in neutral gray,
         // so unlit faces are not crushed to black.
-        var ambient = Math.Max(light.AmbientForwardPass, environment.EnvironmentProbe.AmbientMinClamp);
+        var forwardAmbient = Math.Max(light.AmbientForwardPass, environment.EnvironmentProbe.AmbientMinClamp) *
+                             light.AmbientDiffuseFactor;
+        // Stock adds forwardPassAmbient only in its FORWARD pass (Geometry/Passes/Forward/PixelStage.hlsli: the
+        // environment-probe renders); the deferred lighting (Lighting/LightDir.hlsl) has only the probe's diffuse
+        // ambient. Measured against stock at night (2026-10-31): the constant lifted unlit surfaces (grass 15 vs 4).
+        // The main view leaves it out; probe faces get it back (BuildProbeFrameConstants). VULKAN_AMBIENT_FORWARD=1:
+        // keep it in the main view (old behaviour).
+        LastForwardAmbient = forwardAmbient;
+        var ambient = Environment.GetEnvironmentVariable("VULKAN_AMBIENT_FORWARD") == "1" ? forwardAmbient : 0f;
 
         // The shader computes dot(position, row) (row-vector math), so hand it the transpose: each float4
         // is then a column of the XNA matrix, which is what that dot product needs.
-        var viewProjection = Matrix.Transpose(ViewProjectionAt0);
-        var invViewProjection = Matrix.Transpose(Matrix.Invert(ViewProjectionAt0));
+        // TAA: sub-pixel jitter in NDC (clip.xy += jitter * clip.w); everything rasterized with these constants is
+        // jittered, culling and shadows keep the unjittered matrices.
+        var jittered = JitteredViewProjectionAt0;
+        var viewProjection = Matrix.Transpose(jittered);
+        var invViewProjection = Matrix.Transpose(Matrix.Invert(jittered));
         var orientation = Matrix.Transpose(Matrix.CreateFromQuaternion(environment.SkyboxOrientation));
 
         return new FrameConstants
@@ -372,10 +467,11 @@ internal sealed class CameraState
             ViewProjection1 = new Vector4(viewProjection.M21, viewProjection.M22, viewProjection.M23, viewProjection.M24),
             ViewProjection2 = new Vector4(viewProjection.M31, viewProjection.M32, viewProjection.M33, viewProjection.M34),
             ViewProjection3 = new Vector4(viewProjection.M41, viewProjection.M42, viewProjection.M43, viewProjection.M44),
+            Jitter = new Vector4(Jitter, 0f, 0f),
             SunDirection = new Vector4(sunDirection, light.SunDiffuseFactor),
             SunColor = new Vector4(sun, light.SunSpecularFactor),
             SunSpecularColor = new Vector4(light.SunSpecularColorRaw, 0f),
-            AmbientColor = new Vector4(1f, 1f, 1f, ambient * light.AmbientDiffuseFactor),
+            AmbientColor = new Vector4(1f, 1f, 1f, ambient),
             ColorizeHsv = new Vector4(environment.TextureMultipliers.ColorizeHSV.X,
                 environment.TextureMultipliers.ColorizeHSV.Y,
                 environment.TextureMultipliers.ColorizeHSV.Z, DebugView),
@@ -398,6 +494,7 @@ internal sealed class CameraState
             BackgroundOrientation2 = new Vector4(orientation.M31, orientation.M32, orientation.M33, orientation.M34),
             BackgroundOrientation3 = new Vector4(orientation.M41, orientation.M42, orientation.M43, orientation.M44),
 
+            BackgroundParams = new Vector4(light.SkyboxBrightness, 0f, 0f, 0f),
             SkyboxParams = new Vector4(light.EnvSkyboxBrightness, iblMipCount,
                 light.AmbientDiffuseFactor, light.AmbientSpecularFactor),
             SkyboxCube = skyboxCube,
@@ -405,8 +502,9 @@ internal sealed class CameraState
             BrdfLut = brdfLut,
             CameraUp = new Vector4(Vector3.Normalize(new Vector3(
                 ViewAt0.M12, ViewAt0.M22, ViewAt0.M32)), 0f),
-            FogColor = new Vector4(fog.FogColor.ToVector3().ToLinearRGB(), 0f),
-            FogParams = new Vector4(fog.FogDensity, fog.FogMultiplier,
+            FogColor = new Vector4(fog.FogColor.ToVector3().ToLinearRGB(), DebugSkyVariant), // w: VULKAN_SKY_VARIANT (test)
+            // Test aid: VULKAN_NO_FOG=1 removes distance and sky fog.
+            FogParams = DebugNoFog ? Vector4.Zero : new Vector4(fog.FogDensity, fog.FogMultiplier,
                 fog.FogSkybox, fog.FogAtmo),
         };
     }

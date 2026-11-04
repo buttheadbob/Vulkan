@@ -369,3 +369,6 @@ MigrationBackup/
 
 # Slang release downloaded by Tools/ShaderCompiler
 Tools/ShaderCompiler/.slang/
+
+# Decompiled game assemblies (ILSpy, local reference only - never commit/redistribute)
+Reference/Decompiled/

@@ -11,7 +11,21 @@ struct PushConstants
     uint linearOutput; // 1: the swapchain is sRGB and the shader output is encoded by hardware
     uint enabled;      // 0: copy only
     uint quality;      // 0: low, 1: medium, 2: high, 3: very high (stock preset 29)
+    float sharpness;   // 0: off; 0..1: contrast-adaptive sharpening (AMD FidelityFX CAS, 5-tap form)
+    float chromaticFactor; // stock MyPostprocessSettings.ChromaticFactor (0 = no chromatic aberration)
+    float vignetteStart;   // stock VignetteStart (0 = no vignette)
+    float vignetteLength;  // stock VignetteLength
 };
+
+// Stock Postprocess/ChromaticAberration/ChromaticAberration.hlsl spectrum weights.
+float4 spectrumOffset(float t)
+{
+    float lo = step(t, 0.5);
+    float hi = 1.0 - lo;
+    float w = saturate(1.0 - abs(2.0 * saturate((t - 1.0 / 6.0) / (4.0 / 6.0)) - 1.0));
+    float4 ret = float4(lo, 1.0, hi, 1.0) * float4(1.0 - w, w, 1.0 - w, 1.0);
+    return pow(abs(ret), 1.0 / 2.2);
+}
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
 
@@ -210,10 +224,51 @@ float3 fxaa(float2 uv, float3 centerEncoded)
 [shader("fragment")]
 float4 fragmentMain(VertexOutput input) : SV_Target0
 {
-    float3 encoded = fetchEncoded(input.uv);
-    if (push.enabled != 0)
-        encoded = fxaa(input.uv, encoded);
+    float3 center = fetchEncoded(input.uv);
+    float3 encoded = push.enabled != 0 ? fxaa(input.uv, center) : center;
 
-    float3 output = push.linearOutput != 0 ? srgbToLinear(encoded) : encoded;
+    // CAS: sharpen by the local contrast headroom, so edges that are already crisp (or near black/white) are left
+    // alone and soft TAA/upscaled detail is restored. Added as a delta on top of FXAA's result.
+    if (push.sharpness > 0.0)
+    {
+        float2 texel = float2(push.rcpFrameX, push.rcpFrameY);
+        float3 up = fetchEncoded(input.uv + float2(0.0, -texel.y));
+        float3 left = fetchEncoded(input.uv + float2(-texel.x, 0.0));
+        float3 right = fetchEncoded(input.uv + float2(texel.x, 0.0));
+        float3 down = fetchEncoded(input.uv + float2(0.0, texel.y));
+        float3 low = min(center, min(min(up, left), min(right, down)));
+        float3 high = max(center, max(max(up, left), max(right, down)));
+        float3 amplitude = sqrt(saturate(min(low, 1.0 - high) / max(high, 1e-4)));
+        float3 weight = amplitude * (-1.0 / lerp(8.0, 5.0, saturate(push.sharpness)));
+        float3 sharpened = (center + (up + left + right + down) * weight) / (1.0 + 4.0 * weight);
+        encoded = saturate(encoded + (sharpened - center));
+    }
+
+    float3 output = srgbToLinear(encoded);
+    // Stock chromatic aberration (ChromaticIterations 1 = 3 spectrum samples along a barrel offset growing with the
+    // squared distance from the centre) and vignette, on the linear image: the undistorted sample (t = 0) is the
+    // anti-aliased colour, the displaced ones read the source.
+    if (push.chromaticFactor != 0.0 || push.vignetteStart != 0.0)
+    {
+        float2 cc = input.uv - 0.5;
+        float dist = dot(cc, cc);
+        cc *= dist;
+        float4 sumColor = spectrumOffset(0.0) * float4(output, 1.0);
+        float4 sumWeight = spectrumOffset(0.0);
+        [unroll]
+        for (int i = 1; i < 3; i++)
+        {
+            float t = float(i) / 3.0;
+            float4 w = spectrumOffset(t);
+            float3 displaced = sampleTextureLevel(push.source, SamplerSlot.LinearClamp,
+                input.uv - cc * push.chromaticFactor * t, 0.0).rgb;
+            sumColor += w * float4(displaced, 1.0);
+            sumWeight += w;
+        }
+        output = sumColor.rgb / max(sumWeight.rgb, 1e-4);
+        output *= 1.0 - pow(abs(dist * push.vignetteStart), push.vignetteLength);
+    }
+    if (push.linearOutput == 0)
+        output = linearToSrgb(saturate(output));
     return float4(output, 1.0);
 }

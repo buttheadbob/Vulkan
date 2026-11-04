@@ -5,6 +5,7 @@
 import Common.Bindless;
 import Common.Color;
 import Common.Environment;
+import Common.Lighting;
 
 // Must match ClientPlugin/Render/Scene/ModelPass.cs (std430, 48 bytes)
 struct DrawMaterial
@@ -33,6 +34,7 @@ enum MaterialFlags : uint
     Decal = 256, // static decal cutout: nudge the clip-space depth like stock VertexStage
     Screen = 512, // generated LCD target: never take metalness from its alpha channel
     GenericInstanced = 1024, // instance buffer holds MyInstanceData (32 B) instead of MyCubeInstanceData
+    VoxelDebris = 2048, // ore/stone floating objects: voxel material triplanar in object space (see shadeFragment)
 };
 
 // Must match ClientPlugin/Render/Models/ModelCache.cs (32 bytes)
@@ -64,7 +66,7 @@ struct GenericInstance
     float4 colorMaskHsv;
 };
 
-// Per-draw data written by Scene/Culling.slang (184 bytes, instancing included). The indirect path reads everything from
+// Per-draw data written by Scene/Culling.slang (240 bytes, instancing included). The indirect path reads everything from
 // here, so the CPU submits one draw per bucket instead of one per part.
 struct DrawData
 {
@@ -85,6 +87,12 @@ struct DrawData
     uint instanceCount;
     uint cascadeMask; // shadow draws: bit i = overlaps sun cascade i (0 = every cascade)
     uint pad3;
+    // Previous frame's world rows, camera-relative to the current camera (TAA motion vectors).
+    float4 prevWorld0;
+    float4 prevWorld1;
+    float4 prevWorld2;
+    // Compacted visible-block indices (Scene/CubeCull.slang), relative to instanceStart; null = all instances.
+    uint* instanceIndices;
 };
 
 // Must match ClientPlugin/Render/Scene/ModelPass.cs
@@ -108,18 +116,6 @@ static const float3 PACKED_DIR[6] =
 {
     float3(0, 0, -1), float3(0, 0, 1), float3(-1, 0, 0),
     float3(1, 0, 0), float3(0, 1, 0), float3(0, -1, 0)
-};
-
-// Unit-disk sample set for the soft PCF penumbra. The disk is rotated per cascade so the fixed
-// pattern does not line up across the three maps.
-static const float2 SHADOW_DISK[16] =
-{
-    float2(-0.326, -0.406), float2(-0.840, -0.074), float2(-0.696, 0.457),
-    float2(-0.203, 0.621), float2(0.962, -0.195), float2(0.473, -0.480),
-    float2(0.519, 0.767), float2(0.185, -0.893), float2(0.507, 0.064),
-    float2(0.896, 0.412), float2(-0.322, -0.933), float2(-0.792, -0.598),
-    float2(-0.050, 0.930), float2(0.760, 0.700), float2(-0.950, 0.150),
-    float2(0.120, -0.220)
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
@@ -159,35 +155,15 @@ float4 unpackTangentSign(uint packed)
 
 // Build the generic-instance local matrix from MyInstanceData's stored columns (row0..2 are
 // (M11,M21,M31,M41), ...), matching stock construct_matrix_43: the true rotation rows are
-// (row0.x,row1.x,row2.x), (row0.y,row1.y,row2.y), (row0.z,row1.z,row2.z).
-// Environment items in this build can carry a tilted item rotation (the logged instance up is
-// ~23 deg off the character up), which makes standing trees look side-on. Re-level the local Y
-// axis to the main camera/character up while keeping the instance's yaw; the model's own lean is
-// still in the mesh vertices.
-float3x3 genericInstanceRotation(float4 row0, float4 row1, float4 row2, float3 cameraUp)
+// (row0.x,row1.x,row2.x), (row0.y,row1.y,row2.y), (row0.z,row1.z,row2.z). The game already orients
+// environment items to the local planet up (measured 0.0 deg with VULKAN_DEBUG_INSTANCES=1, "Tree tilt");
+// an earlier re-levelling to the camera up tilted trees whenever the camera up differed from theirs.
+float3x3 genericInstanceRotation(float4 row0, float4 row1, float4 row2)
 {
-    float3x3 rotation = float3x3(
+    return float3x3(
         float3(row0.x, row1.x, row2.x),
         float3(row0.y, row1.y, row2.y),
         float3(row0.z, row1.z, row2.z));
-
-    if (dot(cameraUp, cameraUp) < 0.25)
-        return rotation;
-
-    float3 up = normalize(cameraUp);
-    float3 forward = float3(row0.z, row1.z, row2.z); // local Z image = third row
-    float3 right = cross(up, forward);
-    if (dot(right, right) < 1e-6)
-    {
-        forward = float3(row0.x, row1.x, row2.x); // local X fallback
-        right = cross(up, forward);
-        if (dot(right, right) < 1e-6)
-            return rotation;
-    }
-
-    right = normalize(right);
-    forward = normalize(cross(right, up));
-    return float3x3(right, up, forward);
 }
 
 // Math/Color.hlsli
@@ -239,6 +215,9 @@ struct VertexOutput
     float3 worldPosition : TEXCOORD3;
     nointerpolation float4 colorMaskHsv : TEXCOORD4;
     nointerpolation uint drawIndex : TEXCOORD5;
+    // TAA motion: this frame's clip position (jittered) and the previous frame's (unjittered).
+    float4 currentClip : TEXCOORD6;
+    float4 previousClip : TEXCOORD7;
 };
 
 VertexOutput invalidVertexOutput()
@@ -251,6 +230,8 @@ VertexOutput invalidVertexOutput()
     output.worldPosition = float3(0.0, 0.0, 0.0);
     output.colorMaskHsv = float4(0.0, 0.0, 0.0, 0.0);
     output.drawIndex = 0;
+    output.currentClip = float4(0.0, 0.0, 0.0, 1.0);
+    output.previousClip = float4(0.0, 0.0, 0.0, 1.0);
     return output;
 }
 
@@ -265,6 +246,9 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     float4 world2;
     float4 world3;
     float4 colorMaskHsv;
+    float4 prevWorld0;
+    float4 prevWorld1;
+    float4 prevWorld2;
     CubeInstance* cubeInstances = push.instances;
     uint cubeInstanceStart = push.instanceStart;
 
@@ -282,9 +266,15 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
         world1 = draw.world1;
         world2 = draw.world2;
         world3 = draw.world3;
+        prevWorld0 = draw.prevWorld0;
+        prevWorld1 = draw.prevWorld1;
+        prevWorld2 = draw.prevWorld2;
         colorMaskHsv = draw.colorMaskHsv;
         cubeInstances = draw.instances;
         cubeInstanceStart = draw.instanceStart;
+        // Per-block occlusion: draw instance N is the N-th visible block of this phase's compacted list.
+        if (draw.instanceIndices != nullptr)
+            instanceId = draw.instanceIndices[instanceId];
     }
     else
     {
@@ -296,6 +286,9 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
         world1 = push.world1;
         world2 = push.world2;
         world3 = push.world3;
+        prevWorld0 = world0;
+        prevWorld1 = world1;
+        prevWorld2 = world2;
         colorMaskHsv = push.colorMaskHsv;
     }
 
@@ -321,13 +314,12 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
             float4 row0 = instance.row0;
             float4 row1 = instance.row1;
             float4 row2 = instance.row2;
-            float3 cameraUp = push.frame != nullptr ? push.frame->cameraUp.xyz : float3(0.0);
-            instanceRotation = genericInstanceRotation(row0, row1, row2, cameraUp);
+            instanceRotation = genericInstanceRotation(row0, row1, row2);
             float3 instanceTranslation = float3(row0.w, row1.w, row2.w);
             position = float4(mul(position.xyz, instanceRotation) + instanceTranslation, 1.0);
             normal = mul(normal, instanceRotation);
             tangent.xyz = mul(tangent.xyz, instanceRotation);
-            colorMaskHsv = float4(instance.colorMaskHsv.xyz, 0.0);
+            colorMaskHsv = float4(instance.colorMaskHsv.xyz, colorMaskHsv.w); // w: actor dithering
         }
         else
         {
@@ -349,7 +341,7 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
 
             normal = mul(normal, instanceRotation);
             tangent.xyz = mul(tangent.xyz, instanceRotation);
-            colorMaskHsv = float4(instance.colorMaskHsv.xyz, 0.0);
+            colorMaskHsv = float4(instance.colorMaskHsv.xyz, colorMaskHsv.w); // w: actor dithering
         }
     }
 
@@ -362,6 +354,16 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
                          dot(worldPosition4, push.frame.viewProj1),
                          dot(worldPosition4, push.frame.viewProj2),
                          dot(worldPosition4, push.frame.viewProj3));
+
+    // Previous-frame position (relative to the previous camera) for TAA motion vectors.
+    float4 previousPosition = float4(dot(position, prevWorld0) + push.frame.cameraDelta.x,
+                                     dot(position, prevWorld1) + push.frame.cameraDelta.y,
+                                     dot(position, prevWorld2) + push.frame.cameraDelta.z, 1.0);
+    float4 previousClip = float4(dot(previousPosition, push.frame.prevViewProj0),
+                                 dot(previousPosition, push.frame.prevViewProj1),
+                                 dot(previousPosition, push.frame.prevViewProj2),
+                                 dot(previousPosition, push.frame.prevViewProj3));
+    float4 currentClip = clip;
 
     // MyRenderableComponent.ApplyDepthBias: added to clip z, before the perspective divide
     clip.z += material.depthBias * 1e-6;
@@ -378,13 +380,35 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
 
     VertexOutput output;
     output.position = clip;
+    output.currentClip = currentClip;
+    output.previousClip = previousClip;
     output.uv = vertex.texcoord;
     output.normal = normalize(mul(normal, worldRotation));
     output.tangent = float4(normalize(mul(tangent.xyz, worldRotation)), tangent.w);
     output.worldPosition = worldPosition4.xyz;
     output.colorMaskHsv = colorMaskHsv;
     output.drawIndex = drawIndex;
+    // Voxel debris: object-space position (tangent.xyz) and normal (uv, tangent.w) for the triplanar lookup, so the
+    // texture rotates with the object (stock TriplanarDebris: position_scaled_untranslated).
+    if ((material.flags & uint(MaterialFlags.VoxelDebris)) != 0)
+    {
+        float3 localNormal = normalize(unpackNormal(vertex.normal));
+        output.tangent = float4(vertex.position.xyz, localNormal.z);
+        output.uv = localNormal.xy;
+    }
     return output;
+}
+
+// Voxel debris: triplanar sample of a side (XZnY) map, with the top (Y) map on the +Y-facing axis.
+float4 sampleDebrisTriplanar(uint sideTexture, uint topTexture, float3 position, float3 normal, float tile)
+{
+    float3 weights = pow(abs(normal), 4.0);
+    weights /= max(weights.x + weights.y + weights.z, 1e-4);
+    float3 p = position / max(tile, 1e-3);
+    float4 x = sampleTexture(sideTexture, SamplerSlot.AnisotropicWrap, p.zy);
+    float4 y = sampleTexture(normal.y > 0.0 ? topTexture : sideTexture, SamplerSlot.AnisotropicWrap, p.xz);
+    float4 z = sampleTexture(sideTexture, SamplerSlot.AnisotropicWrap, p.xy);
+    return x * weights.x + y * weights.y + z * weights.z;
 }
 
 static const float PI = 3.14159265359;
@@ -427,30 +451,6 @@ float3x3 pixelTangentSpace(float3 normal, float3 position, float2 uv)
 
 
 // Shipped Lighting/SpecularPhong.hlsli, used by both the sun and dynamic lights.
-float3 fresnelPhong(float cosTheta, float3 reflectivity, float fresnelStrength)
-{
-    float f = saturate(1.0 - cosTheta);
-    float f2 = f * f;
-    f *= f2 * f2;
-    return lerp(reflectivity, 1.0, f * fresnelStrength);
-}
-
-float3 specularPhong(float ln, float nh, float vn, float vh, float3 f0, float gloss)
-{
-    gloss = min(gloss, 0.995);
-    float specExp = -10.0 / log2(gloss * 0.968 + 0.03);
-    specExp *= specExp;
-    float phongNormalize = (specExp + 4.0) / (8.0 * 3.14159265);
-    float phong = phongNormalize * pow(nh, specExp);
-    float horizon = 1.0 - ln;
-    horizon *= horizon;
-    horizon *= horizon;
-    phong -= phong * horizon;
-    float glossAdjust = gloss * gloss;
-    float3 fres = fresnelPhong(vn, f0, glossAdjust);
-    return min(fres * phong, 100.0);
-}
-
 // Lighting/Brdf.hlsli ToksvigGloss: narrow normal-map detail also narrows the highlight.
 float roughnessToSpecular(float roughness)
 {
@@ -536,8 +536,7 @@ ShadowVertexOutput shadowMain(uint vertexId : SV_VertexID, uint instanceId : SV_
             float4 row0 = instance.row0;
             float4 row1 = instance.row1;
             float4 row2 = instance.row2;
-            float3 cameraUp = push.frame != nullptr ? push.frame->cameraUp.xyz : float3(0.0);
-            float3x3 rotation = genericInstanceRotation(row0, row1, row2, cameraUp);
+            float3x3 rotation = genericInstanceRotation(row0, row1, row2);
             position = float4(mul(position.xyz, rotation) +
                               float3(row0.w, row1.w, row2.w), 1.0);
         }
@@ -577,85 +576,10 @@ void shadowFragment(ShadowVertexOutput input)
     if ((input.flags & uint(MaterialFlags.AlphaMasked)) != 0 &&
         (input.flags & uint(MaterialFlags.HasAlphamask)) != 0)
     {
-        float alpha = sampleTexture(input.alphamask, SamplerSlot.LinearClamp, input.uv).r;
+        float alpha = sampleTexture(input.alphamask, SamplerSlot.AnisotropicWrap, input.uv).r; // stock TextureSampler (s3)
         if (alpha < 0.5)
             discard;
     }
-}
-
-struct ShadowCascadeSample
-{
-    float4x4 matrix;
-    uint slot;
-    float extent;
-};
-
-ShadowCascadeSample getShadowCascade(int cascade)
-{
-    ShadowCascadeSample result;
-    if (cascade == 0)
-    {
-        result.matrix = float4x4(push.frame.shadowMatrix0, push.frame.shadowMatrix1,
-                                 push.frame.shadowMatrix2, push.frame.shadowMatrix3);
-        result.slot = push.frame.shadowMap;
-        result.extent = push.frame.shadowCascadeParams.x;
-    }
-    else if (cascade == 1)
-    {
-        result.matrix = float4x4(push.frame.shadowMatrix1_0, push.frame.shadowMatrix1_1,
-                                 push.frame.shadowMatrix1_2, push.frame.shadowMatrix1_3);
-        result.slot = push.frame.shadowMap1;
-        result.extent = push.frame.shadowCascadeParams.y;
-    }
-    else if (cascade == 2)
-    {
-        result.matrix = float4x4(push.frame.shadowMatrix2_0, push.frame.shadowMatrix2_1,
-                                 push.frame.shadowMatrix2_2, push.frame.shadowMatrix2_3);
-        result.slot = push.frame.shadowMap2;
-        result.extent = push.frame.shadowCascadeParams.z;
-    }
-    else
-    {
-        result.matrix = float4x4(push.frame.shadowMatrix3_0, push.frame.shadowMatrix3_1,
-                                 push.frame.shadowMatrix3_2, push.frame.shadowMatrix3_3);
-        result.slot = push.frame.shadowMap3;
-        result.extent = push.frame.shadowCascadeParams.w;
-    }
-    return result;
-}
-
-// Soft shadow lookup for one cascade. A fixed wide Poisson kernel is used instead of a stochastic
-// blocker search: without temporal accumulation, per-pixel blocker variance reads as dither/static.
-float sampleShadowCascade(float4x4 matrix, uint slot, float extent, float3 worldPosition, float3 n,
-    float nol, float softness, float rotation)
-{
-    float texelWorld = 2.0 * extent / max((float)push.frame.shadowSize, 1.0);
-    // One-texel normal offset suppresses self-shadowing on thin/edge geometry.
-    float4 light = float4(worldPosition + n * texelWorld, 1.0);
-    float4 shadowPos = float4(dot(light, matrix[0]), dot(light, matrix[1]),
-                              dot(light, matrix[2]), dot(light, matrix[3]));
-    float3 ndc = shadowPos.xyz / max(shadowPos.w, 1e-6);
-    float2 uv = ndc.xy * 0.5 + 0.5;
-    if (any(uv < 0.0) || any(uv > 1.0) || ndc.z < 0.0 || ndc.z > 1.0)
-        return 1.0;
-
-    float texel = push.frame.shadowParams.z / max((float)push.frame.shadowSize, 1.0);
-    float bias = push.frame.shadowParams.y / max(nol, 0.25);
-    float cs = cos(rotation);
-    float sn = sin(rotation);
-    float2x2 rot = float2x2(cs, -sn, sn, cs);
-    float radius = texel * max(softness, 1.0);
-
-    float lit = 0.0;
-    [unroll]
-    for (int j = 0; j < 16; j++)
-    {
-        float2 offset = mul(SHADOW_DISK[j], rot) * radius;
-        // Linear depth filtering turns the 16 taps into a smoother penumbra than point sampling.
-        float stored = sampleTextureLevel(slot, SamplerSlot.LinearClamp, uv + offset, 0.0).r;
-        lit += ndc.z >= stored - bias ? 1.0 : 0.0; // reverse-Z: nearer fragment has larger depth
-    }
-    return lit / 16.0;
 }
 
 struct FragmentOutput
@@ -663,6 +587,7 @@ struct FragmentOutput
     float4 color : SV_Target0;
     float4 gbuffer : SV_Target1; // xyz: world normal encoded 0..1, w: gloss
     float4 gbuffer2 : SV_Target2; // rgb: F0, a: ambient occlusion
+    float4 velocity : SV_Target3; // TAA: xy = NDC motion (current - previous); main pass only
 };
 
 FragmentOutput makeOutput(float4 color, float3 n, float gloss)
@@ -671,11 +596,111 @@ FragmentOutput makeOutput(float4 color, float3 n, float gloss)
     output.color = color;
     output.gbuffer = float4(n * 0.5 + 0.5, gloss);
     output.gbuffer2 = 0.0;
+    output.velocity = float4(-100.0, -100.0, 0.0, 0.0); // SceneTargets.VelocityUnset: reproject from depth
     return output;
+}
+
+// NDC motion of this fragment between the previous and the current frame, without the projection jitter.
+float2 motionVector(VertexOutput input)
+{
+    float2 current = input.currentClip.xy / max(input.currentClip.w, 1e-6) - push.frame.jitter.xy;
+    float2 previous = input.previousClip.xy / max(input.previousClip.w, 1e-6);
+    return current - previous;
 }
 
 [shader("fragment")]
 FragmentOutput fragmentMain(VertexOutput input)
+{
+    return shadeFragment(input);
+}
+
+// Highlight mask (Render/Scene/HighlightPass.cs, stock MyHighlight): the outline colour from colorMaskHsv. Alpha
+// is stored as colour alpha + 1 so covered pixels are recognisable even when the colour's alpha is 0.
+[shader("fragment")]
+float4 fragmentHighlight(VertexOutput input) : SV_Target0
+{
+    return float4(push.colorMaskHsv.rgb, push.colorMaskHsv.a + 1.0);
+}
+
+// Reflection-probe faces have the scene's first three attachments only (no TAA velocity).
+struct ProbeFragmentOutput
+{
+    float4 color : SV_Target0;
+    float4 gbuffer : SV_Target1;
+    float4 gbuffer2 : SV_Target2;
+};
+
+[shader("fragment")]
+ProbeFragmentOutput fragmentProbe(VertexOutput input)
+{
+    FragmentOutput full = shadeFragment(input);
+    ProbeFragmentOutput output;
+    output.color = full.color;
+    output.gbuffer = full.gbuffer;
+    output.gbuffer2 = full.gbuffer2;
+    return output;
+}
+
+// Stock Dither8x8 (ordered dither): Bayer 8x8 thresholds in [0, 1).
+float bayer8(uint2 p)
+{
+    static const uint BAYER[64] =
+    {
+         0, 32,  8, 40,  2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26,
+        12, 44,  4, 36, 14, 46,  6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
+         3, 35, 11, 43,  1, 33,  9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
+        15, 47,  7, 39, 13, 45,  5, 37, 63, 31, 55, 23, 61, 29, 53, 21
+    };
+    return float(BAYER[(p.y % 8u) * 8u + (p.x % 8u)]) / 64.0;
+}
+
+// Linear-filtered (wrapping) lookup into the 8x8 dither pattern, like stock Dither8x8.Sample(LinearSampler, uv).
+float bayer8Filtered(float2 uv)
+{
+    float2 p = frac(uv) * 8.0 - 0.5;
+    int2 i = int2(floor(p));
+    float2 f = p - float2(i);
+    float a = bayer8(uint2((i + int2(0, 0)) & 7));
+    float b = bayer8(uint2((i + int2(1, 0)) & 7));
+    float c = bayer8(uint2((i + int2(0, 1)) & 7));
+    float d = bayer8(uint2((i + int2(1, 1)) & 7));
+    return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+}
+
+// Stock MyRenderableComponent dithering (actor value in colorMaskHsv.w, see SceneActors.Dithering) and
+// PixelUtils Dither / PixelUtilsMaterials Hologram: > 0 discards that fraction of the pixels (fade out); < 0 is the
+// projector/build-preview hologram: screen-door transparency, an animated scanline overlay multiplying the colour
+// and a little emissive. Returns the colour multiplier; emissiveAdd receives the extra emissive.
+float3 applyDithering(float4 position, float dithering, out float emissiveAdd)
+{
+    emissiveAdd = 0.0;
+    if (dithering == 0.0)
+        return 1.0;
+    uint2 pixel = uint2(position.xy);
+    float threshold = bayer8(pixel);
+    if (dithering > 0.0)
+    {
+        float shifted = frac(threshold + 0.5);
+        clip(shifted - dithering);
+        return 1.0;
+    }
+    clip(threshold + dithering);
+    float t = push.frame.jitter.z / 10.0; // stock frameTime / 10
+    // backgroundParams.yz: render resolution (stock screen_to_uv).
+    float2 uv = position.xy / max(push.frame.backgroundParams.yz, float2(1.0, 1.0));
+    float2 ndc = uv * 2.0 - 1.0;
+    float2 param = float2(t, ndc.x + ndc.y);
+    float flicker = frac(sin(dot(param, float2(12.9898, 78.233))) * 43758.5453) * 0.2 + 0.8;
+    float offset = t * 500.0 * 0.2 + frac(sin(dot(float2(ndc.x, ndc.x), float2(12.9898, 78.233))) * 43758.5453) * 1.5;
+    float overlay = bayer8Filtered(frac(float2(ndc.y, ndc.y) * 8.0 + offset / 16.0 + float2(0.0, 0.8)));
+    float3 holo = flicker * pow(abs(overlay), 1.5);
+    if (dithering >= -0.25)
+        holo *= 1.5;
+    emissiveAdd = 0.05;
+    return holo;
+}
+
+FragmentOutput shadeFragment(VertexOutput input)
 {
     // Debug view 20 (VULKAN_DEBUG_VIEW=20): flat output before any texture/lighting work, to measure how
     // much of the opaque pass is fragment shading versus geometry.
@@ -710,24 +735,55 @@ FragmentOutput fragmentMain(VertexOutput input)
         }
     }
     uint flags = material.flags;
+    float holoEmissive;
+    float3 holoColor = applyDithering(input.position, input.colorMaskHsv.w, holoEmissive);
+    // Debug view 24: instancing mode (red generic MyInstanceData, green cube instances, blue none).
+    if ((int)push.frame.colorizeHsv.w == 24)
+    {
+        float3 mode = (flags & uint(MaterialFlags.GenericInstanced)) != 0 ? float3(1, 0, 0)
+            : ((flags & uint(MaterialFlags.Instanced)) != 0 ? float3(0, 1, 0) : float3(0, 0, 1));
+        return makeOutput(float4(mode, 1.0), normalize(input.normal), 0.0);
+    }
 
     float4 cm = float4(1.0, 1.0, 1.0, 0.0);
-    if ((flags & uint(MaterialFlags.HasColorMetal)) != 0)
-        cm = sampleTexture(material.colorMetal, SamplerSlot.AnisotropicWrap, input.uv);
-
     float4 ng = float4(0.5, 0.5, 0.5, 0.0);
-    if ((flags & uint(MaterialFlags.HasNormalGloss)) != 0)
-        ng = sampleTexture(material.normalGloss, SamplerSlot.AnisotropicWrap, input.uv);
-
     float4 extras = float4(1.0, 0.0, 0.0, 0.0);
-    if ((flags & uint(MaterialFlags.HasExtensions)) != 0)
-        extras = sampleTexture(material.extensions, SamplerSlot.AnisotropicWrap, input.uv);
+    bool debris = (flags & uint(MaterialFlags.VoxelDebris)) != 0;
+    if (debris)
+    {
+        // Ore/stone floating objects: the voxel material, triplanar in object space; vertex normals (no normal map),
+        // the map's gloss; no emissive (the emissive slot carries the tile size).
+        float3 localPosition = input.tangent.xyz;
+        float3 localNormal = normalize(float3(input.uv, input.tangent.w));
+        float tile = material.colorMulEmissive.w;
+        if ((flags & uint(MaterialFlags.HasColorMetal)) != 0)
+            cm = sampleDebrisTriplanar(material.colorMetal, material.alphamask, localPosition, localNormal, tile);
+        if ((flags & uint(MaterialFlags.HasNormalGloss)) != 0)
+            ng.w = sampleDebrisTriplanar(material.normalGloss, material.normalGloss, localPosition, localNormal, tile).w;
+        if ((flags & uint(MaterialFlags.HasExtensions)) != 0)
+            extras = sampleDebrisTriplanar(material.extensions, material.extensions, localPosition, localNormal, tile);
+        extras.y = 0.0;
+        extras.w = 0.0; // no paint colorization
+        flags &= ~uint(MaterialFlags.HasNormalGloss | MaterialFlags.HasTangent);
+        material.colorMulEmissive = float4(1.0, 1.0, 1.0, 0.0);
+    }
+    else
+    {
+        if ((flags & uint(MaterialFlags.HasColorMetal)) != 0)
+            cm = sampleTexture(material.colorMetal, SamplerSlot.AnisotropicWrap, input.uv);
+        if ((flags & uint(MaterialFlags.HasNormalGloss)) != 0)
+            ng = sampleTexture(material.normalGloss, SamplerSlot.AnisotropicWrap, input.uv);
+        if ((flags & uint(MaterialFlags.HasExtensions)) != 0)
+            extras = sampleTexture(material.extensions, SamplerSlot.AnisotropicWrap, input.uv);
+    }
 
     if ((flags & uint(MaterialFlags.AlphaMasked)) != 0 && (flags & uint(MaterialFlags.HasAlphamask)) != 0)
     {
-        float alpha = sampleTexture(material.alphamask, SamplerSlot.LinearClamp, input.uv).r;
-        clip(alpha - 0.5);
+        float alpha = sampleTexture(material.alphamask, SamplerSlot.AnisotropicWrap, input.uv).r; // stock TextureSampler (s3): anisotropic wrap keeps leaf cards dense at angles
+        clip(alpha - ((int)push.frame.colorizeHsv.w == 53 ? 0.25 : 0.5)); // debug view 53 (test): lower alpha cutoff
     }
+
+    extras.y += holoEmissive;
 
     float metalness = (flags & uint(MaterialFlags.Screen)) != 0
         ? 0.0
@@ -741,12 +797,12 @@ FragmentOutput fragmentMain(VertexOutput input)
 
     float3 paintMask = input.colorMaskHsv.xyz + push.frame.colorizeHsv.xyz;
     float3 baseColor = colorizeGray(cm.rgb, paintMask, coloring);
-    baseColor *= material.colorMulEmissive.rgb;
+    baseColor *= material.colorMulEmissive.rgb * holoColor;
     // Stock SurfaceAlbedo: metals do not contribute diffuse, only their F0 does.
     float3 albedo = baseColor * (1.0 - metalness);
 
     float3 n = normalize(input.normal);
-    float gloss = 0.5;
+    float gloss = debris ? ng.w : 0.5;
     if ((flags & uint(MaterialFlags.HasNormalGloss)) != 0)
     {
         float3 normalMap = ng.xyz * 2.0 - 1.0;
@@ -809,117 +865,37 @@ FragmentOutput fragmentMain(VertexOutput input)
     float3 diffuse = albedo * (nol / 3.14159265);
     float3 direct = diffuse * sunColor + specular * nol * renderSettings[0].tuning0.z * sunSpecularColor;
 
-    // Sun shadow cascades (reverse-Z). Four maps: a tight near cascade for close-up texel density
-    // and three progressively wider cascades out to the configured shadow distance. The filter
-    // narrows with distance so the far map does not turn into visible dither, and neighbouring
-    // cascades overlap across a split to avoid a pop.
-    float shadowFactor = 1.0;
-    // Debug view 22: skip shadow sampling (cost measurement).
-    if (push.frame.shadowEnabled != 0 && (int)push.frame.colorizeHsv.w != 22)
+    // Sun shadow cascades (Common/Lighting.slang).
+    float shadowFactor = sunShadowFactor(push.frame, input.worldPosition, faceNormal, toSun);
+    float planetOcclusion = planetSunOcclusion(push.frame, input.worldPosition, toSun);
+    float sunVisibility = lerp(1.0, shadowFactor, saturate(push.frame.shadowParams.x));
+    RtLightSamples rtLightVisibility = noRtLightSamples();
+    uint2 rtLightChannels = uint2(0u, 0u);
+#if defined(RAY_TRACING)
+    // Ray-traced shadows (Phase 6, Common/Lighting.slang): sun combined with the cascades; the dynamic-light channels
+    // come from the same matched mask texel.
+    if (push.frame.tlas != 0 && push.frame.rtShadowQuality != 0)
     {
-        float viewDistance = length(input.worldPosition);
-        float split0 = push.frame.shadowSplits.x;
-        float split1 = push.frame.shadowSplits.y;
-        float split2 = push.frame.shadowSplits.z;
-        float split3 = push.frame.shadowSplits.w;
-
-        int cascade = viewDistance < split0 ? 0 :
-            (viewDistance < split1 ? 1 : (viewDistance < split2 ? 2 : 3));
-        if (viewDistance < split3)
-        {
-            float nolGeometric = saturate(dot(faceNormal, toSun));
-
-            // Stable per-cascade rotation and filter width. The near cascade gets the widest
-            // filter (in its smaller texels); distant cascades need less screen-space dither.
-            ShadowCascadeSample current = getShadowCascade(cascade);
-            float softness = push.frame.shadowParams.w *
-                (cascade == 0 ? 1.0 : (cascade == 1 ? 0.8 : (cascade == 2 ? 0.65 : 0.55)));
-            shadowFactor = sampleShadowCascade(current.matrix, current.slot, current.extent,
-                input.worldPosition, faceNormal, nolGeometric, softness, (float)cascade * 1.1);
-
-            // Blend into the next cascade near each split so the wider filter/texel grid does not
-            // pop as the camera crosses a cascade boundary.
-            float blend = 0.0;
-            if (cascade == 0 && viewDistance > split0 * 0.88)
-                blend = smoothstep(split0 * 0.88, split0, viewDistance);
-            else if (cascade == 1 && viewDistance > split1 * 0.90)
-                blend = smoothstep(split1 * 0.90, split1, viewDistance);
-            else if (cascade == 2 && viewDistance > split2 * 0.92)
-                blend = smoothstep(split2 * 0.92, split2, viewDistance);
-
-            if (blend > 0.0)
-            {
-                ShadowCascadeSample next = getShadowCascade(cascade + 1);
-                float nextSoftness = push.frame.shadowParams.w *
-                    (cascade == 0 ? 0.8 : (cascade == 1 ? 0.65 : 0.55));
-                float nextShadow = sampleShadowCascade(next.matrix, next.slot, next.extent,
-                    input.worldPosition, faceNormal, nolGeometric, nextSoftness,
-                    (float)(cascade + 1) * 1.1);
-                shadowFactor = lerp(shadowFactor, nextShadow, blend);
-            }
-
-            direct *= lerp(1.0, shadowFactor, saturate(push.frame.shadowParams.x));
-        }
+        bool sunLit = nol > 0.0 && planetOcclusion > 0.0 && sunVisibility > 0.01;
+        float rtShadow = rtSunShadowAndLights(push.frame, input.worldPosition, input.previousClip, faceNormal, toSun,
+                                              input.position.xy, sunLit, rtLightVisibility);
+        sunVisibility = min(sunVisibility, rtShadow);
+        shadowFactor = min(shadowFactor, rtShadow);
+        rtLightChannels = push.frame.rtLights.xy;
     }
+#endif
+    // Stock LightDir.hlsl: MainDirectionalLight * shadow * lightAO, lightAO = 1 - (1 - ao) * AODirLight (the environment's
+    // AODirLight is 1): the material AO of the Extensions texture darkens the direct sun too, not only the ambient.
+    direct *= sunVisibility * planetOcclusion * lerp(1.0, saturate(ao), (int)push.frame.colorizeHsv.w == 54 ? 0.0 : 1.0);
+    shadowFactor *= planetOcclusion; // also dims the reflections the composite attenuates by it
 
-    // Dynamic point/spot lights. The game's light component already multiplies intensity into the
-    // linear color; falloff is the converted polynomial from MyLightComponent.
-    float3 dynamicLight = 0.0;
-    // Debug view 21: skip the dynamic light loop (cost measurement).
-    if (push.frame.lightCount != 0 && (int)push.frame.colorizeHsv.w != 21)
-    {
-        GpuLight* lights = push.frame.lights;
-        uint lightCount = min(push.frame.lightCount, 64u);
-        // GPU-driven draws carry a mask of the lights overlapping their actor; direct draws test all.
-        uint2 lightMask = uint2(0xffffffffu, 0xffffffffu);
-        if (push.drawData != nullptr)
-            lightMask = uint2(push.drawData[input.drawIndex].lightMaskLow,
-                              push.drawData[input.drawIndex].lightMaskHigh);
-        for (uint i = 0; i < lightCount; i++)
-        {
-            if (((i < 32u ? lightMask.x : lightMask.y) & (1u << (i & 31u))) == 0)
-                continue;
-            GpuLight light = lights[i];
-            float3 toLight = light.positionRange.xyz - input.worldPosition;
-            float distanceToLight = length(toLight);
-            float range = light.positionRange.w;
-            if (distanceToLight >= range || range <= 0.0)
-                continue;
-
-            float3 L = toLight / max(distanceToLight, 1e-4);
-            float d = distanceToLight / range;
-            float dq = d * d;
-            float attenuationHard = pow(saturate(1.0 - dq * dq), 3.0);
-            float attenuationDiffuse = 1.0 / (1.0 + light.colorFalloff.w * dq);
-
-            if (light.params.w > 0.5)
-            {
-                // Stock LightSpot.hlsl: clip when -dot(L, direction) < apertureCos.
-                float3 spotDirection = light.direction.xyz;
-                float directionLength = length(spotDirection);
-                if (directionLength < 1e-5)
-                    continue;
-                float cosAngle = -dot(L, spotDirection / directionLength);
-                if (cosAngle < light.params.z)
-                    continue;
-            }
-
-            float nolLight = saturate(dot(faceNormal, L));
-            if (attenuationHard <= 0.0 || nolLight <= 0.0)
-                continue;
-
-            float3 halfLight = normalize(L + toCamera);
-            float nohLight = saturate(dot(n, halfLight));
-            float vohLight = saturate(dot(toCamera, halfLight));
-            float lightGloss = saturate(gloss * light.params.x);
-            float3 specularLight = specularPhong(nolLight, nohLight, nov, vohLight, f0, lightGloss);
-
-            float3 lightColor = light.colorFalloff.rgb * attenuationHard * ao * renderSettings[0].tuning1.y;
-            float3 lightDiffuse = albedo * (nolLight / 3.14159265) * light.params.y * attenuationDiffuse * lightColor;
-            float3 lightSpecular = specularLight * nolLight * lightColor;
-            dynamicLight += lightDiffuse + lightSpecular;
-        }
-    }
+    // Dynamic point/spot lights (Common/Lighting.slang). GPU-driven draws carry a mask of the lights
+    // overlapping their actor; direct draws test all.
+    uint2 lightMask = uint2(0xffffffffu, 0xffffffffu);
+    if (push.drawData != nullptr)
+        lightMask = uint2(push.drawData[input.drawIndex].lightMaskLow, push.drawData[input.drawIndex].lightMaskHigh);
+    float3 dynamicLight = dynamicLightsShadowed(push.frame, input.worldPosition, n, faceNormal, toCamera, albedo, f0,
+        gloss, ao, lightMask, rtLightVisibility, rtLightChannels);
     direct += dynamicLight;
 
     // Stock: shaded += albedo * emissive * BloomEmissiveness. LCD screen materials use the
@@ -933,8 +909,21 @@ FragmentOutput fragmentMain(VertexOutput input)
     // AmbientForwardPass is the stock forward ambient and avoids washing albedo out to white.
     float3 ambient = albedo * push.frame.ambientColor.rgb * push.frame.ambientColor.w *
                      renderSettings[0].tuning0.y * ao;
-    ambient += albedo * renderSettings[0].tuning0.y * 0.25;
+    ambient += albedo * renderSettings[0].tuning0.y * ambientFloor(push.frame, n);
     int debugView = (int)push.frame.colorizeHsv.w;
+#if defined(RAY_TRACING)
+    // Ray-traced GI (Scene/RtGi.slang, previous frame): bounce and emissive light the probe misses, and ambient that
+    // real geometry blocks. Never removes more than 75 % of the ambient.
+    if (push.frame.rtGi != 0)
+    {
+        float3 gi = sampleRtGi(push.frame, input.previousClip) * push.frame.rtGiStrength;
+        if (debugView == 46)
+            return makeOutput(float4(max(gi, 0.0) * 4.0, 1.0), n, gloss);
+        if (debugView == 47)
+            return makeOutput(float4(max(-gi, 0.0) * 4.0, 1.0), n, gloss);
+        ambient = max(ambient + albedo * gi, ambient * 0.25);
+    }
+#endif
     if (debugView == 1)
         return makeOutput(float4(n * 0.5 + 0.5, 1.0), n, gloss);
     if (debugView == 2)
@@ -947,6 +936,27 @@ FragmentOutput fragmentMain(VertexOutput input)
         return makeOutput(float4(albedo, 1.0), n, gloss);
     if (debugView == 6)
         return makeOutput(float4(shadowFactor.xxx, 1.0), n, gloss);
+#if defined(RAY_TRACING)
+    // VULKAN_DEBUG_VIEW=30: ray-traced sun visibility (white lit, black blocked); 31: red = cascades, green = RT.
+    if (debugView == 32 && push.frame.rtShadowMask != 0 && input.previousClip.w > 1e-3)
+    {
+        // Mask reuse check: green = reused, red = fallback; blue = stored depth / previous clip w (0.5 = equal).
+        float2 previousUv = input.previousClip.xy / input.previousClip.w * 0.5 + 0.5;
+        float2 mask = sampleTextureLevel(push.frame.rtShadowMask, SamplerSlot.PointClamp, previousUv, 0.0).rg;
+        bool reused = abs(mask.g - input.previousClip.w) < 0.02 * input.previousClip.w + 0.05;
+        return makeOutput(float4(reused ? 0.0 : 1.0, reused ? 1.0 : 0.0, saturate(0.5 * mask.g / input.previousClip.w), 1.0), n, gloss);
+    }
+    if (debugView == 33)
+    {
+        // Ray-traced visibility of lights 0..2 (slots) as rgb (1 = lit or not traced, 0 = blocked).
+        return makeOutput(float4(rtLightVisibilityOf(rtLightVisibility, 0u), rtLightVisibilityOf(rtLightVisibility, 1u), rtLightVisibilityOf(rtLightVisibility, 2u), 1.0), n, gloss);
+    }
+    if (debugView == 30 || debugView == 31)
+    {
+        float rt = rayTracedSunVisibility(push.frame, input.worldPosition, faceNormal, toSun) * planetOcclusion;
+        return makeOutput(debugView == 30 ? float4(rt.xxx, 1.0) : float4(shadowFactor, rt, 0.0, 1.0), n, gloss);
+    }
+#endif
     if (debugView == 7)
         return makeOutput(float4(saturate(dynamicLight * 10.0), 1.0), n, gloss);
     if (debugView == 8)
@@ -956,5 +966,6 @@ FragmentOutput fragmentMain(VertexOutput input)
     // metal block in shadow reflected the fully lit probe and looked brighter than the scene.
     result.color.a = shadowFactor;
     result.gbuffer2 = float4(f0, ao);
+    result.velocity = float4(motionVector(input), 0.0, 0.0);
     return result;
 }

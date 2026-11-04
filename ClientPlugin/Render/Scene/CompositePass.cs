@@ -10,7 +10,10 @@ namespace ClientPlugin.Render.Scene;
 // the backbuffer, so post AA runs on LDR values like the stock renderer's tonemapping/FXAA chain.
 internal sealed unsafe class CompositePass : IDisposable
 {
-    public const VkFormat Format = VkFormat.R8G8B8A8Srgb;
+    // SDR: tonemapped 8-bit sRGB. HDR output: RGBA16F, highlights above paper white (1.0).
+    public static VkFormat FormatFor(bool hdr) => hdr ? VkFormat.R16G16B16A16Sfloat : VkFormat.R8G8B8A8Srgb;
+    private readonly VkFormat Format;
+    private readonly bool hdr;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PushConstants
@@ -32,6 +35,8 @@ internal sealed unsafe class CompositePass : IDisposable
         public VRageMath.Vector4 Grading1;   // brightness factor RGB, sepia strength
         public VRageMath.Vector4 SepiaDark;
         public VRageMath.Vector4 SepiaLight;
+        public float BloomMult;
+        public uint VolumetricTexture; // last field: the push block is exactly 128 bytes (the layout's limit)
     }
 
     private readonly GpuContext context;
@@ -44,9 +49,11 @@ internal sealed unsafe class CompositePass : IDisposable
 
     public uint SourceSlot => targetSlot;
 
-    public CompositePass(GpuContext context)
+    public CompositePass(GpuContext context, bool hdr = false)
     {
         this.context = context;
+        this.hdr = hdr;
+        Format = FormatFor(hdr);
         pipeline = new GraphicsPipelineBuilder
         {
             Code = ShaderBytecode.Composite.Code.ToArray(),
@@ -58,6 +65,19 @@ internal sealed unsafe class CompositePass : IDisposable
 
     // Half-resolution SSAO slot for this frame (0 = none).
     public uint AoTexture { get; set; }
+
+    // Share of the AO applied to sunlit pixels (shadowed pixels always get all of it). Stock applies the AO fully to
+    // the sun too (Environment.sbc AODirLight = AOIndirectLight = 1; LightDir.hlsl); measured against stock DX11
+    // captures 2026-10-31 (deck/hull/grass). VULKAN_AO_SUNLIT=<x> test override (former value 0.35).
+    public static float AoSunlitWeight =
+        float.TryParse(Environment.GetEnvironmentVariable("VULKAN_AO_SUNLIT"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var weight) ? weight : 1f;
+
+    // Half-resolution volumetric in-scattering slot for this frame (0 = none).
+    public uint VolumetricTexture { get; set; }
+
+    // The world's postprocess settings for this frame (grading filters).
+    public VRageRender.MyPostprocessSettings.Layout Postprocess { get; set; } = VRageRender.MyPostprocessSettings.Default.Data;
 
     public void Record(VkCommandBuffer commands, SceneTargets targets, VkExtent2D backbuffer,
         ulong frameConstants, uint exposureTexture, uint bloomTexture, uint shadowMap, uint shadowDebug,
@@ -108,16 +128,20 @@ internal sealed unsafe class CompositePass : IDisposable
             GBuffer2Texture = targets.GBuffer2Slot,
             WhitePoint = whitePoint,
             AoTexture = AoTexture,
+            VolumetricTexture = VolumetricTexture,
             Frame = frameConstants,
         };
-        // Stock post filters from the world's postprocess settings (shipped default: neutral except
-        // Vibrance 0.2).
-        var post = VRageRender.MyPostprocessSettings.Default.Data;
+        // Stock post filters from the world's postprocess settings (UpdatePostprocessSettings).
+        var post = Postprocess;
         push.Grading0 = new VRageMath.Vector4(post.Contrast, post.Brightness, post.Saturation, post.Vibrance);
+        push.BloomMult = post.BloomMult;
         push.Grading1 = new VRageMath.Vector4(post.BrightnessFactorR, post.BrightnessFactorG, post.BrightnessFactorB,
             post.SepiaStrength);
-        push.SepiaDark = new VRageMath.Vector4(post.DarkColor, 0f);
-        push.SepiaLight = new VRageMath.Vector4(post.LightColor, 0f);
+        // w: how much of the AO applies to sunlit pixels (the push block has no room for another field).
+        push.SepiaDark = new VRageMath.Vector4(post.DarkColor, AoSunlitWeight);
+        // w: HDR output headroom (peak / paper white; 0 = SDR) - the push block has no room for another field.
+        push.SepiaLight = new VRageMath.Vector4(post.LightColor,
+            hdr ? Math.Max(Config.Current.HdrPeak / Math.Max(Config.Current.HdrPaperWhite, 1f), 1f) : 0f);
         api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0, (uint)sizeof(PushConstants), &push);
         api.vkCmdDraw(commands, 3, 1, 0, 0);
         api.vkCmdEndRendering(commands);

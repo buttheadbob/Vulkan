@@ -14,6 +14,7 @@ internal sealed unsafe class SkyboxPass : IDisposable
     private struct PushConstants
     {
         public ulong Frame;
+        public uint SkyFog;
     }
 
     private readonly GpuContext context;
@@ -28,7 +29,9 @@ internal sealed unsafe class SkyboxPass : IDisposable
             Code = ShaderBytecode.Skybox.Code.ToArray(),
             VertexEntry = ShaderBytecode.Skybox.VertexMain,
             FragmentEntry = ShaderBytecode.Skybox.FragmentMain,
-            ColorFormats = [SceneTargets.ColorFormat, SceneTargets.GBufferFormat, SceneTargets.GBufferFormat],
+            ColorFormats = SceneTargets.MainColorFormats,
+            BlendStates = [GraphicsPipelineBuilder.Opaque, GraphicsPipelineBuilder.Opaque, GraphicsPipelineBuilder.Opaque,
+                SceneTargets.NoColorWrite],
             DepthFormat = SceneTargets.DepthFormat,
             Samples = samples,
             DepthTest = false,
@@ -51,11 +54,12 @@ internal sealed unsafe class SkyboxPass : IDisposable
         }.Build(context, "skybox-probe");
     }
 
-    public void Record(VkCommandBuffer commands, SceneTargets targets, ulong frameConstants)
+    // probe: reflection probe faces (three attachments); otherwise the main scene pass, which is also single-sample
+    // when TAA replaces MSAA.
+    public void Record(VkCommandBuffer commands, SceneTargets targets, ulong frameConstants, bool probe = false)
     {
         var api = context.Device.Api;
-        api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics,
-            targets.Samples == VkSampleCountFlags.Count1 ? probePipeline : pipeline);
+        api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics, probe ? probePipeline : pipeline);
         context.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
 
         var viewport = new VkViewport(0, 0, targets.Extent.width, targets.Extent.height, 0, 1);
@@ -63,7 +67,7 @@ internal sealed unsafe class SkyboxPass : IDisposable
         api.vkCmdSetViewport(commands, 0, 1, &viewport);
         api.vkCmdSetScissor(commands, 0, 1, &scissor);
 
-        var push = new PushConstants { Frame = frameConstants };
+        var push = new PushConstants { Frame = frameConstants, SkyFog = probe ? 0u : 1u };
         api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
             0, (uint)sizeof(PushConstants), &push);
         api.vkCmdDraw(commands, 3, 1, 0, 0);

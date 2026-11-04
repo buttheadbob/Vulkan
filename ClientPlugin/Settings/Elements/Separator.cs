@@ -8,10 +8,13 @@ namespace ClientPlugin.Settings.Elements;
 internal class SeparatorAttribute : Attribute, IElement
 {
     public readonly string Caption;
+    // Settings screen tab this section and the following ones belong to (null: the previous section's tab).
+    public readonly string Tab;
 
-    public SeparatorAttribute(string caption = null)
+    public SeparatorAttribute(string caption = null, string tab = null)
     {
         Caption = caption;
+        Tab = tab;
     }
 
     public List<Control> GetControls(string name, Func<object> propertyGetter, Action<object> propertySetter)

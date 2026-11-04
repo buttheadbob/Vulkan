@@ -12,6 +12,19 @@ public struct GpuLight
     public float4 colorFalloff;  // rgb: linear color, w: falloff
     public float4 params;        // x: gloss factor, y: diffuse factor, z: aperture cos, w: 1 = spot
     public float4 direction;     // xyz: spot direction
+    public float4 mask;          // xyz: spot up (reflector mask orientation), w: reflector texture slot + 1 (0: none)
+};
+
+// Phase 6: one entry per BLAS geometry (TLAS instance custom index = the BLAS's first entry, + geometry index).
+// Must match AccelerationStructures.RtGeometryInfo (32 bytes).
+public struct RtGeometry
+{
+    public uint64_t vertices;      // 32-byte model vertices (float4 position, float2 uv, ...)
+    public uint64_t indices;       // uint32 indices
+    public uint firstIndex;
+    public uint alphamask;         // bindless slot, 0 = opaque
+    public uint colorMetal;        // bindless slot of the ColorMetal texture (RT reflections), 0 = unknown
+    public uint extensions;        // bindless slot of the Extensions texture (paint coloring in .w), 0 = none
 };
 
 public struct FrameConstants
@@ -74,7 +87,7 @@ public struct FrameConstants
     public uint shadowMap;
     public uint shadowSize;
     public uint shadowEnabled;
-    public uint shadowPad;
+    public uint rtShadowQuality;   // Phase 6 ray-traced shadows: 0 off, 1 low (beyond cascades), 2 medium, 3 high (soft)
     public float4 shadowParams; // x: strength, y: depth bias, z: PCF texel scale, w: softness
 
     // Cascades 1-3; cascade 0 uses shadowMatrix0..3 and shadowMap above.
@@ -95,7 +108,7 @@ public struct FrameConstants
     public uint shadowMap1;
     public uint shadowMap2;
     public uint shadowMap3;
-    public uint shadowPad1;
+    public uint rtShadowMask;      // Phase 6: bindless slot of the previous frame's ray-traced sun mask (r visibility, g view depth), 0 = none
 
     // Bindless slots used by screen-space reflections.
     public uint sceneColor;
@@ -131,6 +144,52 @@ public struct FrameConstants
 
     // rgb: linear SunSpecularColorRaw (stock directionalLightSpecularColor), w unused.
     public float4 sunSpecularColor;
+
+    // Long-range voxel terrain shadow map (must match CameraState.FrameConstants).
+    public float4 terrainShadow0;
+    public float4 terrainShadow1;
+    public float4 terrainShadow2;
+    public float4 terrainShadow3;
+    public uint terrainShadowMap;
+    public float terrainShadowTexel;
+    public float terrainShadowBias;
+    public float terrainShadowPad;
+
+    // TAA (must match CameraState.FrameConstants): projection jitter in NDC (xy), previous unjittered
+    // view-projection relative to the previous camera, camera movement since (xyz = current - previous).
+    public float4 jitter;
+    public float4 prevViewProj0;
+    public float4 prevViewProj1;
+    public float4 prevViewProj2;
+    public float4 prevViewProj3;
+    public float4 cameraDelta;
+    public float4 cameraWrapped; // absolute camera position modulo 4096 m (xyz)
+    public float4 backgroundParams; // x: SkyboxBrightness (stock background multiplier)
+    // Clustered lights (Scene/LightClusters.slang): xyz grid size (tiles x, tiles y, depth slices), w unused;
+    // depth slices: x near (m), y slices / log(far / near), zw unused; camera forward (camera-relative space).
+    public float4 clusterGrid;
+    public float4 clusterDepth;
+    public float4 cameraForward;
+    public uint2* lightClusters;   // one 64-bit light mask per cluster, 0 = no clustering (test all lights)
+    public uint64_t tlas;          // Phase 6: this frame's TLAS (camera-relative instances), 0 = no ray tracing
+    // Nearest planet: camera-relative centre (xyz), radius (w; 0 = none). Must match CameraState.FrameConstants.
+    public float4 planetCenter;
+    // Ray-traced light shadows (Scene/RtShadowMask.slang): xy = 64-bit mask of the lights (bit i = lights[i]) whose
+    // visibility the previous frame traced into rtLightMask for the same light (stable slots), and the lights the mask
+    // pass traces this frame. zw unused.
+    public uint4 rtLights;
+    public uint4 rtLightsTrace;
+    public RtGeometry* rtGeometry; // per BLAS geometry: vertex/index addresses + alphamask (RT alpha test)
+    public uint rtLightMask;       // bindless slot of the previous frame's light mask (RGBA16 unorm = 64 light bits: 1 lit, 0 blocked)
+    public uint rtReflections;     // Phase 6: bindless slot of this frame's ray-traced reflections (rgb, a = weight), 0 = none
+    public float4* rtInstanceColors; // per TLAS instance slot, 2 x float4: [0] colorMaskHsv (paint) of a model instance,
+                                     // or for terrain (custom index 0xFFFFFF) its TerrainRecord address (asuint .xy);
+                                     // [1] the actor's emissive ColorMul (rgb) and emissivity (w)
+    public uint64_t rtVoxelMaterials; // VoxelPass material buffer (VoxelMaterial, 152 bytes; colorFar3 at offset 64)
+    public uint rtGi;              // bindless slot of the previous frame's ray-traced GI (rgb correction, a view depth), 0 = none
+    public float rtGiStrength;
+    public uint rtGiPad0;
+    public uint rtGiPad1;
 
     // User tuning lives in the persistent GPU settings buffer (Bindless.renderSettings).
 };
@@ -178,13 +237,16 @@ public float3 applySkyFog(FrameConstants frame, float3 color)
     return lerp(color, frame.fogColor.rgb, saturate(frame.fogParams.z));
 }
 
-// Lighting/EnvAmbient.hlsli ApplySkyboxOrientation (row-vector, transposed rows here)
+// Lighting/EnvAmbient.hlsli ApplySkyboxOrientation: mul(float4(-v, 0), background_orientation) is a ROW-vector times the
+// matrix, i.e. the sum of the matrix rows weighted by the vector (backgroundOrientation0..3 hold the rows). Until
+// 2026-11-01 this took dot(v, row) (the matrix applied transposed = the inverse rotation), which pointed the whole
+// starfield/nebula in the wrong direction compared with stock; found with a space-pose capture (correlation with the stock
+// image -0.28 before, 0.996 after) via VULKAN_SKY_VARIANT.
 public float3 applySkyboxOrientation(FrameConstants frame, float3 v)
 {
-    float4 p = float4(-v, 0.0);
-    float3 oriented = float3(dot(p, frame.backgroundOrientation0),
-                             dot(p, frame.backgroundOrientation1),
-                             dot(p, frame.backgroundOrientation2));
+    float3 p = -v;
+    float3 oriented = p.x * frame.backgroundOrientation0.xyz + p.y * frame.backgroundOrientation1.xyz +
+                      p.z * frame.backgroundOrientation2.xyz;
     oriented.z *= -1.0;
     return oriented;
 }

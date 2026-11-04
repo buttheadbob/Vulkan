@@ -7,6 +7,7 @@ import Common.Environment;
 struct PushConstants
 {
     FrameConstants* frame;
+    uint skyFog; // 1: main scene (stock LightDir background fog); 0: reflection probe faces
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
@@ -97,15 +98,43 @@ FragmentOutput fragmentMain(VertexOutput input)
             : iblColorRaw(*push.frame, direction, 0);
         return debugOutput(saturate(color * 4.0));
     }
-    float3 color = skyboxColorReflected(*push.frame, direction) * push.frame.skyboxParams.x;
+    // Stock LightDir.hlsl background: SkyboxColor * frame_.Light.skyboxBrightness (SkyboxBrightness, 1 by default) -
+    // not EnvSkyboxBrightness (3, environment lighting), which made the starfield shine through the daytime sky.
+    float3 color;
+    int skyVariant = (int)push.frame.fogColor.w;
+    if (skyVariant == 0)
+        color = skyboxColorReflected(*push.frame, direction) * push.frame.backgroundParams.x;
+    else
+    {
+        // VULKAN_SKY_VARIANT=1..8 (test): orientation variants, to find which one matches a stock capture. Variant 1
+        // is the OLD lookup (matrix rows dotted = transposed); bit 0 of (variant - 1): antipodal, bit 1: row-vector
+        // times matrix (what stock does and applySkyboxOrientation does now), bit 2: no z flip. 0 = the stock lookup.
+        int bits = skyVariant - 1;
+        float3 p = -direction;
+        float3 b0 = push.frame.backgroundOrientation0.xyz;
+        float3 b1 = push.frame.backgroundOrientation1.xyz;
+        float3 b2 = push.frame.backgroundOrientation2.xyz;
+        float3 o = (bits & 2) != 0 ? p.x * b0 + p.y * b1 + p.z * b2 : float3(dot(p, b0), dot(p, b1), dot(p, b2));
+        if ((bits & 4) == 0)
+            o.z *= -1.0;
+        float3 d = -o;
+        if ((bits & 1) != 0)
+            d = -d;
+        color = sampleCube(push.frame.skyboxCube, SamplerSlot.LinearClamp, d, 0).rgb * push.frame.backgroundParams.x;
+    }
 
     // Stock LightDir.hlsl: the sun is a smoothstep disc around -SunLightDirection.
     float3 toSun = -normalize(push.frame.sunDirection.xyz);
     float cosSun = dot(direction, toSun);
-    float disc = smoothstep(push.frame.sunDiscDots.y, push.frame.sunDiscDots.x, cosSun);
-    disc *= disc;
+    // Stock GetSunColor (Lighting/EnvAmbient.hlsli): a hard disc, step(SunDiscInnerDot, saturate(dot(L, -V))); the outer
+    // dot is unused there (it used to be a smoothstep ramp here, which drew a disc ~1.7x too large).
+    float disc = step(push.frame.sunDiscDots.x, saturate(cosSun));
     color += push.frame.sunDiscColor.rgb * push.frame.sunDiscColor.w * disc *
              push.frame.sunDiscDots.z;
+    // Stock LightDir.hlsl: output = lerp(skyColor, Fog.color, Fog.sky) on the background only; the atmosphere is
+    // added on top afterwards (with its own Fog.atmo attenuation), so the haze keeps the sky's blue tint.
+    if (push.skyFog != 0)
+        color = applySkyFog(*push.frame, color);
     FragmentOutput output;
     output.color = float4(color, 1.0);
     output.gbuffer = float4(0.0, 0.0, 0.0, 0.0);
