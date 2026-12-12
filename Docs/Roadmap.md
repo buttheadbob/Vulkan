@@ -7,11 +7,13 @@
 
 ## Start here
 
-**Working status (updated 2026-12-08).** The renderer is feature-complete against stock for everything the game
+**Working status (updated 2026-12-12).** The renderer is feature-complete against stock for everything the game
 sends through the render-message boundary except video playback, and goes beyond stock with TAA/temporal upscaling,
 ray-traced shadows/AO/reflections, volumetric lighting, HDR10 output and a tonemapper choice. Linux (RADV, RX 7900 XTX)
 is the only tested platform. The plugin currently builds and starts against Space Engineers build **1.211.019**
-(2026-12-08 game-update compatibility fix, see the session log). Per-phase status is in [Phases](#phases); what the user still has to verify in game is the
+(2026-12-08 game-update compatibility fix, see the session log). Vulkan **1.3** remains the API target: the Vortice
+binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only functionality (see
+[Decisions](#decisions)). Per-phase status is in [Phases](#phases); what the user still has to verify in game is the
 [User check list](#user-check-list); the history of every session is in the [Session log](#session-log).
 
 **What was worked on last.**
@@ -177,7 +179,7 @@ Pulsar client plugin, that:
 | Topic | Decision |
 |-------|----------|
 | Runtime | Pulsar **Interim (.NET 10) only**, Windows and Linux. `net48`/Legacy/.NET Framework **dropped for good (2026-11-03)**; C# 14 (`LangVersion` 14, Roslyn 5.0.0 in Pulsar's Compiler) and all .NET 10 APIs are allowed everywhere, no portability shims. `<Runtimes>CoreCLR</Runtimes>` in `Vulkan.xml` (Pulsar 2.4 IDs are `CLR`/`CoreCLR`/`Mono`; the template comment listing `NETCoreApp` is outdated and makes Pulsar skip the plugin **silently**). Target Pulsar **v2.4.3+**. |
-| Vulkan | **Vulkan 1.3** required. Binding: **Vortice.Vulkan 3.3.0** (`<NuGetReferences>` in `Vulkan.xml` + `PackageReference` in csproj); uses the system loader. Required device features: dynamicRendering, synchronization2, timelineSemaphore, bufferDeviceAddress, descriptor indexing set, shaderDrawParameters, textureCompressionBC, samplerAnisotropy, VK_KHR_swapchain. Software rasterizers (llvmpipe) are rejected. |
+| Vulkan | **Vulkan 1.3** required and remains the target (2026-12-12 review). Binding: **Vortice.Vulkan 3.3.0** (`<NuGetReferences>` in `Vulkan.xml` + `PackageReference` in csproj); the binding is generated from Vulkan 1.4.363 headers, but the renderer uses no 1.4-only functionality. Do **not** require Vulkan 1.4: it raises the hardware/driver bar (Windows is still untested) for no measured gain; adopt specific 1.4-promoted features as extensions with capability checks and a 1.3 fallback when a measured benefit exists. Uses the system loader. Required device features: dynamicRendering, synchronization2, timelineSemaphore, bufferDeviceAddress, descriptor indexing set, shaderDrawParameters, textureCompressionBC, samplerAnisotropy, VK_KHR_swapchain. Software rasterizers (llvmpipe) are rejected. |
 | Code paths | One path. **No DXVK interop**, no D3D11 hybrid. |
 | Shaders | Written by us in **Slang** (`Shaders/*.slang`, modules + `import`, generics/interfaces instead of define permutations, real pointers for buffer device addresses). Compiled offline by `Tools/ShaderCompiler` with the pinned official `slangc` (v2026.20) into one SPIR-V module per file (all entry points), committed as generated `ReadOnlySpan<uint>` data plus entry-point name constants in `ShaderBytecode.g.cs`. Keen's shaders are an algorithm reference only, never copied or redistributed. (DXC/HLSL was tried first; switched to Slang 2026-10-17 at the user's request for cleaner, more modern code. Vortice.Dxc is broken on Linux: UTF-16 vs 4-byte wchar_t.) |
 | Upscaling / frame generation | **Reopened 2026-11-03 (user): support every vendor's option behind one `IUpscaler` abstraction** - own TAAU (exists), AMD FSR (FidelityFX SDK, MIT), NVIDIA DLSS Super Resolution + DLAA, optionally Intel XeSS-SR; frame generation via FSR 3 FG (all GPUs) first, DLSS FG later. Earlier rule "no DLSS (no NVIDIA licences)" is superseded: the DLSS runtime is redistributable under NVIDIA's licence terms (ship only the runtime library + licence text; **verify the SDK `LICENSE.txt` and programming guide section 9.5 before shipping**). The dev machine is AMD: DLSS/XeSS paths cannot be tested here and need NVIDIA/Intel hardware or a tester. FSR 4 (ML) licence unverified; FSR 3 Vulkan backend availability must be checked in the current FidelityFX SDK. XeSS-FG/XeLL are DX12-only per Intel's table. |
@@ -1286,6 +1288,18 @@ Temporary lighting diagnostics and the flip env flags were removed. No shadow wo
 
 ## Session log
 
+- **2026-12-12 (Vulkan 1.4 review, docs only)** — Confirmed the renderer targets Vulkan **1.3**:
+  `VkApplicationInfo.apiVersion = VkVersion.Version_1_3` (`VulkanInstance.cs`), loader `>= 1.3` check,
+  `DeviceCapabilities.Vulkan13` required, and Slang `-profile spirv_1_6` with the comment "Vulkan 1.3". The
+  **Vortice.Vulkan 3.3.0** binding is generated from Vulkan 1.4.363 headers, and the dev machine exposes loader
+  **1.4.341** / RADV **1.4.335** (conformance 1.4.0.0), but the renderer uses no 1.4-only command or feature.
+  **Decision:** keep Vulkan 1.3 as the minimum; do not require 1.4. The 1.4-promoted features (maintenance5/6,
+  push descriptors, dynamic rendering local read, subgroup rotate, index uint8, host image copy, ...) do not address
+  the current bottlenecks (TLAS/BLAS cost, opaque triangle count, probe faces, culling); several are available as
+  extensions on 1.3 devices, and even a 1.4 driver does not guarantee all of them (`hostImageCopy=false` on the
+  RX 7900 XTX). Revisit a hard 1.4 requirement after Windows testing and once a concrete 1.4-only win is measured.
+  README updated to state the 1.3 target and refresh the status for Space Engineers 1.211.019. Build clean
+  (0 warnings/errors).
 - **2026-12-08 (game update 1.211.019 broke the plugin build)** — Pulsar reported `CS1503`/`CS9174` in
   `VulkanRender.DefaultSettings`. The game's new `VRageRender.MyRenderDeviceSettings` constructor (in `VRage.dll`) is
   `(int adapter, MyWindowModeEnum windowMode, int width, int height, int refreshRate, int vsync, bool settingsMandatory,
