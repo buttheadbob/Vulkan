@@ -9,13 +9,20 @@ rendering, better lighting and shadows, IBL/GI, TAA/FSR, HDR output and scalable
 
 ## Status
 
-**At a glance (2026-11-01).** Working on Linux/RADV (the only tested platform): main menu, HUD, world load/save,
+**At a glance (2026-12-08).** Working on Linux/RADV (the only tested platform): main menu, HUD, world load/save,
 grids, characters, voxel planets with grass and trees, atmosphere/clouds/weather, all stock particle effects, decals,
 glass/OIT, cascaded + spotlight + ray-traced shadows, TAA with temporal upscaling, HDR10 output, ray-traced
-AO/reflections and volumetric lighting (ray tracing needs a GPU with Vulkan ray queries). Not implemented: video
-playback (main-menu background), GI, FSR 3 / frame generation. Untested: Windows. The live plan, open items and the
+AO/reflections and volumetric lighting (ray tracing needs a GPU with Vulkan ray queries). The plugin builds and starts
+against Space Engineers build **1.211.019** (2026-12-08 compatibility update). Not implemented: video playback
+(main-menu background), non-ray-traced GI (screen-space/probe; ray-traced diffuse GI exists, off by default),
+FSR 3 / frame generation. Untested: Windows. The live plan, open items and the
 list of things to verify in game are in [Docs/Roadmap.md](Docs/Roadmap.md) (*Start here* and *User check list*). The
 dated notes below are a changelog, newest first, and may describe options that were later renamed.
+
+**2026-12-08 (game update):** Space Engineers build **1.211.019** changed the `MyRenderDeviceSettings` constructor;
+`VulkanRender.DefaultSettings` now uses the new parameter order (`settingsMandatory`, then `DRSSettingsPresets`;
+`useStereoRendering` is no longer a constructor parameter). Linux/RADV start verified (device created, RT + HDR
+active); no rendering behaviour changed. Details: [Docs/Roadmap.md](Docs/Roadmap.md).
 
 **2026-11-04 (jagged edges):** the Medium ray-traced GI tier was traced at quarter resolution and showed 4 px stair-steps / dashed lines along bevels and grooves at 4K; Medium is now half resolution (re-measure the cost), the GI upsample is plane-aware and the ray-traced lamp-shadow bits are filtered.
 
@@ -189,9 +196,9 @@ Implemented and verified in game:
 - Game screenshots (F4, world-save and blueprint thumbnails) and a persistent Vulkan pipeline cache.
 
 Known rendering gaps (see the roadmap): sunlit grass ~15-20 % brighter than stock, night ambient/probe reflection a
-little brighter than stock, reflection calibration on large close surfaces. Still open: rock/pebble foliage, contact
-shadows, LOD1+ shadow verification, skinned/transparent shadow casters, GTAO, GI, FSR 3 library / frame generation,
-video playback (needs a decoder decision), Windows test pass.
+little brighter than stock, reflection calibration on large close surfaces. Still open: rock/pebble foliage, LOD1+
+shadow verification, skinned/transparent shadow casters, GTAO, non-ray-traced GI (SSGI/probe grid) and GI on
+grass/decals, FSR 3 library / frame generation, video playback (needs a decoder decision), Windows test pass.
 
 **Fireworks (2026-10-31 evening):** particle effects no longer drop their first frame (emitter slot fix, a likely
 cause of the reported fireworks crash), rainbow fireworks show stock per-particle hue variation, and a particle-pass
@@ -228,7 +235,8 @@ light out of the lamp; green = ray-traced shadow channel).
 
 - Space Engineers 1 (Steam) and [Pulsar](https://github.com/SpaceGT/Pulsar) 2.4.3 or newer.
 - .NET 10 SDK to build the plugin.
-- A Vulkan 1.3-capable GPU and driver. Software rasterizers are rejected.
+- A Vulkan 1.3-capable GPU and driver. The renderer's API target is 1.3; the Vortice.Vulkan 3.3.0 binding is
+  generated from Vulkan 1.4.363 headers, but no 1.4-only feature is required. Software rasterizers are rejected.
 - On Linux, Pulsar's LinuxCompat plugin supplies the SDL3 window.
 
 ## Build
