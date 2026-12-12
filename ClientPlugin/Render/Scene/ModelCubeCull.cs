@@ -80,8 +80,15 @@ internal sealed unsafe partial class ModelPass
     // A2 culling experiment: let the TLAS emitter use the main view's per-block list 1. Off by default because blocks
     // hidden from the camera can still cast RT shadows or appear in reflections; A/B with VULKAN_RT_CULL=1.
     public static readonly bool RtCullEnabled = Environment.GetEnvironmentVariable("VULKAN_RT_CULL") == "1";
-    public ulong CubeVisibleIndices => RtCullEnabled ? CubeIndicesAddress : 0;
-    public ulong CubeVisibleCounts => RtCullEnabled ? CubeCountsAddress : 0;
+    public static readonly uint RtCullAge =
+        uint.TryParse(Environment.GetEnvironmentVariable("VULKAN_RT_CULL_AGE"), out var cullAge)
+            ? Math.Min(cullAge, 255u)
+            : 30u;
+    // Per-block visibility word: bit 0 = visible, bits 1..8 = frames since last visible (written by CubeCull phase 2).
+    // The TLAS emitter keeps blocks while age <= RtCullAge, so a one-frame occlusion change cannot make an RT
+    // shadow/reflection flicker. Reusing the visibility buffer avoids a second pointer/buffer.
+    public ulong CubeAgeAddress =>
+        RtCullEnabled && cubeCullThisFrame ? cubeVisibility?.DeviceAddress ?? 0 : 0;
     private static bool rtCullLogged;
 
     private static bool IsBlockActor(in GpuSceneActor state) =>
@@ -196,7 +203,7 @@ internal sealed unsafe partial class ModelPass
         cubeCounts = GpuBuffer.Create(context, (ulong)cubeJobs.Count * 8ul,
             VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst, hostVisible: false);
         cubeJobBuffer.DebugName = "cube cull jobs";
-        cubeVisibility.DebugName = "cube visibility";
+        cubeVisibility.DebugName = "cube visibility/age";
         cubeIndices.DebugName = "cube visible indices";
         cubeCounts.DebugName = "cube visible counts";
         // Unknown visibility after a rebuild: every block goes through the phase 2 test once (like the actor-level
@@ -229,7 +236,8 @@ internal sealed unsafe partial class ModelPass
         if (!rtCullLogged && RtCullEnabled)
         {
             rtCullLogged = true;
-            RenderLog.Info("Ray tracing: TLAS culling from the main-view per-block visible list (VULKAN_RT_CULL=1)");
+            RenderLog.Info($"Ray tracing: TLAS visibility-age culling enabled (VULKAN_RT_CULL=1, " +
+                           $"keep hidden blocks {RtCullAge} frames)");
         }
     }
 

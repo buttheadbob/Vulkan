@@ -87,24 +87,19 @@ struct PushConstants
     uint* work;                 // [0..2] indirect dispatch args (x = chunks), [3] pad, then uint2 (actor, chunk) items from uint 4
     uint workCapacity;          // item capacity of `work`
     uint diagnostics;           // 1: also count instances by kind / distance (counter[2..8])
-    uint64_t cubeIndices;       // main-view per-block list 1 (uint*); 0 = emit every block
-    uint64_t cubeCounts;        // per cube job: list 1 count, list 2 count
+    uint64_t cubeAges;          // per-block frames since last visible (uint*); 0 = emit every block
+    uint cubeAgeMax;            // keep blocks with age <= this (hysteresis)
+    uint cubeAgePad;
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
 
 static const uint TREE_JOB_FLAG = 0x80000000u;
 
-bool useCubeList(SceneActor actor, BlasEntry entry)
+bool useCubeAge(SceneActor actor, BlasEntry entry)
 {
     return (entry.flags & 1u) == 0u && actor.instances != 0 && actor.cubeJob != 0 &&
-           (actor.cubeJob & TREE_JOB_FLAG) == 0 && push.cubeCounts != 0 && push.cubeIndices != 0;
-}
-
-uint cubeListCount(SceneActor actor)
-{
-    uint* counts = (uint*)push.cubeCounts;
-    return min(counts[(actor.cubeJob - 1u) * 2u], actor.instanceCount);
+           (actor.cubeJob & TREE_JOB_FLAG) == 0 && push.cubeAges != 0;
 }
 
 static const float3 PACKED_DIR[6] =
@@ -201,11 +196,8 @@ void instancesMain(uint3 id : SV_DispatchThreadID)
     // One work item per chunk of 64 instances: emitMain (one 64-thread group per chunk) writes them in parallel. The
     // old single thread per actor looped over every instance of a grid's block type serially (~1 ms for 115k blocks).
     // A merged BLAS already contains every block of this actor: one TLAS instance for the whole actor.
-    // Cube-list culling emits only the blocks in the main view's phase-1 visible list.
-    bool cubeList = useCubeList(actor, entry);
+    // Age culling is applied per block in emitMain; the plan still visits every block.
     uint count = (entry.flags & 1u) != 0u ? 1u : (actor.instances == 0 ? 1u : actor.instanceCount);
-    if (cubeList)
-        count = cubeListCount(actor);
     if (count == 0)
         return;
     uint chunks = (count + 63u) / 64u;
@@ -250,9 +242,7 @@ void emitMain(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
         }
         return;
     }
-    bool cubeList = useCubeList(actor, entry);
-    uint visibleCount = cubeList ? cubeListCount(actor) : actor.instanceCount;
-    if (i >= visibleCount)
+    if (i >= actor.instanceCount)
         return;
     if ((actor.flags & 16u) != 0)
     {
@@ -265,15 +255,16 @@ void emitMain(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
              entry.emissive, 0u);
         return;
     }
-    uint blockIndex = i;
-    if (cubeList)
+    // Hysteresis: a block stays in the TLAS for cubeAgeMax frames after it was last visible, so a one-frame
+    // occlusion change cannot make an RT shadow/reflection flicker. The total check also guards a stale job/range.
+    if (useCubeAge(actor, entry))
     {
-        blockIndex = ((uint*)push.cubeIndices)[actor.cubeIndexOffset + i];
-        if (blockIndex >= actor.instanceCount)
+        uint ageIndex = actor.cubeIndexOffset + i;
+        if (ageIndex >= actor.cubeIndexTotal || (((uint*)push.cubeAges)[ageIndex] >> 1) > push.cubeAgeMax)
             return;
     }
     CubeInstance* cubes = (CubeInstance*)actor.instances;
-    CubeInstance cube = cubes[actor.instanceStart + blockIndex];
+    CubeInstance cube = cubes[actor.instanceStart + i];
     float4 packed = cube.translationAndRot;
     int dir = (int)packed.w;
     float3 forward = PACKED_DIR[dir / 6];

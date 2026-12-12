@@ -224,10 +224,11 @@ surfaces and glass
 `VULKAN_RT=0/1`, `VULKAN_RT_SHADOWS=<0..3>`, `VULKAN_RT_REFLECTIONS=<0..3>`, `VULKAN_RTAO=<0..3>`, `VULKAN_DEBUG_RT=1`, debug views 30-36
 (34/35 glass reflection weight/raw, 36 primary rays through the reflection hit shading, 41 the same as a split
 screen against the normal image).
-Experimental A2/TLAS tests (default off; **negative results, do not enable for normal play**): `VULKAN_RT_MERGED=1`
-merges each block actor into one BLAS (measured slower, 15.0 vs 12.0 ms in the cruiser view; `VULKAN_RT_MERGED_MAX`
-and `VULKAN_RT_MERGED_STABLE` tune it), and `VULKAN_RT_CULL=1` culls TLAS instances from the main-view per-block list
-(~0.2 ms, but RT shadows/reflections flicker because the list is one frame stale). See `Docs/Roadmap.md`.
+Experimental A2/TLAS tests (default off): `VULKAN_RT_MERGED=1` merges each block actor into one BLAS (measured
+slower, 15.0 vs 12.0 ms in the cruiser view; `VULKAN_RT_MERGED_MAX` / `VULKAN_RT_MERGED_STABLE` tune it), and
+`VULKAN_RT_CULL=1` culls TLAS instances after a block has been hidden for `VULKAN_RT_CULL_AGE` frames (default 30;
+visibility-age hysteresis; 80.6k -> 45.7k blocks, ~0.2 ms, stable in an 8-frame RT series). Both are awaiting the
+user's in-game check; merged is slower. See `Docs/Roadmap.md`.
 More test switches (2026-10-31): `VULKAN_HDR=0/1`, `VULKAN_TONEMAPPER=0/1/2`, `VULKAN_VOLUMETRIC=<0..3>`,
 `VULKAN_VOLUMETRIC_STRENGTH=<x>`, `VULKAN_AO_POWER=<x>`, `VULKAN_AO_SUNLIT=<x>`, `VULKAN_NO_PROBE_PREFILTER=1`,
 `VULKAN_AMBIENT_FORWARD=1`, `VULKAN_PROBE_NO_SUN=1`, `VULKAN_PROBE_NO_AMBIENT=1`, `VULKAN_DEBUG_MODEL=<name part>`

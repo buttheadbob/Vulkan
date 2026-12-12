@@ -67,7 +67,7 @@ struct PushConstants
     uint64_t actors;     // this frame's SceneActor array (stride ActorStride)
     CubeCullJob* jobs;
     CubeCullParams* params;
-    uint* visibility;    // per block: visible last frame (persistent)
+    uint* visibility;    // per block: bit 0 = visible, bits 1..8 = frames since last visible (persistent)
     uint* indices;       // list 1 [0, indexTotal), list 2 [indexTotal, 2 * indexTotal)
     uint* counts;        // per job: list 1 count, list 2 count
     uint actorStride;
@@ -207,7 +207,7 @@ void cullMain(uint3 id : SV_DispatchThreadID)
     uint visibilityIndex = job.indexOffset + id.x;
     if (push.phase == 1)
     {
-        if (!inFrustum || push.visibility[visibilityIndex] == 0u)
+        if (!inFrustum || (push.visibility[visibilityIndex] & 1u) == 0u)
             return;
         uint slot;
         InterlockedAdd(push.counts[id.y * 2u], 1u, slot);
@@ -215,16 +215,19 @@ void cullMain(uint3 id : SV_DispatchThreadID)
         return;
     }
 
-    // Phase 2: record visibility; append blocks that phase 1 did not draw.
+    // Phase 2: record visibility and the TLAS hysteresis age in the same word; append blocks that phase 1 did not
+    // draw. bit 0 = visible, bits 1..8 = frames since last visible.
+    uint previous = push.visibility[visibilityIndex];
+    bool wasVisible = (previous & 1u) != 0u;
+    uint age = previous >> 1;
     if (!inFrustum)
     {
-        push.visibility[visibilityIndex] = 0u;
+        push.visibility[visibilityIndex] = min(age + 1u, 255u) << 1;
         return;
     }
     bool visible = params.debugMode != 0 || !occludedByHiZ(params, center, radius);
-    uint previous = push.visibility[visibilityIndex];
-    push.visibility[visibilityIndex] = visible ? 1u : 0u;
-    if (!visible || previous != 0u)
+    push.visibility[visibilityIndex] = visible ? 1u : (min(age + 1u, 255u) << 1);
+    if (!visible || wasVisible)
         return;
     uint slot2;
     InterlockedAdd(push.counts[id.y * 2u + 1u], 1u, slot2);

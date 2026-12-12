@@ -1374,7 +1374,7 @@ public sealed class VulkanRender : IMyRender
                 cpuProfiler?.Mark("tlas-inputs");
                 accelerationStructures.RecordTlas(commands, frameLoop.FrameSlot, tlasActors, tlasActorCount, tlasTable,
                     tlasCapacity, (Vector3)(camera.Position - modelPass.RenderOrigin),
-                    modelPass.CubeVisibleIndices, modelPass.CubeVisibleCounts);
+                    modelPass.CubeAgeAddress, ModelPass.RtCullAge);
                 ProfileMark("tlas");
             }
             modelPass.RecordShadow(commands, camera, gpuProfiler != null || cpuProfiler != null ? ProfileMark : null,
