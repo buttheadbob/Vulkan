@@ -22,6 +22,16 @@ internal struct GenericInstanceGpu
     public const int Size = 64;
 }
 
+// Raw 64-byte MyCubeInstanceData view for span casts (first 32 bytes are bone bytes the static cube path ignores).
+[StructLayout(LayoutKind.Sequential)]
+internal struct CubeInstanceRaw
+{
+    public Vector4 Bones0;
+    public Vector4 Bones1;
+    public Vector4 TranslationAndRot;
+    public Vector4 ColorMaskHsv;
+}
+
 // CPU-side copy of the two MyCubeInstanceData fields the merged-BLAS builder needs (the first 32 bytes
 // are bone bytes the static cube path ignores). Must match Shaders/Scene/Model.slang CubeInstance.
 [StructLayout(LayoutKind.Sequential)]
@@ -231,7 +241,7 @@ internal sealed class InstanceBuffers : IDisposable
                     if (data.Count == 0)
                     {
                         buffer.CubeData = null;
-                        Replace(buffer, null, CubeStride, 0);
+                        Replace(buffer, ReadOnlySpan<byte>.Empty, CubeStride, 0);
                         continue;
                     }
 
@@ -240,16 +250,23 @@ internal sealed class InstanceBuffers : IDisposable
                         throw new InvalidOperationException($"MyCubeInstanceData is {size} bytes, expected {CubeStride}");
 
                     var raw = MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(data));
-                    var cubeData = new CubeInstanceCpu[data.Count];
-                    for (var i = 0; i < cubeData.Length; i++)
+                    // The CPU transform/paint copy is only needed by the experimental merged-BLAS path; normal runs
+                    // stage the raw span directly and allocate nothing.
+                    if (AccelerationStructures.MergedEnabled)
                     {
-                        cubeData[i].TranslationAndRot = MemoryMarshal.Read<Vector4>(raw.Slice(i * CubeStride + 32, 16));
-                        cubeData[i].ColorMaskHsv = MemoryMarshal.Read<Vector4>(raw.Slice(i * CubeStride + 48, 16));
+                        var rawInstances = MemoryMarshal.Cast<byte, CubeInstanceRaw>(raw);
+                        var cubeData = new CubeInstanceCpu[rawInstances.Length];
+                        for (var i = 0; i < cubeData.Length; i++)
+                        {
+                            cubeData[i].TranslationAndRot = rawInstances[i].TranslationAndRot;
+                            cubeData[i].ColorMaskHsv = rawInstances[i].ColorMaskHsv;
+                        }
+                        buffer.CubeData = cubeData;
                     }
-                    buffer.CubeData = cubeData;
+                    else
+                        buffer.CubeData = null;
                     buffer.GenericData = null;
-                    var bytes = raw.ToArray();
-                    Replace(buffer, bytes, CubeStride, data.Count);
+                    Replace(buffer, raw, CubeStride, data.Count);
                 }
                 else if (generic != null)
                 {
@@ -258,7 +275,7 @@ internal sealed class InstanceBuffers : IDisposable
                     {
                         buffer.GenericData = null;
                         buffer.CubeData = null;
-                        Replace(buffer, null, 32, 0);
+                        Replace(buffer, ReadOnlySpan<byte>.Empty, 32, 0);
                         continue;
                     }
 
@@ -276,7 +293,7 @@ internal sealed class InstanceBuffers : IDisposable
 
                     buffer.GenericData = converted;
                     buffer.CubeData = null;
-                    var bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<GenericInstanceGpu>(converted)).ToArray();
+                    var bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<GenericInstanceGpu>(converted));
                     if (Environment.GetEnvironmentVariable("VULKAN_DEBUG_INSTANCES") == "1" && debugGenericLogged < 5)
                     {
                         debugGenericLogged++;
@@ -295,14 +312,14 @@ internal sealed class InstanceBuffers : IDisposable
         }
     }
 
-    private void Replace(InstanceBuffer buffer, byte[] data, int stride, int count)
+    private void Replace(InstanceBuffer buffer, ReadOnlySpan<byte> data, int stride, int count)
     {
         var old = buffer.Buffer;
         buffer.Stride = stride;
         buffer.Count = count;
         buffer.Buffer = null;
 
-        if (data != null)
+        if (data.Length != 0)
         {
             var gpuBuffer = GpuBuffer.Create(context, (ulong)data.Length,
                 VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst, hostVisible: false);
