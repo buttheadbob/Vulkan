@@ -7,13 +7,20 @@
 
 ## Start here
 
-**Working status (updated 2026-11-04).** The renderer is feature-complete against stock for everything the game
+**Working status (updated 2026-12-08).** The renderer is feature-complete against stock for everything the game
 sends through the render-message boundary except video playback, and goes beyond stock with TAA/temporal upscaling,
 ray-traced shadows/AO/reflections, volumetric lighting, HDR10 output and a tonemapper choice. Linux (RADV, RX 7900 XTX)
-is the only tested platform. Per-phase status is in [Phases](#phases); what the user still has to verify in game is the
+is the only tested platform. The plugin currently builds and starts against Space Engineers build **1.211.019**
+(2026-12-08 game-update compatibility fix, see the session log). Per-phase status is in [Phases](#phases); what the user still has to verify in game is the
 [User check list](#user-check-list); the history of every session is in the [Session log](#session-log).
 
 **What was worked on last.**
+- 2026-12-08 (game-update compatibility, user present): Space Engineers build **1.211.019** changed the
+  `MyRenderDeviceSettings` constructor. `VulkanRender.DefaultSettings` now uses the new parameter order
+  (`settingsMandatory`, then `DRSSettingsPresets`; `useStereoRendering` is no longer a constructor parameter, and the
+  new optional `initParallel` defaults to true). Local `dotnet build Vulkan.sln -c Debug` is clean, Pulsar compiles
+  the plugin, initializes 3 plugins and starts the Vulkan renderer (device created, RT + HDR active). No renderer
+  behaviour changed. The 2026-11-04 fidelity/lighting session below is still the last rendering work.
 - 2026-11-04 (fidelity + lighting-regression session, user present, all A1-follow-up; **A2 has NOT started**): in order: LCD reflections
   show the screen content (per-actor RT geometry variants); desk speckle (gloss filter in the composite); curved-block reflection facets
   (no geometric-normal lookup); block lamps missing (`SceneLights` sort bug, uploaded list was unsorted); camera-centred probe no longer
@@ -1279,6 +1286,17 @@ Temporary lighting diagnostics and the flip env flags were removed. No shadow wo
 
 ## Session log
 
+- **2026-12-08 (game update 1.211.019 broke the plugin build)** — Pulsar reported `CS1503`/`CS9174` in
+  `VulkanRender.DefaultSettings`. The game's new `VRageRender.MyRenderDeviceSettings` constructor (in `VRage.dll`) is
+  `(int adapter, MyWindowModeEnum windowMode, int width, int height, int refreshRate, int vsync, bool settingsMandatory,
+  MyDRSSettings[] drsSettingsPresets, bool initParallel = true, float spriteMainViewportScale = 1)`. The old call passed
+  `false, false, [presets]` (the old `useStereoRendering`/`settingsMandatory`/presets order); the new signature made
+  argument 8 the presets array and argument 9 `initParallel`, hence the two errors. Fixed with named arguments:
+  `settingsMandatory: false, drsSettingsPresets: [three presets]`; `UseStereoRendering` is still a settings field but is
+  no longer a constructor parameter, so the default (off) is unchanged. Verified: `dotnet build Vulkan.sln -c Debug` has
+  0 warnings/errors; a `./Interim.bin -sources` run compiles the plugin, logs `Initializing 3 plugins`, selects the
+  RX 7900 XTX (RADV), enables RT and HDR10 output, and creates the device. `Reference/Decompiled` predates this update;
+  re-decompile if a future change is not explained by the installed assemblies.
 - **2026-11-04 (jagged lines = quarter-resolution RT GI)** - User (doorway screenshot, 4K): lines along bevels/grooves are jagged and
   dashed, "I thought we dealt with this". TAA/FXAA were on (config: Taa true, Fxaa true; TAA verified active: 10 % of pixels differ from the
   VULKAN_NO_TAA frame). Bisect at the user's saved view (character camera): `VULKAN_RT_SHADOWS=0`, `VULKAN_RT_REFLECTIONS=0`, no SSAO changed

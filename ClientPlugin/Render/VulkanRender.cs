@@ -379,8 +379,9 @@ public sealed class VulkanRender : IMyRender
         var size = adapter.DesktopBounds.Width > 0
             ? new Vector2I(adapter.DesktopBounds.Width, adapter.DesktopBounds.Height)
             : new Vector2I(1280, 720);
-        return new MyRenderDeviceSettings(0, MyWindowModeEnum.FullscreenWindow, size.X, size.Y, 0, 1, false, false,
-            [new MyDRSSettings(), new MyDRSSettings(), new MyDRSSettings()]);
+        return new MyRenderDeviceSettings(0, MyWindowModeEnum.FullscreenWindow, size.X, size.Y, 0, 1,
+            settingsMandatory: false,
+            drsSettingsPresets: [new MyDRSSettings(), new MyDRSSettings(), new MyDRSSettings()]);
     }
 
     public void DisposeDevice()
