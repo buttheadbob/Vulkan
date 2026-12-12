@@ -75,9 +75,9 @@ binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only 
    ModelDetail 1 vs 4 made no difference), RT GI 4.2, AO 1.9, TLAS ~0.85 (was 1.6), volumetric 1.9, shadows ~2.0,
    cull 0.21 + occlusion-cull 0.25 (was 0.9 + 0.6), probe ~0.38 avg (1.5-3 ms on face frames; the largest face is
    0.47M triangles/3.9k parts after min-angular culling, was 3.55M/41k). **A1 is complete**; its only carry-overs are
-   probe face LOD/static cache (A3-dependent) and the bucket/array right-sizing watch. Cull-skip for still scenes
-   (~0.46 ms potential) and per-instance TLAS plan-pass parallelization (~0.4 ms emit) are optional micro-optimizations,
-   not A1 blockers. Ideas, biggest first: per-grid merged BLAS instead of one TLAS instance per block (50k+ instances
+   probe face LOD/static cache (A3-dependent) and the bucket/array right-sizing watch. The remaining A1-scope ideas are
+   optional micro-optimizations (see *Optional micro-optimizations* below), not A1 blockers. Ideas, biggest first:
+   per-grid merged BLAS instead of one TLAS instance per block (50k+ instances
    within 150 m of the camera is why ray cost explodes; also cuts the TLAS build and enables RT on bigger grids); fewer
    triangles in the opaque pass (cluster/hierarchical culling, meshlet LOD, interior-block hiding); the probe face
    rendering (coarser LOD or static-cache the probe in a still scene); a Radeon Raytracing Analyzer/RGP capture would
@@ -102,6 +102,20 @@ binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only 
 5. **Blocked on the user:** video playback (needs a decoder decision: own FFmpeg/Media Foundation or a LinuxCompat API),
    and the Windows test pass (needs a Windows machine). **.NET Framework / Pulsar Legacy support is dropped for good
    (user, 2026-11-03)**: net10 only.
+
+**Optional micro-optimizations (review when time permits).** These are not A1 blockers and are not on the dependency
+path; they are small, isolated wins to revisit between larger phases:
+- **Cull-skip for still scenes** — skip the main/occlusion/probe cull dispatches when the camera and all actor state are
+  unchanged; upper bound ~0.46 ms (cull 0.21 + occlusion 0.25 after the device-local buffer fix). Needs careful
+  invalidation (dynamic actors, lights, LOD, shadow cascades).
+- **Per-instance TLAS plan-pass parallelization** — the emit is already one group per 64-instance chunk (GPU emit
+  0.98 -> 0.40 ms); parallelizing the per-actor plan pass is a ~0.4 ms total-emit micro-optimization.
+- **Probe face LOD / static cache** — deferred to A3: coarser probe LOD needs A3's cluster/LOD work; a still-scene
+  static cache is possible but must invalidate on dynamic actors and lights.
+- **Bucket/array right-sizing watch** — monitor the `Draw buckets` log in dense worlds; no action unless truncation appears.
+- **.NET 10 / C# 14 per-file pass** — apply when touching a file or when CPU becomes the limit; CPU frame is
+  ~2.4-2.6 ms vs ~24 ms GPU.
+- **spirv-opt** — closed; unusable on the BDA-pointer shaders.
 
 **Known gaps / limits.** Particle depth
 collision uses the depth buffer only; Exposure in the user's saved config is 1.0 (check the file if daytime looks dark);
@@ -879,7 +893,7 @@ CometWorks/linux-compat) into a scratch dir such as `/tmp/vk-research/`; never v
 Rule: a feature starts only when everything it consumes exists. Items inside a phase are independent unless noted.
 
 **Phase A - baseline speed (nothing else depends on being slow; everything benefits).**
-- A1 (**done 2026-11-03**; final status in the session log): device-local host buffers, persistent actor array + delta uploads, draw-bucket right-sizing, probe min-angular culling, TLAS parallel emit (per-actor plan + per-chunk indirect emit; GPU emit 0.98 -> 0.40 ms, TLAS section 1.6 -> ~0.85 ms), .NET 10 hot paths where profiled, spirv-opt closed (unusable on the BDA-pointer shaders). Final status: complete except probe face LOD (deferred to A3) and the bucket/array right-sizing watch; cull-skip for still scenes and per-instance TLAS plan-pass parallelization were left as optional micro-optimizations, not A1 blockers.
+- A1 (**done 2026-11-03**; final status in the session log): device-local host buffers, persistent actor array + delta uploads, draw-bucket right-sizing, probe min-angular culling, TLAS parallel emit (per-actor plan + per-chunk indirect emit; GPU emit 0.98 -> 0.40 ms, TLAS section 1.6 -> ~0.85 ms), .NET 10 hot paths where profiled, spirv-opt closed (unusable on the BDA-pointer shaders). Final status: complete except probe face LOD (deferred to A3) and the bucket/array right-sizing watch; cull-skip for still scenes and per-instance TLAS plan-pass parallelization are optional micro-optimizations (see *Optional micro-optimizations* in *Start here*), not A1 blockers.
 - A2: per-grid merged BLAS (needs: stable grid identity + change tracking, build budget, compaction). Unlocks cheaper RT shadows/AO/reflections/GI and bigger RT ranges; required before RT GI probes (D3).
 - A3: opaque-pass triangle reduction (6.3M triangles / 8.4 ms in the dense ship view): meshoptimizer-style clusters, hierarchical/cluster culling, interior-block hiding; visibility buffer later. Needs A1's dirty tracking. Also feeds RT proxies for A2.
 - A4: async compute queue + frame graph (resource aliasing, overlap of RT/cull/skinning with raster). Required by frame generation (C) and useful for D.
