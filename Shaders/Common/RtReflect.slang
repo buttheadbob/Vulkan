@@ -265,6 +265,7 @@ float3 traceRadiance(FrameConstants* frame, float3 origin, float3 direction, boo
     hit = true;
 
     RtGeometry geometry = frame->rtGeometry[geometryBase + query.CommittedGeometryIndex()];
+    bool merged = (geometry.flags & 1u) != 0u;
     uint* indices = (uint*)geometry.indices;
     RtVertex* vertices = (RtVertex*)geometry.vertices;
     uint first = geometry.firstIndex + query.CommittedPrimitiveIndex() * 3u;
@@ -277,6 +278,12 @@ float3 traceRadiance(FrameConstants* frame, float3 origin, float3 direction, boo
     float3 localNormal = unpackRtNormal(v0.normal) * weights.x + unpackRtNormal(v1.normal) * weights.y +
                          unpackRtNormal(v2.normal) * weights.z;
     float3x4 objectToWorld = query.CommittedObjectToWorld3x4();
+    if (merged)
+    {
+        // The block transform is baked into the BLAS geometry; the hit normal still needs its rotation.
+        float3x3 localToActor = float3x3(geometry.local0.xyz, geometry.local1.xyz, geometry.local2.xyz);
+        localNormal = mul(localToActor, localNormal);
+    }
     float3 hitNormal = normalize(mul((float3x3)objectToWorld, localNormal));
     if (dot(hitNormal, direction) > 0.0)
         hitNormal = -hitNormal;
@@ -296,11 +303,14 @@ float3 traceRadiance(FrameConstants* frame, float3 origin, float3 direction, boo
     uint slot = query.CommittedInstanceIndex() * 2u;
     float4 emissiveState = frame->rtInstanceColors != nullptr ? frame->rtInstanceColors[slot + 1u] : float4(1, 1, 1, 1);
     // Paint (stock ColorizeGray, as Scene/Model.slang): the instance's colorMaskHsv + the global ColorizeHSV, weighted
-    // by the Extensions coloring channel with metalness removed.
-    if (geometry.extensions != 0u && frame->rtInstanceColors != nullptr)
+    // by the Extensions coloring channel with metalness removed. A merged BLAS has one TLAS instance per actor, so the
+    // per-block paint comes from the geometry record instead of the per-instance color table.
+    float4 instancePaint = frame->rtInstanceColors != nullptr ? frame->rtInstanceColors[slot] : float4(0, 0, 0, 0);
+    float4 paintState = merged ? geometry.paint : instancePaint;
+    if (geometry.extensions != 0u && (merged || frame->rtInstanceColors != nullptr))
     {
         float coloring = extras.w * saturate(1.0 - saturate(metalness - 0.4) / 0.3);
-        float3 paintMask = frame->rtInstanceColors[slot].xyz + frame->colorizeHsv.xyz;
+        float3 paintMask = paintState.xyz + frame->colorizeHsv.xyz;
         colorMetal.rgb = paintColorizeGray(colorMetal.rgb, paintMask, coloring);
     }
     float3 albedo = colorMetal.rgb * (1.0 - metalness);

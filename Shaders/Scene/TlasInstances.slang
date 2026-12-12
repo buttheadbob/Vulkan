@@ -66,7 +66,7 @@ struct BlasEntry // ModelPass.PrepareTlasInputs (32 bytes)
 {
     uint64_t blas;
     uint geometryBase;          // first RtGeometry entry of the BLAS (instance custom index)
-    uint pad;
+    uint flags;                 // 1: merged BLAS (one instance for all block instances)
     float4 emissive;            // rgb: ColorMul, w: emissivity of the actor (RT reflection hits)
 };
 
@@ -184,7 +184,8 @@ void instancesMain(uint3 id : SV_DispatchThreadID)
         return;
     // One work item per chunk of 64 instances: emitMain (one 64-thread group per chunk) writes them in parallel. The
     // old single thread per actor looped over every instance of a grid's block type serially (~1 ms for 115k blocks).
-    uint count = actor.instances == 0 ? 1u : actor.instanceCount;
+    // A merged BLAS already contains every block of this actor: one TLAS instance for the whole actor.
+    uint count = (entry.flags & 1u) != 0u ? 1u : (actor.instances == 0 ? 1u : actor.instanceCount);
     if (count == 0)
         return;
     uint chunks = (count + 63u) / 64u;
@@ -210,6 +211,16 @@ void emitMain(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     SceneActor actor = push.actors[index];
     uint64_t blas = entry.blas;
     uint geometryBase = entry.geometryBase;
+    if ((entry.flags & 1u) != 0u)
+    {
+        // Merged BLAS: the geometry is in actor-local space (each block already carries its transform).
+        if (i == 0)
+        {
+            float3x3 identity = float3x3(float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1));
+            emit(identity, float3(0, 0, 0), actor, blas, geometryBase, actor.colorMaskHsv, entry.emissive, 1u);
+        }
+        return;
+    }
     if (actor.instances == 0)
     {
         if (i == 0)

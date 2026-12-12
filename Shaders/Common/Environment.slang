@@ -16,7 +16,7 @@ public struct GpuLight
 };
 
 // Phase 6: one entry per BLAS geometry (TLAS instance custom index = the BLAS's first entry, + geometry index).
-// Must match AccelerationStructures.RtGeometryInfo (32 bytes).
+// Must match AccelerationStructures.RtGeometryInfo (112 bytes).
 public struct RtGeometry
 {
     public uint64_t vertices;      // 32-byte model vertices (float4 position, float2 uv, ...)
@@ -25,6 +25,16 @@ public struct RtGeometry
     public uint alphamask;         // bindless slot, 0 = opaque
     public uint colorMetal;        // bindless slot of the ColorMetal texture (RT reflections), 0 = unknown
     public uint extensions;        // bindless slot of the Extensions texture (paint coloring in .w), 0 = none
+    // A2 merged BLAS: one geometry per (block, part). The TLAS instance is the whole actor, so the block's
+    // paint and local-to-actor rotation cannot come from the per-instance color table.
+    public float4 paint;           // xyz: block ColorMaskHSV
+    public float4 local0;          // block local-to-actor rows (rotation + translation)
+    public float4 local1;
+    public float4 local2;
+    public uint flags;             // 1: merged geometry (paint/local rows valid)
+    public uint pad0;
+    public uint pad1;
+    public uint pad2;
 };
 
 public struct FrameConstants

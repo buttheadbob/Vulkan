@@ -17,6 +17,16 @@ binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only 
 [User check list](#user-check-list); the history of every session is in the [Session log](#session-log).
 
 **What was worked on last.**
+- 2026-12-12 (A2 first slice, experimental; user present): implemented a per-actor merged BLAS behind
+  `VULKAN_RT_MERGED=1` (one geometry per block/opaque part, per-block `transformData`, per-geometry paint/rotation
+  for hit shading, one TLAS instance per actor). It is functionally correct (normal view and debug view 36; no
+  validation/device faults) and cuts TLAS block instances from 80.6k to 10.4k, but it is **slower**: GPU 15.0 vs
+  12.0 ms in the user's cruiser view; RT GI 3.54 vs 1.79, SSAO 0.86 vs 0.57, RT shadow mask 0.74 vs 0.42,
+  RT reflections 0.41 vs 0.23. A max-64-block cap is still 13.9 vs 12.0 ms. The per-block TLAS is more
+  traversal-efficient here; the merged BLAS has many geometries/transforms and loses top-level per-block culling.
+  **Default off**; next design is a pre-transformed merged vertex buffer with one geometry per part (fewer
+  geometries, no transformData) or spatial cluster BLAS (64-256 blocks), otherwise pivot to TLAS relevance culling.
+  Details and test flags: session log.
 - 2026-12-08 (game-update compatibility, user present): Space Engineers build **1.211.019** changed the
   `MyRenderDeviceSettings` constructor. `VulkanRender.DefaultSettings` now uses the new parameter order
   (`settingsMandatory`, then `DRSSettingsPresets`; `useStereoRendering` is no longer a constructor parameter, and the
@@ -78,7 +88,9 @@ binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only 
    probe face LOD/static cache (A3-dependent) and the bucket/array right-sizing watch. The remaining A1-scope ideas are
    optional micro-optimizations (see *Optional micro-optimizations* below), not A1 blockers. Ideas, biggest first:
    per-grid merged BLAS instead of one TLAS instance per block (50k+ instances
-   within 150 m of the camera is why ray cost explodes; also cuts the TLAS build and enables RT on bigger grids); fewer
+   within 150 m of the camera is why ray cost explodes; also cuts the TLAS build and enables RT on bigger grids;
+   2026-12-12 first slice was slower, 15.0 vs 12.0 ms - see A2/session log, next design: pre-transformed merged
+   vertices / one geometry per part, or spatial clusters); fewer
    triangles in the opaque pass (cluster/hierarchical culling, meshlet LOD, interior-block hiding); the probe face
    rendering (coarser LOD or static-cache the probe in a still scene); a Radeon Raytracing Analyzer/RGP capture would
    show the BVH/traversal cost directly.
@@ -894,7 +906,7 @@ Rule: a feature starts only when everything it consumes exists. Items inside a p
 
 **Phase A - baseline speed (nothing else depends on being slow; everything benefits).**
 - A1 (**done 2026-11-03**; final status in the session log): device-local host buffers, persistent actor array + delta uploads, draw-bucket right-sizing, probe min-angular culling, TLAS parallel emit (per-actor plan + per-chunk indirect emit; GPU emit 0.98 -> 0.40 ms, TLAS section 1.6 -> ~0.85 ms), .NET 10 hot paths where profiled, spirv-opt closed (unusable on the BDA-pointer shaders). Final status: complete except probe face LOD (deferred to A3) and the bucket/array right-sizing watch; cull-skip for still scenes and per-instance TLAS plan-pass parallelization are optional micro-optimizations (see *Optional micro-optimizations* in *Start here*), not A1 blockers.
-- A2: per-grid merged BLAS (needs: stable grid identity + change tracking, build budget, compaction). Unlocks cheaper RT shadows/AO/reflections/GI and bigger RT ranges; required before RT GI probes (D3).
+- A2: per-grid merged BLAS (**first slice 2026-12-12, experimental, default off**). Implemented per-actor merged BLAS with one geometry per (block, opaque part) and per-block `transformData`: 670 actors merged, TLAS block instances 80.6k -> 10.4k, visually correct, but **slower** (GPU 15.0 vs 12.0 ms; max-64 cap 13.9 vs 12.0; RT GI 3.54 vs 1.79, SSAO 0.86 vs 0.57, shadow mask 0.74 vs 0.42, reflections 0.41 vs 0.23). The per-block TLAS is more traversal-efficient; many geometries/transforms lose top-level culling. **Next:** pre-transformed merged vertex buffer with one geometry per part (per-primitive block lookup) or spatial cluster BLAS (64-256 blocks); if neither pays off, pivot to TLAS relevance/instance culling. Still needs stable identity/change tracking, build budget and compaction. Required before RT GI probes (D3) only if this design works.
 - A3: opaque-pass triangle reduction (6.3M triangles / 8.4 ms in the dense ship view): meshoptimizer-style clusters, hierarchical/cluster culling, interior-block hiding; visibility buffer later. Needs A1's dirty tracking. Also feeds RT proxies for A2.
 - A4: async compute queue + frame graph (resource aliasing, overlap of RT/cull/skinning with raster). Required by frame generation (C) and useful for D.
 
@@ -1304,6 +1316,27 @@ Temporary lighting diagnostics and the flip env flags were removed. No shadow wo
 
 ## Session log
 
+- **2026-12-12 (A2 first slice: merged BLAS, experimental; user present)** — Implemented the first A2 slice behind
+  `VULKAN_RT_MERGED=1`: a per-actor merged BLAS for cube-instance block actors. It uses one geometry per
+  (block, opaque part), a per-block `VkTransformMatrixKHR` via `VkAccelerationStructureGeometryTrianglesDataKHR::
+  transformData`, one TLAS instance per actor (identity local transform), and extends `RtGeometryInfo` to 112 bytes
+  with per-geometry paint and local-to-actor rows for the hit normal. `TlasInstances.slang` gets a merged flag;
+  per-block TLAS emission remains the fallback. CPU cube copies are kept in `InstanceBuffers` for the build; the
+  build queue is throttled to one merged BLAS per frame and capped (initially 8192 geometries, 1.5M triangles), with
+  `VULKAN_RT_MERGED_STABLE` (default 20) and `VULKAN_RT_MERGED_MAX` (default 8192) for testing. No compaction or
+  geometry-record reuse yet; the geometry table is append-only for this experiment. Scan/selection initially failed
+  twice: actors with texture changes were excluded (removed: resolve per-actor textures in the merged records), and
+  the camera distance compared camera-relative actor bounds with the absolute camera (fixed by accepting either
+  space). **Result:** 670 merged actors; TLAS block instances 80.6k -> 10.4k (full merge) and 58.4k with
+  `VULKAN_RT_MERGED_MAX=64`; normal and debug-view-36 images correct; no validation/device faults. **Performance is
+  worse:** full merge GPU 15.0 vs 12.0 ms (RT GI 3.54 vs 1.79, SSAO 0.86 vs 0.57, RT shadow mask 0.74 vs 0.42,
+  reflections 0.41 vs 0.23; TLAS 0.38 vs 0.48); max-64 cap 13.9 vs 12.0 ms. The per-block TLAS wins on traversal;
+  many geometries/transforms in one BLAS lose the top-level per-block culling. **Decision:** keep the code behind
+  `VULKAN_RT_MERGED=1`, default off; do not advertise it as a win. Next A2 experiment: pre-transformed merged vertex
+  buffer with one geometry per part and a per-primitive block lookup (fewer geometries, no transformData), or
+  spatial cluster BLAS (64-256 blocks) to keep top-level culling; if neither pays off, pivot to TLAS relevance/
+  instance culling. The 112-byte `RtGeometry` record is on the common path even when merged is off; measure a
+  no-A2 build before keeping it.
 - **2026-12-12 (Vulkan 1.4 review, docs only)** — Confirmed the renderer targets Vulkan **1.3**:
   `VkApplicationInfo.apiVersion = VkVersion.Version_1_3` (`VulkanInstance.cs`), loader `>= 1.3` check,
   `DeviceCapabilities.Vulkan13` required, and Slang `-profile spirv_1_6` with the comment "Vulkan 1.3". The

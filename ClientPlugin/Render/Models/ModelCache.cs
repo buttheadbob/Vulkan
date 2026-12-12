@@ -63,9 +63,11 @@ internal sealed class GpuLod : IDisposable
     public bool HasSkinnedParts;       // at least one part uses a skinning technique
     public uint VertexCount;
     public int VertexStride;
+    public bool Disposed;
 
     public void Dispose()
     {
+        Disposed = true;
         Vertices?.Dispose();
         SkinnedVertices?.Dispose();
         Indices?.Dispose();
@@ -150,8 +152,11 @@ internal sealed class GpuModel : IDisposable
         return Lods[lod];
     }
 
+    public bool Disposed;
+
     public void Dispose()
     {
+        Disposed = true;
         foreach (var lod in Lods)
             lod?.Dispose();
     }

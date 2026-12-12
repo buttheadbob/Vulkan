@@ -22,6 +22,15 @@ internal struct GenericInstanceGpu
     public const int Size = 64;
 }
 
+// CPU-side copy of the two MyCubeInstanceData fields the merged-BLAS builder needs (the first 32 bytes
+// are bone bytes the static cube path ignores). Must match Shaders/Scene/Model.slang CubeInstance.
+[StructLayout(LayoutKind.Sequential)]
+internal struct CubeInstanceCpu
+{
+    public Vector4 TranslationAndRot;
+    public Vector4 ColorMaskHsv;
+}
+
 internal sealed class InstanceBuffer
 {
     public uint Id;
@@ -42,6 +51,9 @@ internal sealed class InstanceBuffer
     // environment sectors. The game's SetInstanceBuffer bounds are not reliably updated for trees,
     // and a missing/stale local AABB culls the whole sector around its origin.
     public GenericInstanceGpu[] GenericData;
+
+    // CPU copy of the cube transforms/paint for the per-actor merged BLAS (A2). Null for generic buffers.
+    public CubeInstanceCpu[] CubeData;
 }
 
 // GPU instance buffers created with CreateRenderInstanceBuffer. Cube data is MyCubeInstanceData (64 bytes),
@@ -218,6 +230,7 @@ internal sealed class InstanceBuffers : IDisposable
                     var data = cube.InstanceData;
                     if (data.Count == 0)
                     {
+                        buffer.CubeData = null;
                         Replace(buffer, null, CubeStride, 0);
                         continue;
                     }
@@ -226,7 +239,16 @@ internal sealed class InstanceBuffers : IDisposable
                     if (size != CubeStride)
                         throw new InvalidOperationException($"MyCubeInstanceData is {size} bytes, expected {CubeStride}");
 
-                    var bytes = MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(data)).ToArray();
+                    var raw = MemoryMarshal.AsBytes(CollectionsMarshal.AsSpan(data));
+                    var cubeData = new CubeInstanceCpu[data.Count];
+                    for (var i = 0; i < cubeData.Length; i++)
+                    {
+                        cubeData[i].TranslationAndRot = MemoryMarshal.Read<Vector4>(raw.Slice(i * CubeStride + 32, 16));
+                        cubeData[i].ColorMaskHsv = MemoryMarshal.Read<Vector4>(raw.Slice(i * CubeStride + 48, 16));
+                    }
+                    buffer.CubeData = cubeData;
+                    buffer.GenericData = null;
+                    var bytes = raw.ToArray();
                     Replace(buffer, bytes, CubeStride, data.Count);
                 }
                 else if (generic != null)
@@ -235,6 +257,7 @@ internal sealed class InstanceBuffers : IDisposable
                     if (data == null || data.Length == 0)
                     {
                         buffer.GenericData = null;
+                        buffer.CubeData = null;
                         Replace(buffer, null, 32, 0);
                         continue;
                     }
@@ -252,6 +275,7 @@ internal sealed class InstanceBuffers : IDisposable
                     }
 
                     buffer.GenericData = converted;
+                    buffer.CubeData = null;
                     var bytes = MemoryMarshal.AsBytes(new ReadOnlySpan<GenericInstanceGpu>(converted)).ToArray();
                     if (Environment.GetEnvironmentVariable("VULKAN_DEBUG_INSTANCES") == "1" && debugGenericLogged < 5)
                     {
@@ -299,6 +323,8 @@ internal sealed class InstanceBuffers : IDisposable
 
         buffers.Remove(id);
         buffer.Buffer?.Dispose();
+        buffer.CubeData = null;
+        buffer.GenericData = null;
         buffer.PendingCube?.Dispose();
         buffer.PendingGeneric?.Dispose();
         buffer.PendingCube = null;

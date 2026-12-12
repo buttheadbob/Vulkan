@@ -174,6 +174,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
         public long DynamicSince;
         // Revision of the instance buffer the current GPU state was built from.
         public long InstanceRevision = -1;
+        public long InstanceRevisionFrame;
         // Source range in that buffer. GpuSceneActor.InstanceStart/Count are replaced every frame
         // by the camera-culled compacted range, so the original range lives here.
         public int SourceInstanceStart;
@@ -225,6 +226,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
     private readonly List<TransparentDraw> transparentDraws = new();
     private static readonly bool debugInstances =
         Environment.GetEnvironmentVariable("VULKAN_DEBUG_INSTANCES") == "1";
+    private static readonly bool debugMerged =
+        Environment.GetEnvironmentVariable("VULKAN_DEBUG_RT") == "1";
     private int loggedTreeBuilds;
     private int loggedTreeStates;
 
@@ -794,6 +797,10 @@ internal sealed unsafe partial class ModelPass : IDisposable
 
     private void ClearCacheLists()
     {
+        rtManager?.RemoveAllMerged();
+        removedMerged.Clear();
+        blasTableCacheVersion = -1;
+        blasTableRtVersion = -1;
         visibilityNeedsClear = true;
         actorStates.Clear(); // reused indices must not inherit another actor's previous world (TAA)
         cubeJobsDirty = true;
@@ -1106,6 +1113,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
     // until a compaction pass; this makes removals and model replacements O(1).
     private void KillCachedActor(SceneActor actor)
     {
+        removedMerged.Add(actor.Id);
         if (!cachedByActor.TryGetValue(actor.Id, out var indices))
             return;
 
@@ -1135,6 +1143,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
                 break;
 
             processed++;
+            removedMerged.Add(id);
             if (cachedByActor.TryGetValue(id, out var indices))
             {
                 foreach (var index in indices)
@@ -1620,7 +1629,12 @@ internal sealed unsafe partial class ModelPass : IDisposable
             }
         }
 
-        cached.InstanceRevision = instances?.Revision ?? -1;
+        var instanceRevision = instances?.Revision ?? -1;
+        if (cached.InstanceRevision != instanceRevision)
+        {
+            cached.InstanceRevision = instanceRevision;
+            cached.InstanceRevisionFrame = frameIndex;
+        }
         cached.SourceInstanceStart = instanceStart;
         cached.SourceInstanceCount = instanceCount;
 
@@ -2241,13 +2255,18 @@ internal sealed unsafe partial class ModelPass : IDisposable
     {
         public ulong Blas;
         public uint GeometryBase;
-        public uint Pad;
+        public uint Flags;       // 1: merged BLAS (one TLAS instance for all block instances)
         public Vector4 Emissive; // rgb: ColorMul, w: emissivity (RT reflection hits; written every frame)
     }
 
     private BlasEntry[] blasTable = [];
     private long blasTableCacheVersion = -1;
     private long blasTableRtVersion = -1;
+    private AccelerationStructures rtManager;
+    private readonly List<uint> removedMerged = [];
+    private long lastMergedScanFrame = -1000;
+    private long lastMergedPruneFrame = -10000;
+    private bool mergedDistanceLogged;
 
     public bool PrepareTlasInputs(AccelerationStructures rt, int frameSlot, out ulong actors, out uint actorCount,
         out ulong table, out uint capacity)
@@ -2258,6 +2277,19 @@ internal sealed unsafe partial class ModelPass : IDisposable
         capacity = 0;
         if (rt == null || lastActorArray == 0 || lastFrameSlot != frameSlot || lastActorCount == 0)
             return false;
+        rtManager = rt;
+        if (removedMerged.Count > 0)
+        {
+            foreach (var id in removedMerged)
+                rt.RemoveMerged(id);
+            removedMerged.Clear();
+        }
+        // Merged entries are touched by the periodic scan; prune actors that have been gone for a while.
+        if (frameIndex - lastMergedPruneFrame >= 600)
+        {
+            lastMergedPruneFrame = frameIndex;
+            rt.PruneMerged(frameIndex, 1200);
+        }
         var count = (int)lastActorCount;
         if (blasTable.Length < count || blasTableCacheVersion != cacheVersion || blasTableRtVersion != rt.Version)
         {
@@ -2266,17 +2298,36 @@ internal sealed unsafe partial class ModelPass : IDisposable
             rtVariantActors.Clear();
             for (var i = 0; i < count; i++)
             {
-                var model = i < cachedActors.Count ? cachedActors[i].Model : null;
-                blasTable[i] = model?.Lods != null && model.Lods.Length > 0 && model.Lods[0] != null &&
-                               rt.TryGet(model.Lods[0], out var blas)
-                    ? new BlasEntry
+                var cached = i < cachedActors.Count ? cachedActors[i] : null;
+                var model = cached?.Model;
+                var actor = cached?.Actor;
+                var lod = model?.Lods is { Length: > 0 } ? model.Lods[0] : null;
+                var entry = default(BlasEntry);
+                if (lod != null && actor != null)
+                {
+                    if (IsMergedEligible(cached, lod, out var instances) &&
+                        rt.TryGetMerged(actor.Id, instances.Id, cached.InstanceRevision, lod, out var merged))
                     {
-                        Blas = blas.Address,
-                        GeometryBase = RtGeometryFor(rt, cachedActors[i].Actor, blas, i),
-                        // Emissive afterwards follows material changes (UpdateDirtyMaterials).
-                        Emissive = ActorEmissive(cachedActors[i].Actor),
+                        entry = new BlasEntry
+                        {
+                            Blas = merged.Address,
+                            GeometryBase = merged.GeometryBase,
+                            Flags = 1,
+                            Emissive = ActorEmissive(actor),
+                        };
                     }
-                    : default;
+                    else if (rt.TryGet(lod, out var blas))
+                    {
+                        entry = new BlasEntry
+                        {
+                            Blas = blas.Address,
+                            GeometryBase = RtGeometryFor(rt, actor, blas, i),
+                            // Emissive afterwards follows material changes (UpdateDirtyMaterials).
+                            Emissive = ActorEmissive(actor),
+                        };
+                    }
+                }
+                blasTable[i] = entry;
             }
             blasTableCacheVersion = cacheVersion;
             blasTableRtVersion = rt.Version;
@@ -2295,6 +2346,13 @@ internal sealed unsafe partial class ModelPass : IDisposable
                     blasTable[index].GeometryBase = RtGeometryFor(rt, cachedActors[index].Actor, blas);
             }
         }
+        // Merged-BLAS opportunities are checked independently of the cached table: an actor may enter the build range
+        // or become stable while neither the cache version nor the BLAS set changes.
+        if (frameIndex - lastMergedScanFrame >= 15)
+        {
+            lastMergedScanFrame = frameIndex;
+            EnqueueMergedCandidates(rt, count);
+        }
         // TLAS capacity from last frames' real demand (the instance shader counts every instance it wants to write),
         // not from a scan of every actor record (~13 MB of GpuSceneActor per frame). Too small for a frame or two after
         // a surge (a big grid appears): the surplus is dropped and counted, then the capacity follows.
@@ -2306,6 +2364,76 @@ internal sealed unsafe partial class ModelPass : IDisposable
         table = allocation.Address;
         capacity = instanceCapacityHint;
         return true;
+    }
+
+    private bool IsMergedEligible(CachedActor cached, GpuLod lod, out InstanceBuffer instances)
+    {
+        instances = cached.Actor.HasInstances ? instanceBuffers.Get(cached.Actor.InstanceBufferId) : null;
+        return AccelerationStructures.MergedEnabled &&
+               lod != null && !lod.Disposed && lod.Vertices != null && lod.Indices != null &&
+               instances?.Type == MyRenderInstanceBufferType.Cube &&
+               instances.CubeData != null &&
+               cached.SourceInstanceCount >= AccelerationStructures.MergedMinInstances &&
+               cached.Actor.VoxelDebrisMaterial < 0;
+    }
+
+    private void EnqueueMergedCandidates(AccelerationStructures rt, int count)
+    {
+        if (!AccelerationStructures.MergedEnabled || lastCullCamera == null)
+            return;
+        var cubeActors = 0;
+        var eligible = 0;
+        var stable = 0;
+        var inRange = 0;
+        var queued = 0;
+        var youngestAge = long.MaxValue;
+        for (var i = 0; i < count && i < cachedActors.Count; i++)
+        {
+            var cached = cachedActors[i];
+            if (cached.Dead)
+                continue;
+            var state = actorStates.Peek(i);
+            if ((state.Flags & GpuSceneActor.Visible) == 0)
+                continue;
+            var model = cached.Model;
+            var lod = model?.Lods is { Length: > 0 } ? model.Lods[0] : null;
+            if (lod == null || !IsMergedEligible(cached, lod, out var instances))
+                continue;
+            cubeActors++;
+            if (rt.TryGetMerged(cached.Actor.Id, instances.Id, cached.InstanceRevision, lod, out _))
+                continue;
+            eligible++;
+            var age = frameIndex - cached.InstanceRevisionFrame;
+            youngestAge = Math.Min(youngestAge, age);
+            if (age < AccelerationStructures.MergedStableFrames)
+                continue;
+            stable++;
+            var bounds = state.Bounds;
+            var center = new Vector3D(bounds.X, bounds.Y, bounds.Z);
+            var cameraRelative = lastCullCamera.Position - renderOrigin;
+            // Bounds are camera-relative in the GPU records; accept either space while this is being verified.
+            var absoluteDistance = Vector3D.Distance(center, lastCullCamera.Position);
+            var relativeDistance = Vector3D.Distance(center, cameraRelative);
+            var distance = Math.Min(absoluteDistance, relativeDistance) - bounds.W;
+            if (debugMerged && !mergedDistanceLogged)
+            {
+                mergedDistanceLogged = true;
+                RenderLog.Info($"Ray tracing: merged distance: bounds {center}, camera {lastCullCamera.Position}, " +
+                               $"origin {renderOrigin}, absolute {absoluteDistance:F1} m, relative {relativeDistance:F1} m, " +
+                               $"radius {bounds.W:F1} m");
+            }
+            if (distance > AccelerationStructures.MergedBuildRange)
+                continue;
+            inRange++;
+            rt.EnqueueMerged(cached.Actor.Id, instances.Id, lod, instances, cached.SourceInstanceStart,
+                cached.SourceInstanceCount, cached.InstanceRevision, frameIndex,
+                part => ResolveMergedPart(cached.Actor, part));
+            queued++;
+        }
+        if (debugMerged)
+            RenderLog.Info($"Ray tracing: merged scan: cube actors {cubeActors}, eligible {eligible}, " +
+                           $"stable {stable}/{AccelerationStructures.MergedStableFrames} frames, in range {inRange}, " +
+                           $"queued {queued}, youngest age {(youngestAge == long.MaxValue ? -1 : youngestAge)}");
     }
     // RT geometry records of an actor: the model's own, or (ChangeMaterialTexture: LCD / cockpit screens, skins) its
     // private copy with the swapped textures, so reflections show the screen's content, not the model's default image.
@@ -2320,23 +2448,27 @@ internal sealed unsafe partial class ModelPass : IDisposable
             return blas.GeometryBase;
         object key = actor.TextureChangesShared ? actor.TextureChanges : actor;
         rtVariants.TryGetValue((key, blas.GeometryBase), out var variant);
-        variant = rt.ResolveVariant(blas, variant, part =>
-        {
-            ResolveTextures(actor, part, out var colorMetal, out _, out var extensions, out _);
-            var cm = colorMetal != null && !ReferenceEquals(colorMetal, part.ColorMetal) &&
-                     colorMetal.Status == TextureCache.State.Ready
-                ? colorMetal.Slot
-                : 0u;
-            var ext = extensions != null && !ReferenceEquals(extensions, part.Extensions) &&
-                      extensions.Status == TextureCache.State.Ready
-                ? extensions.Slot
-                : 0u;
-            return (cm, ext, cm != 0 && colorMetal.IsGenerated);
-        });
+        variant = rt.ResolveVariant(blas, variant, part => ResolveMergedPart(actor, part));
         rtVariants[(key, blas.GeometryBase)] = variant;
         if (index >= 0 && variant != blas.GeometryBase)
             rtVariantActors.Add(index);
         return variant;
+    }
+
+    // Per-actor texture swaps (ChangeMaterialTexture: LCD/cockpit screens, skins) for an RT geometry record.
+    // 0 = keep the model's slot; Screen marks a generated screen target (its alpha is not metalness).
+    private (uint ColorMetal, uint Extensions, bool Screen) ResolveMergedPart(SceneActor actor, ModelPart part)
+    {
+        ResolveTextures(actor, part, out var colorMetal, out _, out var extensions, out _);
+        var cm = colorMetal != null && !ReferenceEquals(colorMetal, part.ColorMetal) &&
+                 colorMetal.Status == TextureCache.State.Ready
+            ? colorMetal.Slot
+            : 0u;
+        var ext = extensions != null && !ReferenceEquals(extensions, part.Extensions) &&
+                  extensions.Status == TextureCache.State.Ready
+            ? extensions.Slot
+            : 0u;
+        return (cm, ext, cm != 0 && colorMetal.IsGenerated);
     }
 
     // One emissive state per actor for RT reflection hits (the BLAS is shared per model, so per-part overrides are

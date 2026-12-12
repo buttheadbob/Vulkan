@@ -32,7 +32,8 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         public uint GeometryBase; // first RtGeometryInfo entry (TLAS instance custom index); 0 = all opaque
     }
 
-    // Must match Common/Environment.slang RtGeometry (32 bytes): per BLAS geometry, for the RT alpha test.
+    // Must match Common/Environment.slang RtGeometry (112 bytes): per BLAS geometry, for the RT alpha test and hit
+    // shading. The last fields are only used by A2 merged BLAS: per-block paint and local-to-actor rotation.
     [StructLayout(LayoutKind.Sequential)]
     private struct RtGeometryInfo
     {
@@ -42,7 +43,17 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         public uint Alphamask;
         public uint ColorMetal;
         public uint Extensions;
+        public Vector4 Paint;
+        public Vector4 Local0;
+        public Vector4 Local1;
+        public Vector4 Local2;
+        public uint Flags;
+        public uint Pad0;
+        public uint Pad1;
+        public uint Pad2;
     }
+
+    private const uint MergedGeometryFlag = 1u;
 
     private readonly List<RtGeometryInfo> geometryInfos = [default]; // entry 0: placeholder (opaque)
     private GpuBuffer geometryInfoBuffer;
@@ -87,7 +98,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         ResolveLateTextures();
         if (uploadedGeometryInfos == geometryInfos.Count)
             return;
-        var bytes = (ulong)geometryInfos.Count * 32;
+        var bytes = (ulong)geometryInfos.Count * (ulong)sizeof(RtGeometryInfo);
         if (geometryInfoBuffer == null || geometryInfoBuffer.Size < bytes)
         {
             geometryInfoBuffer?.Dispose();
@@ -110,6 +121,53 @@ internal sealed unsafe class AccelerationStructures : IDisposable
     public static readonly float InstanceRange =
         float.TryParse(Environment.GetEnvironmentVariable("VULKAN_RT_RANGE"), System.Globalization.NumberStyles.Float,
             System.Globalization.CultureInfo.InvariantCulture, out var range) ? (range <= 0f ? 3.4e38f : range) : 250f;
+
+    // A2: per-actor merged BLAS for cube-instance blocks. The BLAS is built in actor-local space with one geometry
+    // per (block, opaque part), each geometry carrying its block's transformData; the TLAS then has one instance
+    // for the whole actor instead of one per block. Off until verified; VULKAN_RT_MERGED=1 enables it.
+    public static readonly bool MergedEnabled =
+        Environment.GetEnvironmentVariable("VULKAN_RT_MERGED") == "1";
+    public const int MergedMinInstances = 16;
+    public static readonly int MergedStableFrames =
+        int.TryParse(Environment.GetEnvironmentVariable("VULKAN_RT_MERGED_STABLE"),
+            System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var stable)
+            ? Math.Max(0, stable)
+            : 20;
+    public const float MergedBuildRange = 500f;
+    public static readonly int MaxMergedGeometries =
+        int.TryParse(Environment.GetEnvironmentVariable("VULKAN_RT_MERGED_MAX"),
+            System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var maxGeometries)
+            ? Math.Max(1, maxGeometries)
+            : 8192;
+    private const long MaxMergedTriangles = 1_500_000;
+    private const int MergedBuildBudget = 1;
+    private const long MergedTriangleBudget = 1_000_000;
+
+    private sealed class MergedEntry
+    {
+        public uint ActorId;
+        public uint InstanceBufferId;
+        public long InstanceRevision;
+        public GpuLod Lod;
+        public Blas Blas;
+        public long LastUsedFrame;
+    }
+
+    private sealed class MergedRequest
+    {
+        public uint ActorId;
+        public uint InstanceBufferId;
+        public long InstanceRevision;
+        public GpuLod Lod;
+        public CubeInstanceCpu[] Blocks;
+        public Func<ModelPart, (uint ColorMetal, uint Extensions, bool Screen)> Resolve;
+        public long ReadyFrame;
+    }
+
+    private readonly Dictionary<uint, MergedEntry> merged = new();
+    private readonly Queue<MergedRequest> pendingMerged = new();
+    private readonly HashSet<(uint ActorId, long Revision)> queuedMerged = new();
+    private readonly Dictionary<uint, long> wantedMerged = new();
 
     private readonly GpuContext context;
     private readonly Queue<(GpuModel Model, long ReadyFrame)> pending = new();
@@ -155,6 +213,9 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         }
         RenderLog.Info($"Ray tracing: BLAS manager ready (scratch alignment {scratchAlignment}, " +
                        $"max instances {asProperties.maxInstanceCount})");
+        RenderLog.Info($"Ray tracing: merged BLAS {(MergedEnabled ? "enabled" : "off")} " +
+                       $"(VULKAN_RT_MERGED=1, min {MergedMinInstances} instances, " +
+                       $"range {MergedBuildRange} m, max {MaxMergedGeometries} geometries)");
     }
 
     // Incremented whenever a BLAS is built or replaced (compaction): BLAS address tables must be rebuilt.
@@ -253,7 +314,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
     private readonly Dictionary<uint, ModelPart[]> geometryParts = new();
 
     // A BLAS is shared per model, but screens (ChangeMaterialTexture: LCDs, cockpit displays) and skins swap textures per
-    // actor. An actor with swapped textures gets its own copy of the model's geometry records (32 bytes each) with the
+    // actor. An actor with swapped textures gets its own copy of the model's geometry records (RtGeometryInfo each) with the
     // swapped slots, used as the TLAS instance's custom index; the BLAS itself stays shared. `variantBase` is the actor's
     // previous variant (0 = none yet); the records are rewritten in place so a changed slot (screen re-created) follows.
     // `resolve` returns the part's ColorMetal / Extensions slot (0 = keep the model's) and whether it is a screen.
@@ -305,7 +366,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
     {
         frame++;
         CompactQueried(commands, frameSlot);
-        if (pending.Count == 0 && pendingGeometry.Count == 0)
+        if (pending.Count == 0 && pendingGeometry.Count == 0 && pendingMerged.Count == 0)
         {
             LogStats();
             return;
@@ -352,6 +413,9 @@ internal sealed unsafe class AccelerationStructures : IDisposable
 
         // Terrain cells after the models (not compacted: cells are replaced as the clipmap moves).
         BuildPendingGeometry(commands, arena, ref arenaOffset, ref triangles, ref builds);
+
+        // A2 merged BLAS after the model/terrain builds, with their own per-frame budget.
+        BuildPendingMerged(commands, arena, ref arenaOffset, ref triangles, ref builds);
 
         if (builds > 0)
         {
@@ -471,10 +535,35 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         public uint ColorMetal; // bindless slot of the part's ColorMetal (RT reflections), 0 = none/not ready
         public uint Extensions; // bindless slot of the part's Extensions (paint coloring), 0 = none/not ready
         public ModelPart Part;  // for late texture slots (textures still loading when the BLAS was built)
+        // A2 merged BLAS: per-block geometry transform (VkTransformMatrixKHR address) and the same rows for hit shading.
+        public ulong TransformAddress;
+        public Vector4 Local0;
+        public Vector4 Local1;
+        public Vector4 Local2;
+        public Vector4 Paint;
+        public bool Merged;
     }
 
     private long BuildOne(VkCommandBuffer commands, GpuLod lod, GpuBuffer arena, ref ulong arenaOffset)
     {
+        var parts = CollectOpaqueRanges(lod, out var status);
+        if (parts == null)
+            return status;
+        var blas = BuildRanges(commands, parts, arena, ref arenaOffset);
+        if (blas == null)
+            return -1;
+        built[lod] = blas;
+        return blas.Triangles;
+    }
+
+    // Opaque ranges of a model LOD, shared by the per-model BLAS and the A2 merged BLAS. status: 0 = no opaque
+    // geometry, -2 = an alpha mask is still loading (retry later, do not bake solid leaves).
+    private static List<Range> CollectOpaqueRanges(GpuLod lod, out int status,
+        Func<ModelPart, (uint ColorMetal, uint Extensions, bool Screen)> resolve = null)
+    {
+        status = 0;
+        if (lod?.Parts == null || lod.VertexCount == 0)
+            return null;
         var parts = new List<Range>();
         foreach (var part in lod.Parts)
         {
@@ -486,8 +575,25 @@ internal sealed unsafe class AccelerationStructures : IDisposable
                 part.Alphamask.Status != Textures.TextureCache.State.Failed)
             {
                 if (part.Alphamask.Status != Textures.TextureCache.State.Ready)
-                    return -2; // its mask is still loading: retry later (do not bake solid leaves)
+                {
+                    status = -2; // its mask is still loading: retry later (do not bake solid leaves)
+                    return null;
+                }
                 alphamask = Textures.TextureCache.SlotOf(part.Alphamask);
+            }
+            var colorMetal = part.ColorMetal is { Status: Textures.TextureCache.State.Ready }
+                ? Textures.TextureCache.SlotOf(part.ColorMetal)
+                : 0u;
+            var extensions = part.Extensions is { Status: Textures.TextureCache.State.Ready }
+                ? Textures.TextureCache.SlotOf(part.Extensions)
+                : 0u;
+            if (resolve != null)
+            {
+                var (overrideColorMetal, overrideExtensions, screen) = resolve(part);
+                if (overrideColorMetal != 0)
+                    colorMetal = overrideColorMetal | (screen ? ScreenSlotFlag : 0u);
+                if (overrideExtensions != 0)
+                    extensions = overrideExtensions;
             }
             parts.Add(new Range
             {
@@ -499,22 +605,12 @@ internal sealed unsafe class AccelerationStructures : IDisposable
                 IndexCount = (uint)part.IndexCount,
                 Opaque = alphamask == 0,
                 Alphamask = alphamask,
-                ColorMetal = part.ColorMetal is { Status: Textures.TextureCache.State.Ready }
-                    ? Textures.TextureCache.SlotOf(part.ColorMetal)
-                    : 0u,
-                Extensions = part.Extensions is { Status: Textures.TextureCache.State.Ready }
-                    ? Textures.TextureCache.SlotOf(part.Extensions)
-                    : 0u,
+                ColorMetal = colorMetal,
+                Extensions = extensions,
                 Part = part,
             });
         }
-        if (parts.Count == 0 || lod.VertexCount == 0)
-            return 0;
-        var blas = BuildRanges(commands, parts, arena, ref arenaOffset);
-        if (blas == null)
-            return -1;
-        built[lod] = blas;
-        return blas.Triangles;
+        return parts.Count == 0 ? null : parts;
     }
 
     // Builds one BLAS from opaque triangle ranges; null when this frame's scratch arena is exhausted.
@@ -536,6 +632,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
             };
             triangleData.vertexData.deviceAddress = parts[i].VertexAddress;
             triangleData.indexData.deviceAddress = parts[i].IndexAddress;
+            triangleData.transformData.deviceAddress = parts[i].TransformAddress;
             geometries[i] = new VkAccelerationStructureGeometryKHR
             {
                 geometryType = VkGeometryTypeKHR.Triangles,
@@ -633,12 +730,20 @@ internal sealed unsafe class AccelerationStructures : IDisposable
                         Alphamask = range.Opaque ? 0u : range.Alphamask,
                         ColorMetal = range.ColorMetal,
                         Extensions = range.Extensions,
+                        Paint = range.Paint,
+                        Local0 = range.Local0,
+                        Local1 = range.Local1,
+                        Local2 = range.Local2,
+                        Flags = range.Merged ? MergedGeometryFlag : 0u,
                     });
                 }
-                var partArray = new ModelPart[parts.Count];
-                for (var i = 0; i < partArray.Length; i++)
-                    partArray[i] = parts[i].Part;
-                geometryParts[geometryBase] = partArray;
+                if (!parts[0].Merged)
+                {
+                    var partArray = new ModelPart[parts.Count];
+                    for (var i = 0; i < partArray.Length; i++)
+                        partArray[i] = parts[i].Part;
+                    geometryParts[geometryBase] = partArray;
+                }
                 if (anyAlpha)
                     alphaTestedBlas++;
             }
@@ -716,6 +821,278 @@ internal sealed unsafe class AccelerationStructures : IDisposable
             geometryBlas[key] = blas;
             triangles += blas.Triangles;
             builds++;
+        }
+    }
+
+    // ---- A2 merged BLAS (cube instance blocks) ----
+
+    public int MergedCount => merged.Count;
+
+    // Called by ModelPass for a stable cube-instance actor; the block snapshot keeps the build independent of later
+    // instance-buffer uploads. Duplicate requests for the same revision are ignored.
+    public void EnqueueMerged(uint actorId, uint instanceBufferId, GpuLod lod, InstanceBuffer instances,
+        int start, int count, long revision, long currentFrame,
+        Func<ModelPart, (uint ColorMetal, uint Extensions, bool Screen)> resolve)
+    {
+        if (!MergedEnabled || lod == null || lod.Disposed || instances?.CubeData == null)
+            return;
+        if (start < 0 || count < MergedMinInstances || start + count > instances.CubeData.Length)
+            return;
+
+        if (merged.TryGetValue(actorId, out var existing))
+        {
+            if (existing.InstanceBufferId == instanceBufferId && existing.InstanceRevision == revision &&
+                existing.Lod == lod)
+                return;
+            ReleaseMergedEntry(existing);
+        }
+        if (wantedMerged.TryGetValue(actorId, out var wanted) && wanted == revision &&
+            queuedMerged.Contains((actorId, revision)))
+            return;
+
+        var parts = CollectOpaqueRanges(lod, out var status);
+        if (parts == null || status != 0)
+            return;
+        long geometries = (long)parts.Count * count;
+        long mergedTriangles = 0;
+        foreach (var part in parts)
+            mergedTriangles += part.IndexCount / 3;
+        mergedTriangles *= count;
+        if (geometries <= 0 || geometries > MaxMergedGeometries || mergedTriangles > MaxMergedTriangles)
+        {
+            if (Debug)
+                RenderLog.Info($"Ray tracing: merged BLAS skipped for actor {actorId}: " +
+                               $"{count} blocks x {parts.Count} parts = {geometries} geometries, " +
+                               $"{mergedTriangles:N0} triangles");
+            return;
+        }
+
+        var blocks = new CubeInstanceCpu[count];
+        Array.Copy(instances.CubeData, start, blocks, 0, count);
+        if (Debug)
+            RenderLog.Info($"Ray tracing: merged BLAS queued actor {actorId}: {count} blocks, " +
+                           $"{parts.Count} parts, revision {revision}");
+        wantedMerged[actorId] = revision;
+        queuedMerged.Add((actorId, revision));
+        pendingMerged.Enqueue(new MergedRequest
+        {
+            ActorId = actorId,
+            InstanceBufferId = instanceBufferId,
+            InstanceRevision = revision,
+            Lod = lod,
+            Blocks = blocks,
+            Resolve = resolve,
+            ReadyFrame = frame + SettleFrames,
+        });
+    }
+
+    public bool TryGetMerged(uint actorId, uint instanceBufferId, long revision, GpuLod lod, out Blas blas)
+    {
+        blas = null;
+        if (!MergedEnabled || !merged.TryGetValue(actorId, out var entry))
+            return false;
+        if (entry.InstanceBufferId != instanceBufferId || entry.InstanceRevision != revision || entry.Lod != lod)
+        {
+            ReleaseMergedEntry(entry);
+            return false;
+        }
+        entry.LastUsedFrame = frame;
+        blas = entry.Blas;
+        return true;
+    }
+
+    public void RemoveMerged(uint actorId)
+    {
+        if (merged.TryGetValue(actorId, out var entry))
+            ReleaseMergedEntry(entry);
+        wantedMerged.Remove(actorId);
+    }
+
+    public void RemoveAllMerged()
+    {
+        var ids = new List<uint>(merged.Keys);
+        foreach (var id in ids)
+            RemoveMerged(id);
+        pendingMerged.Clear();
+        queuedMerged.Clear();
+        wantedMerged.Clear();
+    }
+
+    public void PruneMerged(long currentFrame, long maxUnusedFrames)
+    {
+        if (merged.Count == 0)
+            return;
+        var ids = new List<uint>(merged.Keys);
+        foreach (var id in ids)
+            if (merged.TryGetValue(id, out var entry) && currentFrame - entry.LastUsedFrame > maxUnusedFrames)
+                RemoveMerged(id);
+    }
+
+    private void ReleaseMergedEntry(MergedEntry entry)
+    {
+        if (entry == null)
+            return;
+        merged.Remove(entry.ActorId);
+        var blas = entry.Blas;
+        if (blas == null)
+            return;
+        var api = context.Device.Api;
+        var handle = blas.Handle;
+        context.Release(() => api.vkDestroyAccelerationStructureKHR(handle, null));
+        blas.Storage.Dispose();
+        totalBytes -= (long)blas.Storage.Size;
+        totalTriangles -= blas.Triangles;
+        Version++;
+    }
+
+    private static readonly Vector3[] PackedDir =
+    [
+        new(0, 0, -1), new(0, 0, 1), new(-1, 0, 0),
+        new(1, 0, 0), new(0, 1, 0), new(0, -1, 0),
+    ];
+
+    // MyCubeInstanceData.TranslationAndRot: xyz translation, w packed direction (same decode as Model.slang).
+    private static void DecodeCubeTransform(Vector4 translationAndRot, out Vector4 local0, out Vector4 local1,
+        out Vector4 local2)
+    {
+        var dir = (int)translationAndRot.W;
+        if (dir < 0 || dir >= 36)
+            dir = 0;
+        var forward = PackedDir[dir / 6];
+        var up = PackedDir[dir - (dir / 6) * 6];
+        var right = Vector3.Cross(up, -forward);
+        // TLAS-style 3x4 rows: the columns of the row-vector rotation, matching TlasInstances.slang's composition and
+        // the hit shader's mul(matrix, normal) convention (the raster path uses mul(normal, rotation)).
+        local0 = new Vector4(right.X, up.X, -forward.X, translationAndRot.X);
+        local1 = new Vector4(right.Y, up.Y, -forward.Y, translationAndRot.Y);
+        local2 = new Vector4(right.Z, up.Z, -forward.Z, translationAndRot.Z);
+    }
+
+    private static unsafe VkTransformMatrixKHR TransformMatrix(Vector4 r0, Vector4 r1, Vector4 r2)
+    {
+        var matrix = new VkTransformMatrixKHR();
+        var p = (float*)&matrix;
+        p[0] = r0.X; p[1] = r0.Y; p[2] = r0.Z; p[3] = r0.W;
+        p[4] = r1.X; p[5] = r1.Y; p[6] = r1.Z; p[7] = r1.W;
+        p[8] = r2.X; p[9] = r2.Y; p[10] = r2.Z; p[11] = r2.W;
+        return matrix;
+    }
+
+    private void BuildPendingMerged(VkCommandBuffer commands, GpuBuffer arena, ref ulong arenaOffset,
+        ref long triangles, ref int builds)
+    {
+        if (!MergedEnabled || pendingMerged.Count == 0)
+            return;
+
+        var mergedBuilds = 0;
+        long mergedTriangles = 0;
+        while (pendingMerged.Count > 0 && mergedBuilds < MergedBuildBudget && mergedTriangles < MergedTriangleBudget)
+        {
+            var request = pendingMerged.Peek();
+            if (request.ReadyFrame > frame)
+                break;
+            pendingMerged.Dequeue();
+            queuedMerged.Remove((request.ActorId, request.InstanceRevision));
+
+            if (request.Lod.Disposed ||
+                !wantedMerged.TryGetValue(request.ActorId, out var wanted) || wanted != request.InstanceRevision)
+                continue;
+
+            var parts = CollectOpaqueRanges(request.Lod, out var status, request.Resolve);
+            if (parts == null)
+            {
+                if (status == -2)
+                {
+                    request.ReadyFrame = frame + 1; // alpha mask still loading
+                    pendingMerged.Enqueue(request);
+                    queuedMerged.Add((request.ActorId, request.InstanceRevision));
+                }
+                else
+                    wantedMerged.Remove(request.ActorId);
+                continue;
+            }
+
+            long geometries = (long)parts.Count * request.Blocks.Length;
+            long mergedTrianglesEstimate = 0;
+            foreach (var part in parts)
+                mergedTrianglesEstimate += part.IndexCount / 3;
+            mergedTrianglesEstimate *= request.Blocks.Length;
+            if (geometries <= 0 || geometries > MaxMergedGeometries ||
+                mergedTrianglesEstimate > MaxMergedTriangles)
+            {
+                wantedMerged.Remove(request.ActorId);
+                continue;
+            }
+
+            var transformBytes = (ulong)request.Blocks.Length * (ulong)sizeof(VkTransformMatrixKHR);
+            var transforms = GpuBuffer.Create(context, transformBytes,
+                VkBufferUsageFlags.AccelerationStructureBuildInputReadOnlyKHR, hostVisible: true);
+            transforms.DebugName = "merged blas transforms";
+            var destination = (byte*)transforms.Mapped;
+            var ranges = new List<Range>((int)geometries);
+            for (var blockIndex = 0; blockIndex < request.Blocks.Length; blockIndex++)
+            {
+                var block = request.Blocks[blockIndex];
+                DecodeCubeTransform(block.TranslationAndRot, out var local0, out var local1, out var local2);
+                var matrix = TransformMatrix(local0, local1, local2);
+                *(VkTransformMatrixKHR*)(destination + blockIndex * sizeof(VkTransformMatrixKHR)) = matrix;
+                var transformAddress = transforms.DeviceAddress +
+                                       (ulong)(blockIndex * sizeof(VkTransformMatrixKHR));
+                foreach (var template in parts)
+                {
+                    var range = template;
+                    range.TransformAddress = transformAddress;
+                    range.Local0 = local0;
+                    range.Local1 = local1;
+                    range.Local2 = local2;
+                    range.Paint = block.ColorMaskHsv;
+                    range.Merged = true;
+                    ranges.Add(range);
+                }
+            }
+
+            // Host-written transform buffer -> AS build.
+            var hostBarrier = new VkMemoryBarrier2
+            {
+                srcStageMask = VkPipelineStageFlags2.Host,
+                srcAccessMask = VkAccessFlags2.HostWrite,
+                dstStageMask = VkPipelineStageFlags2.AccelerationStructureBuildKHR,
+                dstAccessMask = VkAccessFlags2.ShaderRead,
+            };
+            var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &hostBarrier };
+            context.Device.Api.vkCmdPipelineBarrier2(commands, &dependency);
+
+            var blas = BuildRanges(commands, ranges, arena, ref arenaOffset);
+            if (blas == null)
+            {
+                transforms.Dispose(); // scratch arena full: retry next frame
+                request.ReadyFrame = frame + 1;
+                pendingMerged.Enqueue(request);
+                queuedMerged.Add((request.ActorId, request.InstanceRevision));
+                break;
+            }
+            context.Release(() => transforms.Dispose());
+
+            if (merged.TryGetValue(request.ActorId, out var old))
+                ReleaseMergedEntry(old);
+            merged[request.ActorId] = new MergedEntry
+            {
+                ActorId = request.ActorId,
+                InstanceBufferId = request.InstanceBufferId,
+                InstanceRevision = request.InstanceRevision,
+                Lod = request.Lod,
+                Blas = blas,
+                LastUsedFrame = frame,
+            };
+            wantedMerged.Remove(request.ActorId);
+            triangles += blas.Triangles;
+            builds++;
+            mergedBuilds++;
+            mergedTriangles += blas.Triangles;
+            if (Debug)
+                RenderLog.Info($"Ray tracing: merged BLAS actor {request.ActorId}: {request.Blocks.Length} blocks, " +
+                               $"{parts.Count} parts, {geometries:N0} geometries, {blas.Triangles:N0} triangles, " +
+                               $"{blas.Storage.Size >> 20} MB");
         }
     }
 
