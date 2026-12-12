@@ -70,16 +70,18 @@ binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only 
   outlines, holograms, spotlight shadows, TAAU + CAS, night lighting.
 
 **What remains (priority order).**
-0. **Baseline performance in the dense-ship view (user: the governor must not replace fast code).** At the user's config, no RT
-   limiting, the frame is ~28 ms: opaque models 8.4 (6.3M triangles, 6.2k parts - LOD is not the lever: ModelDetail 1 vs 4
-   made no difference), RT GI 4.2, AO 1.9, TLAS 1.6 + CPU 1.8, volumetric 1.9, shadows 2.0, cull 0.9 + occlusion-cull 0.6, probe
-   1-3 (6 faces, up to 1.9M triangles/22k parts on a face frame). Ideas, biggest first: per-grid merged BLAS instead of one TLAS
-   instance per block (50k+ instances within 150 m of the camera is why ray cost explodes; also cuts the 1.6 ms TLAS build and
-   enables RT on bigger grids); occlusion/frustum culling that skips actors culled last frame when camera and actor are still
-   (all three cull dispatches visit all ~50k actors; phase 2 finds 0-3); fewer triangles in the opaque pass (cluster/hierarchical
-   culling, meshlet LOD, interior-block hiding); the probe face rendering up to 1.9M triangles every cycle (coarser LOD or
-   static-cache the probe in a still scene); TLAS emission is one thread per actor (looping over all of a grid's instances);
-   parallelise per instance. A Radeon Raytracing Analyzer/RGP capture would show the BVH/traversal cost directly.
+0. **Baseline performance in the dense-ship view (user: the governor must not replace fast code).** After the 2026-11-03
+   A1 rounds the same view is ~23.4 ms (was ~28): opaque models 8.4 (6.3M triangles, 6.2k parts - LOD is not the lever:
+   ModelDetail 1 vs 4 made no difference), RT GI 4.2, AO 1.9, TLAS ~0.85 (was 1.6), volumetric 1.9, shadows ~2.0,
+   cull 0.21 + occlusion-cull 0.25 (was 0.9 + 0.6), probe ~0.38 avg (1.5-3 ms on face frames; the largest face is
+   0.47M triangles/3.9k parts after min-angular culling, was 3.55M/41k). **A1 is complete**; its only carry-overs are
+   probe face LOD/static cache (A3-dependent) and the bucket/array right-sizing watch. Cull-skip for still scenes
+   (~0.46 ms potential) and per-instance TLAS plan-pass parallelization (~0.4 ms emit) are optional micro-optimizations,
+   not A1 blockers. Ideas, biggest first: per-grid merged BLAS instead of one TLAS instance per block (50k+ instances
+   within 150 m of the camera is why ray cost explodes; also cuts the TLAS build and enables RT on bigger grids); fewer
+   triangles in the opaque pass (cluster/hierarchical culling, meshlet LOD, interior-block hiding); the probe face
+   rendering (coarser LOD or static-cache the probe in a still scene); a Radeon Raytracing Analyzer/RGP capture would
+   show the BVH/traversal cost directly.
    Non-RT GI for weaker GPUs is requested (user, 2026-11-03): screen-space GI (depth + previous colour) first, a probe grid later.
 1. **User verification** of `Docs/Review-TODO.md` and the [User check list](#user-check-list).
 2. **Open fidelity findings against stock** (method: `VULKAN_TEST_POSE` + `VULKAN_STOCK_SCREENSHOT`, see the 2026-11-01 session log):
@@ -877,7 +879,7 @@ CometWorks/linux-compat) into a scratch dir such as `/tmp/vk-research/`; never v
 Rule: a feature starts only when everything it consumes exists. Items inside a phase are independent unless noted.
 
 **Phase A - baseline speed (nothing else depends on being slow; everything benefits).**
-- A1 (**done 2026-11-03**, see the session log; carry-overs noted there): skip re-culling when camera and actor state are unchanged (actor dirty flags + still-camera test; main, occlusion phase 2 and probe dispatches all visit ~50k actors); probe faces at coarser LOD or cached when the scene is still; TLAS instance emission parallel per instance (now one thread per actor); .NET 10 / C# 14 pass over hot loops found by `VULKAN_CPU_PROFILE` (Span, CollectionsMarshal, Vector256/512); spirv-opt trial on Slang output.
+- A1 (**done 2026-11-03**; final status in the session log): device-local host buffers, persistent actor array + delta uploads, draw-bucket right-sizing, probe min-angular culling, TLAS parallel emit (per-actor plan + per-chunk indirect emit; GPU emit 0.98 -> 0.40 ms, TLAS section 1.6 -> ~0.85 ms), .NET 10 hot paths where profiled, spirv-opt closed (unusable on the BDA-pointer shaders). Final status: complete except probe face LOD (deferred to A3) and the bucket/array right-sizing watch; cull-skip for still scenes and per-instance TLAS plan-pass parallelization were left as optional micro-optimizations, not A1 blockers.
 - A2: per-grid merged BLAS (needs: stable grid identity + change tracking, build budget, compaction). Unlocks cheaper RT shadows/AO/reflections/GI and bigger RT ranges; required before RT GI probes (D3).
 - A3: opaque-pass triangle reduction (6.3M triangles / 8.4 ms in the dense ship view): meshoptimizer-style clusters, hierarchical/cluster culling, interior-block hiding; visibility buffer later. Needs A1's dirty tracking. Also feeds RT proxies for A2.
 - A4: async compute queue + frame graph (resource aliasing, overlap of RT/cull/skinning with raster). Required by frame generation (C) and useful for D.
@@ -1299,7 +1301,9 @@ Temporary lighting diagnostics and the flip env flags were removed. No shadow wo
   extensions on 1.3 devices, and even a 1.4 driver does not guarantee all of them (`hostImageCopy=false` on the
   RX 7900 XTX). Revisit a hard 1.4 requirement after Windows testing and once a concrete 1.4-only win is measured.
   README updated to state the 1.3 target and refresh the status for Space Engineers 1.211.019. Build clean
-  (0 warnings/errors).
+  (0 warnings/errors). Also reconciled the stale A1 status in *Start here* and the plan: the 2026-11-03 completion
+  round is authoritative; the older dense-view numbers (frame ~28 ms, cull 0.9 + 0.6, TLAS 1.6, probe 1-3 ms) predate
+  the A1 wins and were refreshed.
 - **2026-12-08 (game update 1.211.019 broke the plugin build)** — Pulsar reported `CS1503`/`CS9174` in
   `VulkanRender.DefaultSettings`. The game's new `VRageRender.MyRenderDeviceSettings` constructor (in `VRage.dll`) is
   `(int adapter, MyWindowModeEnum windowMode, int width, int height, int refreshRate, int vsync, bool settingsMandatory,
