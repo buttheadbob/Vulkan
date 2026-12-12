@@ -240,6 +240,9 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         public ulong Work;
         public uint WorkCapacity;
         public uint Diagnostics;
+        // TLAS culling: the main view's per-block visible list (list 1), 0 = emit every block.
+        public ulong CubeIndices;
+        public ulong CubeCounts;
     }
 
     // CPU-written TLAS instances (terrain cells), copied in by the instance shader; filled per frame before RecordTlas.
@@ -1098,7 +1101,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
 
     // Outside any rendering scope, after the main culling dispatch (the actor records are this frame's).
     public void RecordTlas(VkCommandBuffer commands, int frameSlot, ulong actors, uint actorCount, ulong blasTable,
-        uint capacity, VRageMath.Vector3 cameraFromOrigin)
+        uint capacity, VRageMath.Vector3 cameraFromOrigin, ulong cubeIndices = 0, ulong cubeCounts = 0)
     {
         TlasAddress = 0;
         UploadGeometryInfos();
@@ -1175,6 +1178,8 @@ internal sealed unsafe class AccelerationStructures : IDisposable
             Work = workBuffer.DeviceAddress + 0,
             WorkCapacity = workCapacity,
             Diagnostics = InstanceDiagnostics ? 1u : 0u,
+            CubeIndices = cubeIndices,
+            CubeCounts = cubeCounts,
         };
         api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0,
             (uint)sizeof(TlasPush), &push);

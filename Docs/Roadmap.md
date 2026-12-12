@@ -17,6 +17,12 @@ binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only 
 [User check list](#user-check-list); the history of every session is in the [Session log](#session-log).
 
 **What was worked on last.**
+- 2026-12-12 (TLAS culling first pass, experimental; user present): fed the main-view per-block phase-1 visible list
+  into the TLAS emitter behind `VULKAN_RT_CULL=1` (`TlasInstances.slang` emits only listed blocks; `ModelPass`
+  exposes the cube indices/counts; 0 = all blocks). TLAS block instances dropped 80.6k -> 30.1k and GPU total was
+  11.83 vs 12.02 ms (~0.2 ms), but the list is one frame stale and a block leaving it is dropped from RT shadows/
+  reflections for a frame: visible flicker in the running test. **Not acceptable; default off, do not enable; not
+  worth stabilizing for ~0.2 ms.** The main raster was unaffected; the flicker was in RT effects/debug view 36.
 - 2026-12-12 (A2 first slice, experimental; user present): implemented a per-actor merged BLAS behind
   `VULKAN_RT_MERGED=1` (one geometry per block/opaque part, per-block `transformData`, per-geometry paint/rotation
   for hit shading, one TLAS instance per actor). It is functionally correct (normal view and debug view 36; no
@@ -86,9 +92,10 @@ binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only 
    cull 0.21 + occlusion-cull 0.25 (was 0.9 + 0.6), probe ~0.38 avg (1.5-3 ms on face frames; the largest face is
    0.47M triangles/3.9k parts after min-angular culling, was 3.55M/41k). **A1 is complete**; its only carry-overs are
    probe face LOD/static cache (A3-dependent) and the bucket/array right-sizing watch. The remaining A1-scope ideas are
-   optional micro-optimizations (see *Optional micro-optimizations* below), not A1 blockers. **Next lever: cull TLAS
-   instances using the existing per-block visibility lists** (the per-block TLAS wins because its model BLAS is shared
-   and small; merging was slower). Ideas after that, biggest first:
+   optional micro-optimizations (see *Optional micro-optimizations* below), not A1 blockers. **TLAS instance culling
+   was tried (2026-12-12): 80.6k -> 30.1k blocks for ~0.2 ms, but the main-view visible list is one frame stale and
+   RT shadows/reflections flicker; default off, not worth stabilizing.** Next lever: A3/RT proxies (cheap block
+   proxies), ray budget/denoiser tuning, or a conservative/hysteretic cull. Ideas after that, biggest first:
    per-grid merged BLAS instead of one TLAS instance per block (50k+ instances
    within 150 m of the camera is why ray cost explodes; also cuts the TLAS build and enables RT on bigger grids;
    2026-12-12 first slice was slower, 15.0 vs 12.0 ms - see A2/session log, next design: pre-transformed merged
@@ -908,7 +915,7 @@ Rule: a feature starts only when everything it consumes exists. Items inside a p
 
 **Phase A - baseline speed (nothing else depends on being slow; everything benefits).**
 - A1 (**done 2026-11-03**; final status in the session log): device-local host buffers, persistent actor array + delta uploads, draw-bucket right-sizing, probe min-angular culling, TLAS parallel emit (per-actor plan + per-chunk indirect emit; GPU emit 0.98 -> 0.40 ms, TLAS section 1.6 -> ~0.85 ms), .NET 10 hot paths where profiled, spirv-opt closed (unusable on the BDA-pointer shaders). Final status: complete except probe face LOD (deferred to A3) and the bucket/array right-sizing watch; cull-skip for still scenes and per-instance TLAS plan-pass parallelization are optional micro-optimizations (see *Optional micro-optimizations* in *Start here*), not A1 blockers.
-- A2: per-grid merged BLAS (**first slice 2026-12-12, experimental, default off; recommendation: pivot to TLAS culling**). Implemented per-actor merged BLAS with one geometry per (block, opaque part) and per-block `transformData`: 670 actors merged, TLAS block instances 80.6k -> 10.4k, visually correct, but **slower** (GPU 15.0 vs 12.0 ms; max-64 cap 13.9 vs 12.0; RT GI 3.54 vs 1.79, SSAO 0.86 vs 0.57, shadow mask 0.74 vs 0.42, reflections 0.41 vs 0.23). The per-block TLAS wins because its model BLAS is shared and small; merging duplicates geometry per actor. **Recommendation:** next cull TLAS instances using the existing per-block visibility lists (occluded/far/small blocks); only then try pre-transformed merged vertices / one geometry per part or spatial cluster BLAS if culling is insufficient. Still needs stable identity/change tracking, build budget and compaction. Required before RT GI probes (D3) only if this design works.
+- A2: per-grid merged BLAS (**first slice 2026-12-12, experimental, default off; merged and TLAS-cull paths are both negative results so far**). Implemented per-actor merged BLAS with one geometry per (block, opaque part) and per-block `transformData`: 670 actors merged, TLAS block instances 80.6k -> 10.4k, visually correct, but **slower** (GPU 15.0 vs 12.0 ms; max-64 cap 13.9 vs 12.0; RT GI 3.54 vs 1.79, SSAO 0.86 vs 0.57, shadow mask 0.74 vs 0.42, reflections 0.41 vs 0.23). The per-block TLAS wins because its model BLAS is shared and small; merging duplicates geometry per actor. TLAS culling from the main-view per-block list was then tried: 80.6k -> 30.1k instances for ~0.2 ms, but the one-frame-stale list makes RT shadows/reflections flicker; default off. **Next lever is not instance merging/culling:** try A3/RT proxies (cheap block proxies) or ray budget/denoiser tuning; only revisit pre-transformed merged vertices / spatial clusters if a stable, measured win exists. Still needs stable identity/change tracking, build budget and compaction. Required before RT GI probes (D3) only if this design works.
 - A3: opaque-pass triangle reduction (6.3M triangles / 8.4 ms in the dense ship view): meshoptimizer-style clusters, hierarchical/cluster culling, interior-block hiding; visibility buffer later. Needs A1's dirty tracking. Also feeds RT proxies for A2.
 - A4: async compute queue + frame graph (resource aliasing, overlap of RT/cull/skinning with raster). Required by frame generation (C) and useful for D.
 
@@ -1340,8 +1347,10 @@ Temporary lighting diagnostics and the flip env flags were removed. No shadow wo
   instance culling. The 112-byte `RtGeometry` record is on the common path even when merged is off; measure a
   no-A2 build before keeping it. **Likely cause of the regression:** per-block TLAS instances share one small model
   BLAS (hot in cache), while the merged BLAS duplicates the block geometry per actor and loses that sharing; at 80k
-  instances the TLAS was already efficient. **Recommendation:** pivot to TLAS instance culling using the existing
-  per-block visibility lists (skip occluded/far/small blocks) before trying merged vertices or clusters.
+  instances the TLAS was already efficient. **Follow-up:** TLAS instance culling from the main-view per-block list was
+  tried and gave ~0.2 ms for 62% fewer instances but flickered RT shadows/reflections (one-frame-stale list); it is
+  default off and not worth stabilizing. **Recommendation:** stop pursuing instance merging/culling; next try
+  A3/RT proxies or ray budget/denoiser tuning.
 - **2026-12-12 (Vulkan 1.4 review, docs only)** — Confirmed the renderer targets Vulkan **1.3**:
   `VkApplicationInfo.apiVersion = VkVersion.Version_1_3` (`VulkanInstance.cs`), loader `>= 1.3` check,
   `DeviceCapabilities.Vulkan13` required, and Slang `-profile spirv_1_6` with the comment "Vulkan 1.3". The

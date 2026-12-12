@@ -77,6 +77,13 @@ internal sealed unsafe partial class ModelPass
     private ulong CubeIndicesAddress => cubeCullThisFrame ? cubeIndices.DeviceAddress : 0;
     private ulong CubeCountsAddress => cubeCullThisFrame ? cubeCounts.DeviceAddress : 0;
 
+    // A2 culling experiment: let the TLAS emitter use the main view's per-block list 1. Off by default because blocks
+    // hidden from the camera can still cast RT shadows or appear in reflections; A/B with VULKAN_RT_CULL=1.
+    public static readonly bool RtCullEnabled = Environment.GetEnvironmentVariable("VULKAN_RT_CULL") == "1";
+    public ulong CubeVisibleIndices => RtCullEnabled ? CubeIndicesAddress : 0;
+    public ulong CubeVisibleCounts => RtCullEnabled ? CubeCountsAddress : 0;
+    private static bool rtCullLogged;
+
     private static bool IsBlockActor(in GpuSceneActor state) =>
         state.Instances != 0 && state.InstanceCount > 0 &&
         (state.Flags & (GpuSceneActor.GenericInstances | GpuSceneActor.Skinned)) == 0;
@@ -219,6 +226,11 @@ internal sealed unsafe partial class ModelPass
         CubeBarrier(commands, VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderWrite,
             VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.VertexShader, VkAccessFlags2.ShaderRead);
         cubeCullThisFrame = true;
+        if (!rtCullLogged && RtCullEnabled)
+        {
+            rtCullLogged = true;
+            RenderLog.Info("Ray tracing: TLAS culling from the main-view per-block visible list (VULKAN_RT_CULL=1)");
+        }
     }
 
     // Phase 2, after the depth pyramid, before the actor-level phase 2 dispatch (which reads the counts).
