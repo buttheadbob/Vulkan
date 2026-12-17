@@ -55,6 +55,10 @@ internal sealed class GpuLod : IDisposable
     public long IndexPoolFirst = -1;
     public uint IndexPoolCount;
     public ModelIndexPool IndexPool;
+    // Meshlets (MeshletBuilder, VULKAN_MESHLETS=1) in the shared meshlet pool; -1 when none.
+    public long MeshletPoolFirst = -1;
+    public uint MeshletPoolCount;
+    public ModelIndexPool MeshletPool;
     public ModelPart[] Parts;
     public Dictionary<string, (int IndexStart, int IndexCount)[]> Sections; // MWM sections (highlights), may be null
     public BoundingBox Bounds;
@@ -74,6 +78,9 @@ internal sealed class GpuLod : IDisposable
         if (IndexPoolFirst >= 0)
             IndexPool?.Release((uint)IndexPoolFirst, IndexPoolCount);
         IndexPoolFirst = -1;
+        if (MeshletPoolFirst >= 0)
+            MeshletPool?.Release((uint)MeshletPoolFirst, MeshletPoolCount);
+        MeshletPoolFirst = -1;
     }
 }
 
@@ -168,6 +175,9 @@ internal sealed class ModelPart
     public string MaterialName;
     public int IndexStart;
     public int IndexCount;
+    // Mesh-shader path: absolute uint offset of the first meshlet descriptor in ModelCache.MeshletPool, and count.
+    public uint MeshletStart;
+    public uint MeshletCount;
     public TextureCache.Entry ColorMetal;
     public TextureCache.Entry NormalGloss;
     public TextureCache.Entry Extensions;
@@ -236,12 +246,13 @@ internal sealed class ModelCache : IDisposable
         this.context = context;
         this.textures = textures;
         IndexPool = new ModelIndexPool(context);
+        if (MeshletBuilder.Enabled)
+            MeshletPool = new ModelIndexPool(context, "model meshlet pool");
     }
 
     public ModelIndexPool IndexPool { get; }
-
-    // Render thread: a model's GPU buffers were just published (its staged uploads are submitted this frame).
-    public Action<GpuModel> Published;
+    public ModelIndexPool MeshletPool { get; }
+    private long meshletLods, meshletTotal, meshletTriangles;
 
     // Render thread. Starts the background load on first use; returns null until the model is on the GPU.
     public GpuModel Get(string model)
@@ -306,8 +317,6 @@ internal sealed class ModelCache : IDisposable
         model.Entry.Gpu = model.Gpu;
         model.Entry.State = LoadState.Ready;
         version++;
-        Published?.Invoke(model.Gpu);
-
     }
 
     private void Load(Entry entry)
@@ -478,6 +487,30 @@ internal sealed class ModelCache : IDisposable
             stride = 64;
         }
 
+        if (!data.IndicesOptimized)
+        {
+            // Triangle order for vertex reuse, inside the part and section ranges (VertexCacheOptimizer).
+            var boundaries = new List<int>(data.Parts.Count * 2 + 8);
+            foreach (var part in data.Parts)
+            {
+                boundaries.Add(part.IndexStart);
+                boundaries.Add(part.IndexStart + part.IndexCount);
+            }
+            if (data.Sections != null)
+            {
+                foreach (var ranges in data.Sections.Values)
+                {
+                    foreach (var (start, count) in ranges)
+                    {
+                        boundaries.Add(start);
+                        boundaries.Add(start + count);
+                    }
+                }
+            }
+            VertexCacheOptimizer.Optimize(data.Indices, data.Positions.Length, boundaries);
+            data.IndicesOptimized = true;
+        }
+
         var indexBytes = MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(data.Indices)).ToArray();
 
         var indexBuffer = GpuBuffer.Create(context, (ulong)indexBytes.Length,
@@ -493,6 +526,52 @@ internal sealed class ModelCache : IDisposable
             Upload(uploads, IndexPool.Buffer, indexBytes, (ulong)first * sizeof(uint));
         }
 
+        // Meshlets for the mesh-shader path (only with VULKAN_MESHLETS=1, and only when the indices are in the pool).
+        MeshletBuilder.Result meshlets = null;
+        long meshletFirst = -1;
+        if (MeshletPool != null && poolFirst >= 0)
+        {
+            var ranges = new List<(int, int)>(data.Parts.Count);
+            foreach (var part in data.Parts)
+                ranges.Add((part.IndexStart, part.IndexCount));
+            meshlets = MeshletBuilder.Build(data.Indices, data.Positions, ranges, data.Normals);
+            if (meshlets.TotalUints > 0 && MeshletPool.TryAllocate((uint)meshlets.TotalUints, out var meshletBase))
+            {
+                meshletFirst = meshletBase;
+                var lods = Interlocked.Increment(ref meshletLods);
+                Interlocked.Add(ref meshletTotal, meshlets.MeshletCount);
+                Interlocked.Add(ref meshletTriangles, meshlets.Triangles.Count);
+                if (lods % 2000 == 0)
+                    RenderLog.Info($"Meshlets: {lods} LODs, {meshletTotal:N0} meshlets, " +
+                                   $"{(double)meshletTriangles / Math.Max(meshletTotal, 1):F1} triangles each, " +
+                                   $"pool {MeshletPool.UsedIndices * 4L >> 20} MB; outward winding normal agrees with the " +
+                                   $"vertex normals for {MeshletBuilder.WindingAgree:N0}, disagrees for {MeshletBuilder.WindingDisagree:N0} triangles; " +
+                                   $"usable cone {MeshletBuilder.ConeMeshlets:N0} / none {MeshletBuilder.NoConeMeshlets:N0}");
+                var packed = meshlets.Pack(meshletBase);
+                var problem = MeshletBuilder.Validate(packed, meshletBase, meshlets, data.Positions.Length);
+                if (problem != null)
+                {
+                    // Never hand a broken block to the GPU: the model keeps zero meshlets (nothing is launched for it).
+                    RenderLog.Error($"Meshlets: model rejected: {problem}");
+                    MeshletPool.Release(meshletBase, (uint)meshlets.TotalUints);
+                    meshlets = null;
+                    meshletFirst = -1;
+                }
+                else
+                {
+                    foreach (var range in meshlets.Parts)
+                    {
+                        if (range.Count > 0)
+                            MeshletBuilder.UploadedParts[meshletBase + (uint)range.First * MeshletBuilder.DescriptorUints] = (uint)range.Count;
+                    }
+                    Upload(uploads, MeshletPool.Buffer, MemoryMarshal.AsBytes(new ReadOnlySpan<uint>(packed)).ToArray(),
+                        (ulong)meshletBase * sizeof(uint));
+                }
+            }
+            else
+                meshlets = null;
+        }
+
         var parts = new ModelPart[data.Parts.Count];
         for (var i = 0; i < parts.Length; i++)
         {
@@ -503,6 +582,9 @@ internal sealed class ModelCache : IDisposable
                 MaterialName = source.MaterialName,
                 IndexStart = source.IndexStart,
                 IndexCount = source.IndexCount,
+                MeshletStart = meshlets != null
+                    ? (uint)meshletFirst + (uint)meshlets.Parts[i].First * MeshletBuilder.DescriptorUints : 0u,
+                MeshletCount = meshlets != null ? (uint)meshlets.Parts[i].Count : 0u,
                 ColorMetal = textures.Get(source.ColorMetal, waitTillLoaded: false, TextureCache.TextureKind.ColorMetal),
                 NormalGloss = textures.Get(source.NormalGloss, waitTillLoaded: false, TextureCache.TextureKind.NormalGloss),
                 Extensions = textures.Get(source.Extensions, waitTillLoaded: false, TextureCache.TextureKind.Extensions),
@@ -544,6 +626,9 @@ internal sealed class ModelCache : IDisposable
             IndexPoolFirst = poolFirst,
             IndexPoolCount = indexCount,
             IndexPool = IndexPool,
+            MeshletPoolFirst = meshletFirst,
+            MeshletPoolCount = meshlets != null ? (uint)meshlets.TotalUints : 0u,
+            MeshletPool = MeshletPool,
             Parts = parts,
             Sections = data.Sections,
             Bounds = data.Bounds,
@@ -720,5 +805,6 @@ internal sealed class ModelCache : IDisposable
         decoded.Clear();
         prepared.Clear();
         IndexPool.Dispose();
+        MeshletPool?.Dispose();
     }
 }

@@ -163,7 +163,7 @@ internal sealed unsafe partial class ModelPass
             (uint)sizeof(InstanceCullPush), &push);
         api.vkCmdDispatch(commands, (instanceJobMaxCount + 63) / 64, (uint)instanceJobs.Count, 1);
         CubeBarrier(commands, VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderWrite,
-            VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.VertexShader, VkAccessFlags2.ShaderRead);
+            VkPipelineStageFlags2.ComputeShader | context.Device.GeometryStages, VkAccessFlags2.ShaderRead);
     }
 
     private void DisposeTreeCull()

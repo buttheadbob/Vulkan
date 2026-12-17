@@ -18,6 +18,7 @@ internal sealed class DeviceCapabilities
     // Required (the device is rejected without them)
     public bool Vulkan13;
     public bool DrawIndirectFirstInstance; // optional: per-cascade shadow draw lists
+    public bool PipelineStatisticsQuery;   // optional: VULKAN_GPU_PROFILE overdraw statistics
     public bool DynamicRendering;
     public bool Synchronization2;
     public bool TimelineSemaphore;
@@ -27,6 +28,7 @@ internal sealed class DeviceCapabilities
     public bool TextureCompressionBC;
     public bool SamplerAnisotropy;
     public bool ShaderInt64;          // 64-bit buffer addresses in shaders
+    public bool ShaderFloat16;        // FSR's FP16 math permutation (optional)
     public bool IndependentBlend;     // OIT accumulation/revealage blend states
     public bool UpdateUnusedWhilePending; // bindless slots written while other frames are in flight
     public bool ScalarBlockLayout;    // all shaders are compiled with -fvk-use-scalar-layout
@@ -40,7 +42,9 @@ internal sealed class DeviceCapabilities
 
     public bool MeetsRequirements(out string missing)
     {
-        missing = Type == VkPhysicalDeviceType.Cpu ? "hardware acceleration (software rasterizer)"
+        // VULKAN_ALLOW_CPU=1: accept a software driver (Tools/VulkanSmokeTest runs risky shaders there first).
+        missing = Type == VkPhysicalDeviceType.Cpu && System.Environment.GetEnvironmentVariable("VULKAN_ALLOW_CPU") != "1"
+            ? "hardware acceleration (software rasterizer)"
             : !Vulkan13 ? "Vulkan 1.3"
             : !DynamicRendering ? "dynamicRendering"
             : !Synchronization2 ? "synchronization2"

@@ -38,6 +38,28 @@ internal sealed unsafe class SpotShadowMaps : IDisposable
     public readonly List<Spot> Active = new();
     private int limit;
 
+    // Map cache (2026-12-17): a spot map is depth from the light, independent of the camera position, so it stays
+    // valid while the light's world pose, the static scene (ModelPass.StaticSceneVersion, VoxelPass.StaticRevision) and
+    // the actors in its range do not change. Re-rendered when one does, and every RefreshFrames (LOD changes; at most
+    // one age refresh per frame). Was 4 maps every frame: 0.31 ms at the user's view. VULKAN_SPOT_CACHE=0 disables.
+    private static readonly bool CacheEnabled = Environment.GetEnvironmentVariable("VULKAN_SPOT_CACHE") != "0";
+    private const int RefreshFrames = 30;
+    private readonly bool[] cacheValid = new bool[MaxMaps];
+    private readonly Vector3D[] cachePosition = new Vector3D[MaxMaps];
+    private readonly Vector3[] cacheForward = new Vector3[MaxMaps];
+    private readonly Vector3[] cacheUp = new Vector3[MaxMaps];
+    private readonly float[] cacheAperture = new float[MaxMaps];
+    private readonly float[] cacheRange = new float[MaxMaps];
+    private readonly long[] cacheModelVersion = new long[MaxMaps];
+    private readonly long[] cacheVoxelVersion = new long[MaxMaps];
+    private readonly long[] cacheModelFrame = new long[MaxMaps];
+    private readonly long[] cacheRenderedAt = new long[MaxMaps];
+    private long renderCounter;
+    public int RenderedThisFrame { get; private set; }
+    // VULKAN_SHADOW_STATS: re-render reasons since the last log (pose, scene version, moved actor, age, new).
+    public int StatPose, StatScene, StatMoved, StatAge, StatNew, StatSkipped, StatFrames;
+    public long StatModelTicks, StatVoxelTicks; // CPU time of the model cull dispatch / terrain recording
+
     // Test camera (VULKAN_DEBUG_SPOT_CAMERA): absolute position, forward and range of the first shadowed spot of the
     // last frame.
     public bool HasFirst { get; private set; }
@@ -118,11 +140,55 @@ internal sealed unsafe class SpotShadowMaps : IDisposable
         CameraState camera, VRageRender.MyNewLoddingSettings lodding, FrameConstants frameConstants)
     {
         var api = context.Device.Api;
+        renderCounter++;
+        RenderedThisFrame = 0;
+        var ageRefreshUsed = false;
+        var modelVersion = modelPass?.StaticSceneVersion ?? 0;
+        var voxelVersion = voxelPass?.StaticRevision ?? 0;
+        StatFrames++;
         foreach (var spot in Active)
         {
+            var map = spot.Map;
+            var absolute = cameraPosition + spot.Position;
+            if (!CacheEnabled || !cacheValid[map])
+                StatNew++;
+            else if (Vector3D.DistanceSquared(absolute, cachePosition[map]) >= 1e-6 ||
+                     Vector3.Dot(spot.Forward, cacheForward[map]) <= 0.999999f || Vector3.Dot(spot.Up, cacheUp[map]) <= 0.99999f ||
+                     spot.ApertureCos != cacheAperture[map] || spot.Range != cacheRange[map])
+                StatPose++;
+            else if (modelVersion != cacheModelVersion[map] || voxelVersion != cacheVoxelVersion[map])
+                StatScene++;
+            else if (modelPass?.DynamicChangedInCone(absolute, Vector3.Normalize(spot.Forward), spot.ApertureCos, spot.Range,
+                         cacheModelFrame[map]) ?? false)
+                StatMoved++;
+            else
+            {
+                var stale = renderCounter - cacheRenderedAt[map] >= RefreshFrames;
+                if (!stale || ageRefreshUsed)
+                {
+                    StatSkipped++;
+                    continue;
+                }
+                ageRefreshUsed = true;
+                StatAge++;
+            }
+            cacheValid[map] = true;
+            cachePosition[map] = absolute;
+            cacheForward[map] = spot.Forward;
+            cacheUp[map] = spot.Up;
+            cacheAperture[map] = spot.ApertureCos;
+            cacheRange[map] = spot.Range;
+            cacheModelVersion[map] = modelVersion;
+            cacheVoxelVersion[map] = voxelVersion;
+            cacheModelFrame[map] = modelPass?.FrameIndex ?? 0;
+            cacheRenderedAt[map] = renderCounter;
+            RenderedThisFrame++;
+
             var viewProjection = ViewProjection(spot);
             var view = CameraState.CreateOrthographic(Matrix.Identity, viewProjection, camera.Position);
+            var t0 = System.Diagnostics.Stopwatch.GetTimestamp();
             var models = modelPass != null && modelPass.DispatchDepthView(commands, frameSlot, view, lodding, 0u);
+            StatModelTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
 
             Transition(commands, spot.Map, VkImageLayout.DepthAttachmentOptimal);
             var depth = new VkRenderingAttachmentInfo
@@ -144,9 +210,11 @@ internal sealed unsafe class SpotShadowMaps : IDisposable
                 modelPass.DrawSkyOcclusion(commands, viewProjection, Size);
             if (voxelPass != null)
             {
+                var t1 = System.Diagnostics.Stopwatch.GetTimestamp();
                 var allocation = context.Transient.Allocate<FrameConstants>();
                 allocation.As<FrameConstants>() = CameraState.WithViewProjection(frameConstants, viewProjection);
                 voxelPass.RecordShadowCascade(commands, viewProjection, camera.Position, allocation.Address, Size);
+                StatVoxelTicks += System.Diagnostics.Stopwatch.GetTimestamp() - t1;
             }
             api.vkCmdEndRendering(commands);
             Transition(commands, spot.Map, VkImageLayout.ShaderReadOnlyOptimal);

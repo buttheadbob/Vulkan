@@ -7,13 +7,18 @@ using Vortice.Vulkan;
 
 namespace ClientPlugin.Render.Scene;
 
-// Temporal anti-aliasing (Post/Taa.slang): resolves the tonemapped composite against the reprojected history
-// into one of two RGBA16F images (ping-pong) at output resolution. The written image is the frame's final
-// colour; FXAA then only copies it to the backbuffer.
-internal sealed unsafe class TaaPass : IDisposable
+// Temporal anti-aliasing (Post/Taa.slang): resolves the linear HDR scene resolve against the reprojected history
+// into one of two RGBA16F images (ping-pong) at output resolution. The written image is the frame's HDR colour;
+// the tonemap pass then maps it to the display and FXAA copies it to the backbuffer.
+internal sealed unsafe class TaaPass : IUpscaler
 {
     private const VkFormat Format = VkFormat.R16G16B16A16Sfloat;
-    private const float CurrentWeight = 0.1f;
+    // History blend: VULKAN_TAA_WEIGHT overrides for tuning (default 0.1 = 10 % current frame).
+    private static readonly float CurrentWeight =
+        float.TryParse(Environment.GetEnvironmentVariable("VULKAN_TAA_WEIGHT"),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var weight)
+            ? Math.Clamp(weight, 0.01f, 0.5f)
+            : 0.1f;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct PushConstants
@@ -28,9 +33,12 @@ internal sealed unsafe class TaaPass : IDisposable
         public uint HistoryValid;
         public float CurrentWeight;
         public uint DebugMode;
+        public uint ReactiveTexture;
+        public uint ExposureTexture;
     }
 
-    private static readonly uint DebugMode = Environment.GetEnvironmentVariable("VULKAN_TAA_DEBUG") == "1" ? 1u : 0u;
+    private static readonly uint DebugMode =
+        uint.TryParse(Environment.GetEnvironmentVariable("VULKAN_TAA_DEBUG"), out var debugMode) ? debugMode : 0u;
 
     private readonly GpuContext context;
     private readonly VkPipeline pipeline;
@@ -59,11 +67,20 @@ internal sealed unsafe class TaaPass : IDisposable
         }.Build(context, "taa");
     }
 
-    // Records the resolve; returns the bindless slot of the anti-aliased frame. reset drops the history (camera
-    // cuts, first frame).
-    // inputExtent: size of the current (composite) image; smaller than outputExtent = temporal upscaling.
-    public uint Record(VkCommandBuffer commands, uint currentSlot, VkExtent2D inputExtent, SceneTargets targets,
-        VkExtent2D outputExtent, ulong frameConstants, bool reset)
+    public string Name => "TAAU";
+    public bool ProvidesJitter => false;
+
+    public void Reset() => valid = false;
+
+    public int JitterPhaseCount(uint renderWidth, uint displayWidth) => 1;
+
+    public Vector2 GetJitterOffset(int index, int phaseCount) => Vector2.Zero;
+
+    // Records the resolve; returns the bindless slot of the anti-aliased HDR frame.
+    // inputExtent: size of the current (HDR resolve) image; smaller than outputExtent = temporal upscaling.
+    public uint Record(VkCommandBuffer commands, uint currentSlot, GpuImage currentImage, VkExtent2D inputExtent,
+        SceneTargets targets, VkExtent2D outputExtent, ulong frameConstants, uint reactiveSlot,
+        GpuImage reactiveImage, uint exposureSlot, GpuImage exposureImage, uint motionSlot, GpuImage motionImage)
     {
         EnsureSize(outputExtent);
         var api = context.Device.Api;
@@ -102,9 +119,11 @@ internal sealed unsafe class TaaPass : IDisposable
             DepthTexture = targets.DepthSlot,
             OutputSize = new Vector2(extent.width, extent.height),
             InputSize = new Vector2(inputExtent.width, inputExtent.height),
-            HistoryValid = valid && !reset && layouts[read] == VkImageLayout.ShaderReadOnlyOptimal ? 1u : 0u,
+            HistoryValid = valid && layouts[read] == VkImageLayout.ShaderReadOnlyOptimal ? 1u : 0u,
             CurrentWeight = CurrentWeight,
             DebugMode = DebugMode,
+            ReactiveTexture = reactiveSlot,
+            ExposureTexture = exposureSlot,
         };
         api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0,
             (uint)sizeof(PushConstants), &push);

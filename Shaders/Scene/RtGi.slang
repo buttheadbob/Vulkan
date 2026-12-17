@@ -18,7 +18,7 @@ struct PushConstants
     FrameConstants* frame;
     uint depthTexture;
     uint gbufferTexture;
-    uint historyTexture;    // previous frame's result (0 = none)
+    uint checkerboard;      // 1: trace half of the texels per frame (alternating), the denoiser carries the others
     uint rays;              // rays per pixel
     uint frameIndex;
     float maxRadiance;      // fireflies are clamped to this per channel
@@ -27,6 +27,8 @@ struct PushConstants
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
+
+static const float GiRayLength = 250.0;
 
 struct VertexOutput
 {
@@ -78,6 +80,11 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
     float3 normal = normalize(gbuffer.xyz * 2.0 - 1.0);
     if (dot(normal, -position) < 0.0)
         normal = -normal;
+    // Checkerboard (2026-12-17): every other texel per frame, alternating; alpha 0.5 tells Scene/Denoise.slang to keep
+    // the history. Trace 2.56 -> 2.01 ms at 4K Medium with unchanged GI noise in a pan (8x8-block alternation: 1.93 ms
+    // but visibly noisier in motion).
+    if (push.checkerboard != 0u && ((uint(texel.x + texel.y) + push.frameIndex) & 1u) != 0u)
+        return float4(0.0, 0.0, 0.0, 0.5);
 
     float3 tangent = normalize(abs(normal.y) < 0.99 ? cross(normal, float3(0, 1, 0)) : cross(normal, float3(1, 0, 0)));
     float3 bitangent = cross(normal, tangent);
@@ -95,7 +102,9 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
         float3 direction = tangent * (cos(phi) * sinTheta) + bitangent * (sin(phi) * sinTheta) +
                            normal * sqrt(max(1.0 - u.x, 0.0));
         bool hit;
-        float3 radiance = traceRadiance(frame, origin, direction, true, false, hit, normal);
+        // 250 m rays (the TLAS holds blocks within 250 m; farther hits are what the probe already shows) and cascade
+        // sun visibility at the hit instead of a second ray (2026-12-17: trace 3.65 ms at 4K Medium before).
+        float3 radiance = traceRadiance(frame, origin, direction, true, false, hit, normal, GiRayLength, true);
         if (!hit)
             continue; // the probe already holds the sky
         radiance = min(radiance, push.maxRadiance);

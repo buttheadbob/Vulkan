@@ -54,12 +54,12 @@ internal struct FrameConstants
     // Dynamic lights (0 when none): array of GpuLight, count capped at SceneLights.MaxLights
     public ulong Lights;
     public uint LightCount;
-    public uint Pad2;
+    public float PrevJitterX; // previous frame's projection jitter (NDC), see Environment.slang previousFrameUv
 
     // MyPostprocessSettings.Data.BloomEmissiveness: the game makes indicator materials much
     // brighter than 1 (the test world uses 120)
     public float EmissiveScale;
-    public uint Pad3;
+    public float PrevJitterY;
 
     // Stock back directional lights (fill from the environment/planet).
     public Vector4 BackLight1Direction; // xyz: direction FROM light, w: gloss factor
@@ -274,8 +274,9 @@ internal sealed class CameraState
         Position = message.CameraPosition;
         Near = message.NearPlane;
         Far = message.FarPlane;
-        FovH = message.FOV;
-        FovV = (float)(2.0 * Math.Atan(Math.Tan(message.FOV / 2.0) * (resolution.Y / (double)resolution.X)));
+        // MyCamera builds its projection with CreatePerspectiveFieldOfView, so message.FOV is the vertical FOV.
+        FovV = message.FOV;
+        FovH = (float)(2.0 * Math.Atan(Math.Tan(message.FOV / 2.0) * aspect));
         LodCoefficient = message.FOV > 0f && resolution.Y > 0
             ? (float)(Math.Tan(message.FOV / 2.0) / Math.Tan(35.0 * Math.PI / 180.0) * (1080.0 / resolution.Y))
             : 1f;
@@ -393,7 +394,7 @@ internal sealed class CameraState
 
     public void SetDebugLookAt(Vector3D eye, Vector3D target, Vector3D up, Vector2I resolution)
     {
-        var fov = FovH > 0f ? FovH : 1.2f;
+        var fov = FovV > 0f ? FovV : 1.2f;
         var message = new MyRenderMessageSetCameraViewMatrix
         {
             ViewMatrix = MatrixD.CreateLookAt(eye, target, up),

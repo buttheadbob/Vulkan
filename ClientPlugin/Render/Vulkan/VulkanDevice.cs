@@ -27,6 +27,15 @@ internal sealed unsafe class VulkanDevice : IDisposable
     // Hardware ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query), enabled when the GPU supports it
     // (Phase 6). VULKAN_NO_RT=1 leaves it off.
     public bool RayTracing { get; private set; }
+    // VK_EXT_mesh_shader enabled (only with VULKAN_MESHLETS=1).
+    public bool MeshShaders { get; private set; }
+
+    // The stages that read per-draw data (bucket draw data, instance lists, skinned vertices). Use this instead of
+    // VertexShader in barriers: RADV runs task shaders on a separate compute ring that only synchronises when the task
+    // stage is named.
+    public VkPipelineStageFlags2 GeometryStages => MeshShaders
+        ? VkPipelineStageFlags2.VertexShader | VkPipelineStageFlags2.TaskShaderEXT | VkPipelineStageFlags2.MeshShaderEXT
+        : VkPipelineStageFlags2.VertexShader;
 
     // Serializes queue submission and presentation, VkQueue access must be externally synchronized
     public readonly object QueueLock = new();
@@ -91,9 +100,20 @@ internal sealed unsafe class VulkanDevice : IDisposable
             ? "Ray tracing: enabled (acceleration structures + ray query)"
             : $"Ray tracing: off ({(selected.RayQuery ? "VULKAN_NO_RT or missing features" : "not supported by the GPU")})");
 
-        var features13 = new VkPhysicalDeviceVulkan13Features
+        // Mesh shaders: only for the experimental meshlet geometry path (VULKAN_MESHLETS=1, Docs/Roadmap.md A3).
+        var meshShaders = availableExtensions.Contains("VK_EXT_mesh_shader") &&
+                          Environment.GetEnvironmentVariable("VULKAN_MESHLETS") == "1";
+        var meshFeatures = new VkPhysicalDeviceMeshShaderFeaturesEXT
         {
             pNext = rayTracing ? &accelerationFeatures : faultEnabled ? &faultFeatures : null,
+            meshShader = true,
+            taskShader = true,
+        };
+        if (meshShaders)
+            extensions.Add("VK_EXT_mesh_shader");
+        var features13 = new VkPhysicalDeviceVulkan13Features
+        {
+            pNext = meshShaders ? &meshFeatures : rayTracing ? &accelerationFeatures : faultEnabled ? &faultFeatures : null,
             dynamicRendering = true,
             synchronization2 = true,
             shaderDemoteToHelperInvocation = true,
@@ -112,6 +132,9 @@ internal sealed unsafe class VulkanDevice : IDisposable
             descriptorBindingSampledImageUpdateAfterBind = true,
             descriptorBindingUpdateUnusedWhilePending = true,
             scalarBlockLayout = true,
+            // Optional, but enabled when supported: FSR's FP16 shader permutation needs it. No renderer pass
+            // depends on it, so unsupported devices simply use the 32-bit FSR blobs.
+            shaderFloat16 = selected.ShaderFloat16,
         };
         var features11 = new VkPhysicalDeviceVulkan11Features
         {
@@ -125,6 +148,8 @@ internal sealed unsafe class VulkanDevice : IDisposable
         features2.features.independentBlend = true;
         // Optional: per-cascade shadow lists carry the draw-data index in firstInstance.
         features2.features.drawIndirectFirstInstance = selected.DrawIndirectFirstInstance;
+        // Optional: fragment-shader invocation counts for the VULKAN_GPU_PROFILE overdraw log.
+        features2.features.pipelineStatisticsQuery = selected.PipelineStatisticsQuery;
 
         var priority = 1f;
         var queueInfos = new VkDeviceQueueCreateInfo[transferFamily.HasValue ? 2 : 1];
@@ -179,6 +204,7 @@ internal sealed unsafe class VulkanDevice : IDisposable
                 TransferQueue = transferQueue,
                 DeviceFaultEnabled = faultEnabled,
                 RayTracing = rayTracing,
+                MeshShaders = meshShaders,
             };
         }
     }

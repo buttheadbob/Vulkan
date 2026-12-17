@@ -25,6 +25,12 @@ public enum FrameLimitKind
     Fps240
 }
 
+public enum UpscalerKind
+{
+    BuiltInTaau,
+    AmdFsr,
+}
+
 public enum TonemapperKind
 {
     Stock,
@@ -80,7 +86,12 @@ public class Config : INotifyPropertyChanged
     private bool fxaa = true;
     private bool taa = true;
     private int upscaling;
+    private UpscalerKind upscalerChoice;
     private float sharpening;
+    private float fsrSharpening = 0.8f;
+    private static readonly float? ModelDetailOverride =
+        float.TryParse(System.Environment.GetEnvironmentVariable("VULKAN_MODEL_DETAIL"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var modelDetailOverride) ? modelDetailOverride : null;
     private int spotShadows = 4;
     private float contactShadows = 1f;
     private bool enhancedFoliage = true;
@@ -190,7 +201,7 @@ public class Config : INotifyPropertyChanged
 
     [Separator("Shadows", tab: "Quality")]
 
-    [Checkbox(label: "Sun shadows (restart required)", description: "Experimental cascaded sun shadows with soft PCF and alpha-tested casters. Restart required. Contact shadows, LOD1+ verification and quality options are planned.")]
+    [Checkbox(label: "Sun shadows (restart required)", description: "Cascaded sun shadows with soft filtering, alpha-tested casters and a long-range terrain shadow. On ray-tracing GPUs the Ray-traced shadows setting below replaces them near the camera. Restart required.")]
     public bool Shadows
     {
         get => shadows;
@@ -301,11 +312,34 @@ public class Config : INotifyPropertyChanged
         set => SetField(ref upscaling, value < 0 ? 0 : value > 3 ? 3 : value);
     }
 
+    // Test-only overrides used by the VULKAN_TEST_UPSCALERS matrix; they never touch the saved config.
+    public static int? TestUpscaling;
+    public static UpscalerKind? TestUpscaler;
+
     // The Upscaling level in effect; VULKAN_UPSCALING=<0..3> overrides the saved value for tests.
+    // VULKAN_MODEL_DETAIL=<x>: test override of Model detail distance (profiling the LOD/triangle trade-off without
+    // touching the user's config; never saved).
+    public static float EffectiveModelDetail => ModelDetailOverride ?? Current.ModelDetail;
+
     public static int EffectiveUpscaling =>
-        int.TryParse(System.Environment.GetEnvironmentVariable("VULKAN_UPSCALING"), out var level)
+        TestUpscaling ?? (int.TryParse(System.Environment.GetEnvironmentVariable("VULKAN_UPSCALING"), out var level)
             ? System.Math.Clamp(level, 0, 3)
-            : Current.Upscaling;
+            : Current.Upscaling);
+
+    [Dropdown(label: "Upscaler", description: "Backend used when Upscaling is above Off. Built-in TAAU runs everywhere; AMD FSR uses the FidelityFX runtime deployed with the plugin (the open FSR 3.1 Vulkan provider on Linux, the unified AMD FSR loader/provider on Windows when present). Falls back to the built-in TAAU if the native runtime is missing.")]
+    public UpscalerKind Upscaler
+    {
+        get => upscalerChoice;
+        set => SetField(ref upscalerChoice, value);
+    }
+
+    // The upscaler backend in effect; VULKAN_UPSCALER=taau|fsr overrides the saved value for tests.
+    public static UpscalerKind EffectiveUpscaler =>
+        TestUpscaler ?? (System.Environment.GetEnvironmentVariable("VULKAN_UPSCALER") is { Length: > 0 } value
+            ? (string.Equals(value, "fsr", System.StringComparison.OrdinalIgnoreCase)
+                ? UpscalerKind.AmdFsr
+                : UpscalerKind.BuiltInTaau)
+            : Current.Upscaler);
 
     // Render resolution per axis for an Upscaling level (FSR 2 ratios: 1.5x / 1.7x / 2.0x).
     public static float UpscaleFactor(int level) => level switch
@@ -322,6 +356,14 @@ public class Config : INotifyPropertyChanged
     {
         get => sharpening;
         set => SetField(ref sharpening, value < 0f ? 0f : value > 1f ? 1f : value);
+    }
+
+    [Slider(0f, 1f, 0.05f, label: "FSR upscaling sharpening",
+        description: "AMD FSR's own sharpening (RCAS) when FSR upscales (Quality/Balanced/Performance). FSR's reconstruction is softer than the built-in upscaler while the camera moves; 0.8 (AMD's recommendation) restores it. Native AA uses the Sharpening setting above.")]
+    public float FsrSharpening
+    {
+        get => fsrSharpening;
+        set => SetField(ref fsrSharpening, value < 0f ? 0f : value > 1f ? 1f : value);
     }
 
     [Checkbox(label: "Enhanced foliage", description: "More natural grass: sunlight glows through backlit blades, blades darken towards their base, colour varies per blade and across larger patches, and the sun glint is broken up. Off: stock grass shading. Small GPU cost.")]

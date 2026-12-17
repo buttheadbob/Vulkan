@@ -30,6 +30,9 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         public ulong Address;
         public long Triangles;
         public uint GeometryBase; // first RtGeometryInfo entry (TLAS instance custom index); 0 = all opaque
+        // On-demand streaming: model BLAS owners are touched by near actors; evicted when unseen for RT_BLAS_AGE.
+        public GpuModel Owner;
+        public long LastUsedFrame;
     }
 
     // Must match Common/Environment.slang RtGeometry (112 bytes): per BLAS geometry, for the RT alpha test and hit
@@ -122,6 +125,14 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         float.TryParse(Environment.GetEnvironmentVariable("VULKAN_RT_RANGE"), System.Globalization.NumberStyles.Float,
             System.Globalization.CultureInfo.InvariantCulture, out var range) ? (range <= 0f ? 3.4e38f : range) : 250f;
 
+    // On-demand BLAS builds use a prefetch ring beyond the TLAS range, so a model is ready before its blocks enter
+    // the ray-traced neighbourhood. VULKAN_RT_BLAS_PREFETCH scales it (1 = no prefetch; default 1.5).
+    public static readonly float BlasPrefetchRange = InstanceRange *
+        (float.TryParse(Environment.GetEnvironmentVariable("VULKAN_RT_BLAS_PREFETCH"),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var prefetch)
+            ? Math.Max(1f, prefetch)
+            : 1.5f);
+
     // A2: per-actor merged BLAS for cube-instance blocks. The BLAS is built in actor-local space with one geometry
     // per (block, opaque part), each geometry carrying its block's transformData; the TLAS then has one instance
     // for the whole actor instead of one per block. Off until verified; VULKAN_RT_MERGED=1 enables it.
@@ -177,7 +188,15 @@ internal sealed unsafe class AccelerationStructures : IDisposable
     // Compaction: compacted sizes of this slot's builds are queried after the build and read back when the slot comes
     // around again (its fence passed), then each BLAS is copied into a right-sized one.
     private readonly VkQueryPool[] sizeQueries = new VkQueryPool[FrameLoop.FramesInFlight];
-    private readonly List<GpuLod>[] querySlots = new List<GpuLod>[FrameLoop.FramesInFlight];
+    // Compaction query entries: a model LOD or a terrain/geometry key. Terrain BLASes are compacted on the same
+    // delayed-query path as model BLASes (no frame-time cost; saves VRAM on the 256 MB+ terrain set).
+    private struct CompactionEntry
+    {
+        public GpuLod Lod;
+        public object Key;
+    }
+
+    private readonly List<CompactionEntry>[] querySlots = new List<CompactionEntry>[FrameLoop.FramesInFlight];
     private long savedBytes;
     private readonly ulong scratchAlignment;
     private long frame;
@@ -201,7 +220,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         }
         for (var i = 0; i < sizeQueries.Length; i++)
         {
-            querySlots[i] = new List<GpuLod>();
+            querySlots[i] = new List<CompactionEntry>();
             var poolInfo = new VkQueryPoolCreateInfo
             {
                 queryType = VkQueryType.AccelerationStructureCompactedSizeKHR,
@@ -310,6 +329,51 @@ internal sealed unsafe class AccelerationStructures : IDisposable
 
     public bool TryGet(GpuLod lod, out Blas blas) => built.TryGetValue(lod, out blas);
 
+    // Called by ModelPass for models used by actors inside the RT range; keeps their BLAS alive.
+    public void Touch(GpuLod lod)
+    {
+        if (built.TryGetValue(lod, out var blas))
+            blas.LastUsedFrame = frame;
+    }
+
+    public static readonly long BlasMaxAge =
+        long.TryParse(Environment.GetEnvironmentVariable("VULKAN_RT_BLAS_AGE"), out var blasAge)
+            ? Math.Max(30, blasAge)
+            : 240;
+
+    // Release model BLASes no near actor has touched for BlasMaxAge frames. The next near use re-enqueues the model.
+    public void PruneUnused(long currentFrame)
+    {
+        List<GpuLod> remove = null;
+        foreach (var pair in built)
+        {
+            var blas = pair.Value;
+            if (blas.Owner == null || currentFrame - blas.LastUsedFrame <= BlasMaxAge)
+                continue;
+            (remove ??= []).Add(pair.Key);
+        }
+        if (remove == null)
+            return;
+        var api = context.Device.Api;
+        long bytes = 0;
+        foreach (var lod in remove)
+        {
+            if (!built.Remove(lod, out var blas))
+                continue;
+            var handle = blas.Handle;
+            context.Release(() => api.vkDestroyAccelerationStructureKHR(handle, null));
+            blas.Storage.Dispose();
+            totalBytes -= (long)blas.Storage.Size;
+            totalTriangles -= blas.Triangles;
+            bytes += (long)blas.Storage.Size;
+            if (blas.Owner != null)
+                queued.Remove(blas.Owner);
+            Version++;
+        }
+        if (Debug)
+            RenderLog.Info($"Ray tracing: pruned {remove.Count} model BLAS ({bytes >> 20} MB, age {BlasMaxAge} frames)");
+    }
+
     // High bit of RtGeometry.colorMetal: the texture is a generated screen target (LCD / cockpit screen): its alpha is
     // not metalness and the hit is shaded as an emissive display (as the rasterised Screen material flag).
     public const uint ScreenSlotFlag = 0x80000000u;
@@ -369,6 +433,8 @@ internal sealed unsafe class AccelerationStructures : IDisposable
     public void RecordBuilds(VkCommandBuffer commands, int frameSlot)
     {
         frame++;
+        if (frame % 120 == 0)
+            PruneUnused(frame);
         CompactQueried(commands, frameSlot);
         if (pending.Count == 0 && pendingGeometry.Count == 0 && pendingMerged.Count == 0)
         {
@@ -412,11 +478,16 @@ internal sealed unsafe class AccelerationStructures : IDisposable
             triangles += count;
             builds++;
             if (count > 0)
-                builtThisFrame.Add(lod);
+            {
+                var builtBlas = built[lod];
+                builtBlas.Owner = model;
+                builtBlas.LastUsedFrame = frame;
+                builtThisFrame.Add(new CompactionEntry { Lod = lod });
+            }
         }
 
-        // Terrain cells after the models (not compacted: cells are replaced as the clipmap moves).
-        BuildPendingGeometry(commands, arena, ref arenaOffset, ref triangles, ref builds);
+        // Terrain cells after the models (compacted on the delayed-query path like model BLASes).
+        BuildPendingGeometry(commands, arena, ref arenaOffset, ref triangles, ref builds, builtThisFrame);
 
         // A2 merged BLAS after the model/terrain builds, with their own per-frame budget.
         BuildPendingMerged(commands, arena, ref arenaOffset, ref triangles, ref builds);
@@ -437,7 +508,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
             {
                 var handles = stackalloc VkAccelerationStructureKHR[builtThisFrame.Count];
                 for (var i = 0; i < builtThisFrame.Count; i++)
-                    handles[i] = built[builtThisFrame[i]].Handle;
+                    handles[i] = ResolveCompaction(builtThisFrame[i])?.Handle ?? VkAccelerationStructureKHR.Null;
                 api.vkCmdWriteAccelerationStructuresPropertiesKHR(commands, (uint)builtThisFrame.Count, handles,
                     VkQueryType.AccelerationStructureCompactedSizeKHR, sizeQueries[frameSlot], 0);
             }
@@ -452,23 +523,24 @@ internal sealed unsafe class AccelerationStructures : IDisposable
     // available: copy each BLAS into a right-sized one (compact mode) and release the original after this frame.
     private void CompactQueried(VkCommandBuffer commands, int frameSlot)
     {
-        var lods = querySlots[frameSlot];
-        if (lods.Count == 0)
+        var entries = querySlots[frameSlot];
+        if (entries.Count == 0)
             return;
         var api = context.Device.Api;
-        var sizes = stackalloc ulong[lods.Count];
-        var result = api.vkGetQueryPoolResults(sizeQueries[frameSlot], 0, (uint)lods.Count, (nuint)(lods.Count * 8),
+        var sizes = stackalloc ulong[entries.Count];
+        var result = api.vkGetQueryPoolResults(sizeQueries[frameSlot], 0, (uint)entries.Count, (nuint)(entries.Count * 8),
             sizes, 8, VkQueryResultFlags.Bit64);
         if (result != VkResult.Success)
         {
-            RenderLog.Warning($"Ray tracing: BLAS size query not ready ({result}); compaction skipped for {lods.Count}");
-            lods.Clear();
+            RenderLog.Warning($"Ray tracing: BLAS size query not ready ({result}); compaction skipped for {entries.Count}");
+            entries.Clear();
             return;
         }
         var copies = 0;
-        for (var i = 0; i < lods.Count; i++)
+        for (var i = 0; i < entries.Count; i++)
         {
-            if (!built.TryGetValue(lods[i], out var original) || sizes[i] == 0 ||
+            var original = ResolveCompaction(entries[i]);
+            if (original == null || sizes[i] == 0 ||
                 sizes[i] >= (ulong)(original.Storage.Size * 0.95))
                 continue;
             var storage = GpuBuffer.Create(context, sizes[i],
@@ -491,14 +563,17 @@ internal sealed unsafe class AccelerationStructures : IDisposable
             };
             api.vkCmdCopyAccelerationStructureKHR(commands, &copy);
             var addressInfo = new VkAccelerationStructureDeviceAddressInfoKHR { accelerationStructure = handle };
-            built[lods[i]] = new Blas
+            var replacement = new Blas
             {
                 Handle = handle,
                 Storage = storage,
                 Address = api.vkGetAccelerationStructureDeviceAddressKHR(&addressInfo),
                 Triangles = original.Triangles,
                 GeometryBase = original.GeometryBase,
+                Owner = original.Owner,
+                LastUsedFrame = original.LastUsedFrame,
             };
+            ReplaceCompaction(entries[i], replacement);
             var oldHandle = original.Handle;
             context.Release(() => api.vkDestroyAccelerationStructureKHR(oldHandle, null));
             original.Storage.Dispose();
@@ -508,7 +583,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
             savedBytes += saved;
             copies++;
         }
-        lods.Clear();
+        entries.Clear();
         if (copies == 0)
             return;
         var barrier = new VkMemoryBarrier2
@@ -522,6 +597,19 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         api.vkCmdPipelineBarrier2(commands, &dependency);
         if (Debug)
             RenderLog.Info($"Ray tracing: {copies} BLAS compacted ({savedBytes >> 20} MB saved so far)");
+    }
+
+    private Blas ResolveCompaction(CompactionEntry entry) =>
+        entry.Lod != null
+            ? built.GetValueOrDefault(entry.Lod)
+            : geometryBlas.GetValueOrDefault(entry.Key);
+
+    private void ReplaceCompaction(CompactionEntry entry, Blas blas)
+    {
+        if (entry.Lod != null)
+            built[entry.Lod] = blas;
+        else if (entry.Key != null)
+            geometryBlas[entry.Key] = blas;
     }
 
     // Returns the triangle count, 0 when the LOD has no opaque geometry, -1 when the scratch arena is exhausted.
@@ -795,7 +883,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
     }
 
     private void BuildPendingGeometry(VkCommandBuffer commands, GpuBuffer arena, ref ulong arenaOffset, ref long triangles,
-        ref int builds)
+        ref int builds, List<CompactionEntry> builtThisFrame)
     {
         while (pendingGeometry.Count > 0 && builds < BuildBudget && triangles < TriangleBudget)
         {
@@ -823,6 +911,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
             }
             ReleaseGeometry(key);
             geometryBlas[key] = blas;
+            builtThisFrame.Add(new CompactionEntry { Key = key });
             triangles += blas.Triangles;
             builds++;
         }
@@ -1209,6 +1298,8 @@ internal sealed unsafe class AccelerationStructures : IDisposable
             dstAccelerationStructure = tlas,
         };
         buildInfo.scratchData.deviceAddress = AlignUp(tlasScratch.DeviceAddress, scratchAlignment);
+        // Full capacity: unused slots are zero (inactive). Building only the live count (+25 %) measured no gain on
+        // RADV (2026-12-17, 0.47 vs 0.48 ms for 81k live of 132k slots) and could drop instances on a sudden jump.
         var range = new VkAccelerationStructureBuildRangeInfoKHR { primitiveCount = instanceCapacity };
         var pRange = &range;
         api.vkCmdBuildAccelerationStructuresKHR(commands, 1, &buildInfo, &pRange);

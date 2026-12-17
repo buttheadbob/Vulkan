@@ -63,6 +63,7 @@ public sealed class VulkanRender : IMyRender
     private ulong lastFrameConstants;
     private bool loggedCameraUp;
     private BillboardPass billboards;
+    private ThrusterPass thrusters;
     private readonly ThrusterEffects thrusterEffects = new();
     private CompositePass composite;
     private SsaoPass ssaoPass;
@@ -71,8 +72,8 @@ public sealed class VulkanRender : IMyRender
     private static readonly int? forcedVolumetric =
         int.TryParse(Environment.GetEnvironmentVariable("VULKAN_VOLUMETRIC"), out var volumetricLevel) ? volumetricLevel : null;
     private FxaaPass fxaa;
-    private TaaPass taaPass;
-    private VkFormat compositeFormat;
+    private IUpscaler upscaler;
+    private MotionFillPass motionFill;    private VkFormat compositeFormat;
     private GpuBuffer renderSettingsBuffer;
     private int renderSettingsDirty;
     private ModelCache models;
@@ -277,9 +278,9 @@ public sealed class VulkanRender : IMyRender
             frameLoop = new FrameLoop(device, swapchain);
 
             // Temporal upscaling samples material textures at the output resolution's mip (restart to change).
-            BindlessDescriptors.MaterialLodBias = taaEnabled && Config.EffectiveUpscaling > 0
+            BindlessDescriptors.MaterialLodBias = (taaEnabled && Config.EffectiveUpscaling > 0
                 ? MathF.Log2(Config.UpscaleFactor(Config.EffectiveUpscaling))
-                : 0f;
+                : 0f) + LodBiasExtra;
             gpu = new GpuContext(instance, device);
             renderSettingsBuffer = GpuBuffer.Create(gpu, (ulong)GpuRenderSettings.Size,
                 VkBufferUsageFlags.StorageBuffer, hostVisible: true);
@@ -300,7 +301,7 @@ public sealed class VulkanRender : IMyRender
             if (device.RayTracing && rtWanted)
             {
                 accelerationStructures = new AccelerationStructures(gpu) { ProfileMark = ProfileMark };
-                models.Published = accelerationStructures.Enqueue;
+                // BLAS builds are on demand from ModelPass for models near the RT range (not every preloaded model).
                 rtShadowMask = new RtShadowMaskPass(gpu);
                 rtReflections = new RtReflectionPass(gpu);
                 rtGi = new RtGiPass(gpu);
@@ -339,9 +340,11 @@ public sealed class VulkanRender : IMyRender
             sceneLights.Textures = textures;
             actors.Textures = textures;
             billboards.ActorRecord = id => modelPass?.RecordIndexOf(id) ?? -1;
+            thrusters = new ThrusterPass(gpu);
+            thrusters.ActorRecord = id => modelPass?.RecordIndexOf(id) ?? -1;
             if (!probeDisabled)
             {
-                probePass = new ProbePass(gpu, modelPass, skyboxPass, billboards, voxelPass,
+                probePass = new ProbePass(gpu, modelPass, skyboxPass, billboards, thrusters, voxelPass,
                     ProbeResolution(Config.Current.ReflectionProbeQuality));
                 // Stock renders the atmosphere into the environment probe, so reflections (water, glossy
                 // hulls) see the sky colour instead of black space.
@@ -419,13 +422,25 @@ public sealed class VulkanRender : IMyRender
 
         fxaa?.Dispose();
         fxaa = null;
-        taaPass?.Dispose();
-        taaPass = null;
+        upscaler?.Dispose();
+        upscaler = null;
+        motionFill?.Dispose();
+        motionFill = null;
 
         bloomPass?.Dispose();
         bloomPass = null;
 
         billboards?.Dispose();
+        if (!opaqueStatsPool.IsNull)
+        {
+            unsafe
+            {
+                device.Api.vkDestroyQueryPool(opaqueStatsPool, null);
+            }
+            opaqueStatsPool = default;
+        }
+        thrusters?.Dispose();
+        thrusters = null;
         billboards = null;
 
         probePass?.Dispose();
@@ -864,7 +879,7 @@ public sealed class VulkanRender : IMyRender
                 if (cz <= 0f)
                     continue;
                 // The game's FOV is vertical (CreatePerspectiveFov: M22 = 1/tan(fov/2), M11 = M22/aspect).
-                var tanV = MathF.Tan(camera.FovH * 0.5f);
+                var tanV = MathF.Tan(camera.FovV * 0.5f);
                 var aspect = (float)BackBufferResolution.X / BackBufferResolution.Y;
                 var sx = 0.5f + 0.5f * cx / (cz * tanV * aspect);
                 var sy = 0.5f - 0.5f * cy / (cz * tanV);
@@ -877,8 +892,8 @@ public sealed class VulkanRender : IMyRender
                                $"offset {(Vector3)offset} sector {world.Translation}");
             }
         }
-        RenderLog.Info($"Nearby instances logged: {lines} (camera fov {MathHelper.ToDegrees(camera.FovH):F1} deg, " +
-                       $"position {camera.Position})");
+        RenderLog.Info($"Nearby instances logged: {lines} (camera fov {MathHelper.ToDegrees(camera.FovV):F1} deg " +
+                       $"vertical / {MathHelper.ToDegrees(camera.FovH):F1} deg horizontal, position {camera.Position})");
     }
 
     // Sum of the instance ranges the environment sectors actually reference (Generic buffers hold
@@ -1005,7 +1020,8 @@ public sealed class VulkanRender : IMyRender
             // The world's postprocess settings (UpdatePostprocessSettings), not the shipped defaults.
             exposurePass.Record(commands, sceneTargets.ColorSlot,
                 sceneTargets.DepthLayout == VkImageLayout.ShaderReadOnlyOptimal ? sceneTargets.DepthSlot : 0u,
-                postprocessSettings);
+                sceneTargets.OitAccumLayout == VkImageLayout.ShaderReadOnlyOptimal ? sceneTargets.OitAccumSlot : 0u,
+                sceneTargets.OitRevealSlot, postprocessSettings);
             bloomPass.Record(commands, sceneTargets.ColorSlot, sceneTargets.OitAccumSlot,
                 sceneTargets.OitRevealSlot, sceneTargets.Extent, postprocessSettings.Data.BloomLumaThreshold,
                 exposurePass.Slot);
@@ -1031,6 +1047,9 @@ public sealed class VulkanRender : IMyRender
                                $"{counters.Parts:N0} parts, {counters.Triangles:N0} tris | occlusion {o.VisibleActors:N0} / {o.CulledActors:N0}, " +
                                $"{o.Parts:N0} parts, {o.Triangles:N0} tris | probe {pr.VisibleActors:N0} / {pr.CulledActors:N0}, " +
                                $"{pr.Parts:N0} parts, {pr.Triangles:N0} tris");
+                RenderLog.Info($"Main triangles: grid-cell blocks {counters.BlockTriangles:N0} (LOD0 {counters.BlockLod0Triangles:N0}), " +
+                               $"other actors {counters.Triangles - counters.BlockTriangles:N0} " +
+                               $"(LOD0 {counters.Lod0Triangles - counters.BlockLod0Triangles:N0})");
             }
             if (accelerationStructures != null)
             {
@@ -1144,14 +1163,190 @@ public sealed class VulkanRender : IMyRender
 
     private int taaFrame;
     private bool taaReset = true;
+    private Vector2 lastUpscalerJitter;
+    private UpscalerKind activeUpscalerKind = (UpscalerKind)(-1);
     private bool hasPreviousCamera;
     private Matrix previousViewProjection;
+    private Vector2 previousJitter; // NDC jitter of the previous frame (FrameConstants.PrevJitterX/Y)
     private Vector3D previousCameraPosition;
 
     // Scene resolution per axis relative to the backbuffer: temporal upscaling (< 1, needs TAA) or supersampling.
     private float SceneRenderScale => taaEnabled && Config.EffectiveUpscaling > 0
         ? Config.UpscaleFactor(Config.EffectiveUpscaling)
         : Math.Clamp(Config.Current.RenderScale, 1f, 2f);
+
+    // Test aid: VULKAN_TEST_UPSCALERS=1 cycles the live upscaler matrix with an on-screen banner.
+    private static readonly bool TestUpscalers =
+        Environment.GetEnvironmentVariable("VULKAN_TEST_UPSCALERS") is { Length: > 0 };
+
+    private static readonly double TestStepSeconds =
+        double.TryParse(Environment.GetEnvironmentVariable("VULKAN_TEST_STEP"),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var step)
+            ? Math.Clamp(step, 5, 120)
+            : 20;
+    private static readonly (UpscalerKind Kind, int Level, string Title, string Hint)[] UpscalerTests =
+    [
+        (UpscalerKind.BuiltInTaau, 0, "Built-in TAA at native resolution",
+            "Reference: crisp edges, thin grid lines, no upscaling softness."),
+        (UpscalerKind.BuiltInTaau, 1, "Built-in TAAU Quality (67 %)",
+            "Look at thin grid lines and far blocks: sharpness and edge shimmer."),
+        (UpscalerKind.BuiltInTaau, 2, "Built-in TAAU Balanced (59 %)",
+            "Look at thin grid lines and far blocks: sharpness and edge shimmer."),
+        (UpscalerKind.BuiltInTaau, 3, "Built-in TAAU Performance (50 %)",
+            "Most aggressive: check aliasing and softness on the hull grid."),
+        (UpscalerKind.AmdFsr, 0, "AMD FSR Native AA",
+            "FSR's temporal AA at full resolution: edges and thin lines."),
+        (UpscalerKind.AmdFsr, 1, "AMD FSR Quality (67 %)",
+            "Compare hull grid lines and distant blocks against native."),
+        (UpscalerKind.AmdFsr, 2, "AMD FSR Balanced (59 %)",
+            "Recommended quality/performance mode: check grid lines and motion."),
+        (UpscalerKind.AmdFsr, 3, "AMD FSR Performance (50 %)",
+            "Most aggressive FSR mode: check aliasing, ghosting and softness."),
+    ];
+    private int upscalerTestStep = -1;
+    private long upscalerTestStart;
+
+    private void UpdateUpscalerTest()
+    {
+        if (!TestUpscalers || !taaEnabled)
+            return;
+        var now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (upscalerTestStep >= 0 &&
+            (now - upscalerTestStart) / (double)System.Diagnostics.Stopwatch.Frequency < TestStepSeconds)
+            return;
+
+        upscalerTestStep = (upscalerTestStep + 1) % UpscalerTests.Length;
+        upscalerTestStart = now;
+        var test = UpscalerTests[upscalerTestStep];
+        // Test overrides, not the saved config: the sequence must not change (or save) the user's settings.
+        Config.TestUpscaler = test.Kind;
+        Config.TestUpscaling = test.Level;
+        taaReset = true;
+        var pan = Environment.GetEnvironmentVariable("VULKAN_TEST_PAN") is { Length: > 0 };
+        gui.SetTestBanner($"TEST {upscalerTestStep + 1}/{UpscalerTests.Length}: {test.Title}",
+            $"{test.Hint} {(pan ? "The camera pans automatically. " : "")}Next in {TestStepSeconds:0} s.");
+        RenderLog.Info($"Upscaler test {upscalerTestStep + 1}/{UpscalerTests.Length}: {test.Title} " +
+                       $"(Upscaling={test.Level}, backend={test.Kind})");
+    }
+
+    // The HDR TAA/upscaler backend. VULKAN_UPSCALER=fsr selects the native AMD FSR provider when its bridge library
+    // is deployed next to the plugin; otherwise the built-in TAAU is used.
+    private IUpscaler EnsureUpscaler()
+    {
+        var requested = Config.EffectiveUpscaler;
+        if (upscaler != null && activeUpscalerKind == requested)
+            return upscaler;
+
+        if (upscaler != null)
+        {
+            // Live backend switch (settings dropdown or the test matrix): the old history images may still be read
+            // by in-flight frames.
+            device.Api.vkDeviceWaitIdle();
+            upscaler.Dispose();
+            upscaler = null;
+        }
+
+        activeUpscalerKind = requested;
+        if (requested == UpscalerKind.AmdFsr && AmdFsrUpscaler.TryCreate(gpu, out var fsr))
+        {
+            upscaler = fsr;
+            RenderLog.Info("Upscaler: AMD FSR 3.1 (FidelityFX Vulkan)");
+        }
+        else
+        {
+            if (requested == UpscalerKind.AmdFsr)
+                RenderLog.Warning("AMD FSR requested, but libamdfidelityfx_fsr3_vk.so is not deployed; " +
+                                  "using the built-in TAAU");
+            upscaler = new TaaPass(gpu);
+            RenderLog.Info("Upscaler: built-in TAAU");
+        }
+        return upscaler;
+    }
+
+    // VULKAN_GPU_PROFILE=1 (device with pipelineStatisticsQuery): fragment-shader invocations and input primitives of
+    // the opaque model pass (phase 1), logged every 5 s as an overdraw estimate (invocations / render pixels).
+    private static readonly bool StatsVoxels = Environment.GetEnvironmentVariable("VULKAN_STATS_PASS") == "voxels";
+    private static readonly bool SpotStats = Environment.GetEnvironmentVariable("VULKAN_SHADOW_STATS") == "1";
+    private long spotStatsLog;
+    private static readonly bool DepthPrepassEnabled = Environment.GetEnvironmentVariable("VULKAN_DEPTH_PREPASS") != "0";
+    private static readonly bool OpaqueStatistics = Environment.GetEnvironmentVariable("VULKAN_GPU_PROFILE") == "1";
+    private VkQueryPool opaqueStatsPool;
+    private bool opaqueStatsWritten0, opaqueStatsWritten1, opaqueStatsWritten2;
+    private long opaqueStatsLog;
+    private double opaqueStatsFragments, opaqueStatsPrimitives, opaqueStatsVertices, opaqueStatsClipIn, opaqueStatsClipOut;
+    private int opaqueStatsSamples;
+
+    private unsafe bool BeginOpaqueStatistics(VkCommandBuffer commands)
+    {
+        if (!OpaqueStatistics || gpuProfiler == null || !device.Caps.PipelineStatisticsQuery || FrameLoop.FramesInFlight > 3)
+            return false;
+        var api = device.Api;
+        var slotIndex = (uint)frameLoop.FrameSlot;
+        if (opaqueStatsPool.IsNull)
+        {
+            var info = new VkQueryPoolCreateInfo
+            {
+                queryType = VkQueryType.PipelineStatistics,
+                queryCount = (uint)FrameLoop.FramesInFlight,
+                pipelineStatistics = VkQueryPipelineStatisticFlags.FragmentShaderInvocations |
+                                     VkQueryPipelineStatisticFlags.InputAssemblyPrimitives |
+                                     VkQueryPipelineStatisticFlags.VertexShaderInvocations |
+                                     VkQueryPipelineStatisticFlags.ClippingInvocations |
+                                     VkQueryPipelineStatisticFlags.ClippingPrimitives,
+            };
+            VkQueryPool pool;
+            if (api.vkCreateQueryPool(&info, null, &pool) != VkResult.Success)
+                return false;
+            opaqueStatsPool = pool;
+        }
+        // This slot's previous result (written FramesInFlight frames ago, its fence has completed).
+        var written = slotIndex switch { 0 => opaqueStatsWritten0, 1 => opaqueStatsWritten1, _ => opaqueStatsWritten2 };
+        if (written)
+        {
+            var results = stackalloc ulong[5];
+            if (api.vkGetQueryPoolResults(opaqueStatsPool, slotIndex, 1, 40, results, 40,
+                    VkQueryResultFlags.Bit64) == VkResult.Success)
+            {
+                // Statistics are reported in bit order: input-assembly primitives, vertex-shader invocations,
+                // clipping invocations, clipping primitives, fragment invocations.
+                opaqueStatsPrimitives += results[0];
+                opaqueStatsVertices += results[1];
+                opaqueStatsClipIn += results[2];
+                opaqueStatsClipOut += results[3];
+                opaqueStatsFragments += results[4];
+                opaqueStatsSamples++;
+            }
+        }
+        if (opaqueStatsSamples > 0 && Environment.TickCount64 - opaqueStatsLog > 5000)
+        {
+            opaqueStatsLog = Environment.TickCount64;
+            var pixels = (double)sceneTargets.Extent.width * sceneTargets.Extent.height;
+            RenderLog.Info($"Opaque pass statistics ({opaqueStatsSamples} frames): {opaqueStatsFragments / opaqueStatsSamples / 1e6:F2}M " +
+                           $"fragment invocations = {opaqueStatsFragments / opaqueStatsSamples / pixels:F2} x the render pixels, " +
+                           $"{opaqueStatsPrimitives / opaqueStatsSamples / 1e6:F2}M input primitives, " +
+                           $"{opaqueStatsVertices / opaqueStatsSamples / 1e6:F2}M vertex invocations " +
+                           $"({opaqueStatsVertices / Math.Max(opaqueStatsPrimitives, 1):F2} per triangle), clipping " +
+                           $"{opaqueStatsClipIn / opaqueStatsSamples / 1e6:F2}M in / {opaqueStatsClipOut / opaqueStatsSamples / 1e6:F2}M out");
+            opaqueStatsFragments = opaqueStatsPrimitives = opaqueStatsVertices = opaqueStatsClipIn = opaqueStatsClipOut = 0;
+            opaqueStatsSamples = 0;
+        }
+        api.vkCmdResetQueryPool(commands, opaqueStatsPool, slotIndex, 1);
+        api.vkCmdBeginQuery(commands, opaqueStatsPool, slotIndex, 0);
+        switch (slotIndex)
+        {
+            case 0: opaqueStatsWritten0 = true; break;
+            case 1: opaqueStatsWritten1 = true; break;
+            default: opaqueStatsWritten2 = true; break;
+        }
+        return true;
+    }
+
+    private static readonly bool ProbeFullLights = Environment.GetEnvironmentVariable("VULKAN_PROBE_FULL_LIGHTS") == "1";
+
+    // VULKAN_LOD_BIAS_EXTRA=<x>: added to the material texture LOD bias (AMD's FSR guideline is log2(ratio) - 1).
+    private static readonly float LodBiasExtra =
+        float.TryParse(Environment.GetEnvironmentVariable("VULKAN_LOD_BIAS_EXTRA"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var lodExtra) ? Math.Clamp(lodExtra, -2f, 1f) : 0f;
 
     // VULKAN_SHARPENING=<0..1> overrides the Sharpening setting for comparison captures.
     private static readonly float? SharpnessOverride =
@@ -1226,11 +1421,22 @@ public sealed class VulkanRender : IMyRender
 
     private unsafe void RecordScene(VkCommandBuffer commands)
     {
+        UpdateUpscalerTest();
         var api = device.Api;
         var resolution = BackBufferResolution;
         var renderScale = SceneRenderScale;
-        sceneTargets.EnsureSize((uint)Math.Max(1, resolution.X * renderScale),
-            (uint)Math.Max(1, resolution.Y * renderScale), sceneSamples);
+        var targetWidth = (uint)Math.Max(1, resolution.X * renderScale);
+        var targetHeight = (uint)Math.Max(1, resolution.Y * renderScale);
+        if (sceneTargets.Color != null &&
+            (sceneTargets.Extent.width != targetWidth || sceneTargets.Extent.height != targetHeight ||
+             sceneTargets.Samples != sceneSamples))
+        {
+            // Resolution/preset changes recycle scene targets and may also rebuild the upscaler context. Drain first
+            // so no in-flight frame still references the images or the old FSR context (GPUVM faults were observed
+            // when switching Quality/Balanced/Performance while the previous frame was executing).
+            device.WaitIdle();
+        }
+        sceneTargets.EnsureSize(targetWidth, targetHeight, sceneSamples);
         var extent = sceneTargets.Extent;
 
         frameLoop.Barrier(sceneTargets.Color.Handle, sceneTargets.Color.FullRange,
@@ -1384,7 +1590,7 @@ public sealed class VulkanRender : IMyRender
             {
                 terrainShadow ??= new TerrainShadowMap(gpu);
                 terrainShadow.Record(commands, camera.Position, environment.EnvironmentLight.SunLightDirection,
-                    RecordTerrainShadowCasters);
+                    RecordTerrainShadowCasters, voxelPass.StaticRevision);
                 ProfileMark("terrain-shadow");
             }
             PrepareSkyOcclusion();
@@ -1403,6 +1609,21 @@ public sealed class VulkanRender : IMyRender
             {
                 spotShadows.Render(commands, frameLoop.FrameSlot, modelPass, voxelPass, camera, loddingSettings,
                     lastFrameConstantsData);
+                if (SpotStats && Environment.TickCount64 - spotStatsLog > 5000)
+                {
+                    spotStatsLog = Environment.TickCount64;
+                    var s = spotShadows;
+                    RenderLog.Info($"Spot shadow maps over {s.StatFrames} frames: skipped {s.StatSkipped}, re-rendered: new {s.StatNew}, " +
+                                   $"pose {s.StatPose}, scene {s.StatScene}, moved actor {s.StatMoved} (last: {modelPass?.LastConeMover}), age {s.StatAge}; " +
+                                   $"CPU per frame: model cull {s.StatModelTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency / Math.Max(s.StatFrames, 1):F3} ms, " +
+                                   $"terrain {s.StatVoxelTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency / Math.Max(s.StatFrames, 1):F3} ms " +
+                                   $"(shadow-type terrain views: {voxelPass?.ShadowCellsPassed / Math.Max(s.StatFrames, 1)} cells, " +
+                                   $"{voxelPass?.ShadowDraws / Math.Max(s.StatFrames, 1)} draws per frame)");
+                    if (voxelPass != null)
+                        voxelPass.ShadowCellsPassed = voxelPass.ShadowDraws = 0;
+                    s.StatFrames = s.StatSkipped = s.StatNew = s.StatPose = s.StatScene = s.StatMoved = s.StatAge = 0;
+                    s.StatModelTicks = s.StatVoxelTicks = 0;
+                }
                 ProfileMark("spot-shadows");
             }
             particlePass?.RecordCompute(commands, camera, sceneTargets, frameConstants);
@@ -1434,14 +1655,51 @@ public sealed class VulkanRender : IMyRender
                 colorAttachments[i].resolveImageView = default;
             }
         }
+        // Depth pre-pass of the GPU-driven opaque buckets (2026-12-17: the opaque pass shaded 1.5x the render pixels,
+        // ~3x on the ship): the colour pass then shades only visible fragments. Single-sample (TAA) only;
+        // VULKAN_DEPTH_PREPASS=0 disables it for A/B comparisons.
+        modelPass.DepthPrepassActive = false;
+        if (sceneReady && !multisampled && DepthPrepassEnabled && modelPass.DepthPrepassAvailable)
+        {
+            var prepassDepth = depthAttachment;
+            var prepassInfo = new VkRenderingInfo
+            {
+                renderArea = renderingInfo.renderArea,
+                layerCount = 1,
+                pDepthAttachment = &prepassDepth,
+            };
+            api.vkCmdBeginRendering(commands, &prepassInfo);
+            modelPass.RecordDepthPrepass(commands, sceneTargets, frameConstants);
+            api.vkCmdEndRendering(commands);
+            var prepassBarrier = new VkMemoryBarrier2
+            {
+                srcStageMask = VkPipelineStageFlags2.EarlyFragmentTests | VkPipelineStageFlags2.LateFragmentTests,
+                srcAccessMask = VkAccessFlags2.DepthStencilAttachmentWrite,
+                dstStageMask = VkPipelineStageFlags2.EarlyFragmentTests | VkPipelineStageFlags2.LateFragmentTests,
+                dstAccessMask = VkAccessFlags2.DepthStencilAttachmentRead | VkAccessFlags2.DepthStencilAttachmentWrite,
+            };
+            var prepassDependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &prepassBarrier };
+            api.vkCmdPipelineBarrier2(commands, &prepassDependency);
+            depthAttachment.loadOp = VkAttachmentLoadOp.Load;
+            modelPass.DepthPrepassActive = true;
+            ProfileMark("depth-prepass");
+        }
         api.vkCmdBeginRendering(commands, &renderingInfo);
         if (sceneReady)
         {
             skyboxPass.Record(commands, sceneTargets, frameConstants);
+            // VULKAN_STATS_PASS=voxels: the statistics query wraps the voxel pass instead of the opaque models.
+            var statsQuery = !StatsVoxels && BeginOpaqueStatistics(commands);
             lastDrawnActors = modelPass.Record(commands, sceneTargets, camera, loddingSettings, actors,
                 frameConstants, out lastCulledActors);
+            modelPass.DepthPrepassActive = false;
+            if (statsQuery)
+                api.vkCmdEndQuery(commands, opaqueStatsPool, (uint)frameLoop.FrameSlot);
             ProfileMark("opaque-models");
+            var voxelStats = StatsVoxels && BeginOpaqueStatistics(commands);
             voxelPass?.Record(commands, sceneTargets, camera, frameConstants);
+            if (voxelStats)
+                api.vkCmdEndQuery(commands, opaqueStatsPool, (uint)frameLoop.FrameSlot);
             ProfileMark("voxels");
             if (occlusion)
             {
@@ -1570,10 +1828,19 @@ public sealed class VulkanRender : IMyRender
                 sceneTargets.OitRevealLayout,
                 VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
                 VkImageLayout.ColorAttachmentOptimal);
+            frameLoop.Barrier(sceneTargets.GlassReveal.Handle, sceneTargets.GlassReveal.FullRange,
+                sceneTargets.GlassRevealLayout == VkImageLayout.Undefined ? VkPipelineStageFlags2.None : VkPipelineStageFlags2.FragmentShader,
+                sceneTargets.GlassRevealLayout == VkImageLayout.Undefined ? VkAccessFlags2.None : VkAccessFlags2.ShaderSampledRead,
+                sceneTargets.GlassRevealLayout,
+                VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
+                VkImageLayout.ColorAttachmentOptimal);
             sceneTargets.OitAccumLayout = VkImageLayout.ColorAttachmentOptimal;
             sceneTargets.OitRevealLayout = VkImageLayout.ColorAttachmentOptimal;
+            sceneTargets.GlassRevealLayout = VkImageLayout.ColorAttachmentOptimal;
 
-            var oitAttachments = stackalloc VkRenderingAttachmentInfo[2];
+            // Attachment 2 (glass-only revealage) belongs to the glass pass only; the billboard/particle pass below
+            // renders with the first two.
+            var oitAttachments = stackalloc VkRenderingAttachmentInfo[3];
             oitAttachments[0] = new VkRenderingAttachmentInfo
             {
                 imageView = sceneTargets.OitAccum.View,
@@ -1590,6 +1857,14 @@ public sealed class VulkanRender : IMyRender
                 storeOp = VkAttachmentStoreOp.Store,
                 clearValue = new VkClearValue { color = new VkClearColorValue(1f, 0f, 0f, 0f) },
             };
+            oitAttachments[2] = new VkRenderingAttachmentInfo
+            {
+                imageView = sceneTargets.GlassReveal.View,
+                imageLayout = VkImageLayout.ColorAttachmentOptimal,
+                loadOp = VkAttachmentLoadOp.Clear,
+                storeOp = VkAttachmentStoreOp.Store,
+                clearValue = new VkClearValue { color = new VkClearColorValue(1f, 0f, 0f, 0f) },
+            };
             var oitDepth = new VkRenderingAttachmentInfo
             {
                 imageView = sceneTargets.Depth.View,
@@ -1601,7 +1876,7 @@ public sealed class VulkanRender : IMyRender
             {
                 renderArea = new VkRect2D(0, 0, extent.width, extent.height),
                 layerCount = 1,
-                colorAttachmentCount = 2,
+                colorAttachmentCount = 3,
                 pColorAttachments = oitAttachments,
                 pDepthAttachment = &oitDepth,
             };
@@ -1644,18 +1919,23 @@ public sealed class VulkanRender : IMyRender
             }
             if (sceneReady && rtGi != null && lastFrameConstantsData.Tlas != 0)
             {
-                rtGi.Record(commands, frameLoop, sceneTargets, frameConstants, RtGiLevel);
-                ProfileMark("rt-gi");
+                rtGi.Record(commands, frameLoop, sceneTargets, frameConstants, RtGiLevel,
+                    gpuProfiler != null ? ProfileMark : null);
+                ProfileMark("rt-gi-denoise");
             }
             oitAttachments[0].loadOp = VkAttachmentLoadOp.Load;
             oitAttachments[1].loadOp = VkAttachmentLoadOp.Load;
+            oitInfo.colorAttachmentCount = 2;
             oitInfo.pDepthAttachment = null;
             api.vkCmdBeginRendering(commands, &oitInfo);
             if (!debugNoTransparent)
             {
                 billboards.OcclusionVisibility = modelPass.OcclusionVisibility;
                 billboards.ViewportResolution = new Vector2(BackBufferResolution.X, BackBufferResolution.Y);
-                billboards.Record(commands, sceneTargets, camera, actors, frameConstants, sharedData, thrusterEffects);
+                billboards.Record(commands, sceneTargets, camera, actors, frameConstants, sharedData);
+                // Procedural thruster plumes (Shaders/Scene/Thruster.slang), clipped against the readable scene depth.
+                thrusters.OcclusionVisibility = modelPass.OcclusionVisibility;
+                thrusters.Record(commands, sceneTargets, camera, actors, frameConstants, thrusterEffects);
             }
             if (!debugNoTransparent)
                 decalPass?.RecordGlass(commands, sceneTargets, frameConstants);
@@ -1687,8 +1967,14 @@ public sealed class VulkanRender : IMyRender
                 VkImageLayout.ColorAttachmentOptimal,
                 VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead,
                 VkImageLayout.ShaderReadOnlyOptimal);
+            frameLoop.Barrier(sceneTargets.GlassReveal.Handle, sceneTargets.GlassReveal.FullRange,
+                VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
+                VkImageLayout.ColorAttachmentOptimal,
+                VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead,
+                VkImageLayout.ShaderReadOnlyOptimal);
             sceneTargets.OitAccumLayout = VkImageLayout.ShaderReadOnlyOptimal;
             sceneTargets.OitRevealLayout = VkImageLayout.ShaderReadOnlyOptimal;
+            sceneTargets.GlassRevealLayout = VkImageLayout.ShaderReadOnlyOptimal;
         }
 
     }
@@ -1697,12 +1983,16 @@ public sealed class VulkanRender : IMyRender
     // caves, under overhangs or under grid roofs). Only rendered while particle effects exist; VULKAN_NO_SKY_OCCLUSION=1 disables.
     // The nearest point/spot/thruster lights of the frame (transient, camera-relative). Built before the
     // GPU culling, which writes per-draw light masks from it.
+    private long lastLightCountLog;
+
     private void BuildFrameLights()
     {
         var thrusterLights = thrusterEffects.BuildLights(camera.Position, actors);
+        cpuProfiler?.Mark("thruster-lights");
         // Particle lights (explosion flashes, welding glow) from the last particle update.
         var beforeParticleLights = thrusterLights.Count;
         particlePass?.AppendLights(thrusterLights, camera.Position);
+        cpuProfiler?.Mark("particle-lights");
         if (debugLights && Environment.TickCount64 - lastParticleLightLog > 5000)
         {
             lastParticleLightLog = Environment.TickCount64;
@@ -1715,8 +2005,20 @@ public sealed class VulkanRender : IMyRender
         }
         // VULKAN_SPOT_SHADOWS=<n> overrides the Spotlight shadows setting (tests).
         spotShadows?.Begin(spotShadowOverride ?? Config.Current.SpotShadows, camera.Position);
-        frameLights = sceneLights.Build(gpu, camera.Position, actors, Config.Current.EffectsDistance, thrusterLights,
-            spotShadows);
+        sceneLights.RtLightShadowsActive = accelerationStructures != null && lastFrameConstantsData.Tlas != 0 &&
+                                           lastFrameConstantsData.RtShadowQuality >= 2 && lastFrameConstantsData.RtLightMask != 0;
+        cpuProfiler?.Mark("spot-begin");
+        var effectsDistance = Config.Current.EffectsDistance;
+        cpuProfiler?.Mark("lights-config");
+        frameLights = sceneLights.Build(gpu, camera.Position, actors, effectsDistance, thrusterLights, spotShadows,
+            thrusterEffects.LightKeys, camera);
+        cpuProfiler?.Mark("scene-lights");
+        if (debugLights && Environment.TickCount64 - lastLightCountLog > 5000)
+        {
+            lastLightCountLog = Environment.TickCount64;
+            RenderLog.Info($"Lights used: {sceneLights.UsedLights} of {sceneLights.CandidateCount} in range, farthest {sceneLights.FarthestUsedDistance:F0} m, " +
+                           $"{sceneLights.ShadowCastingCandidates} with ray-traced shadows");
+        }
     }
 
     // CPU part, before the frame constants are built (they carry the map matrix and the rain wetness).
@@ -1832,7 +2134,78 @@ public sealed class VulkanRender : IMyRender
                     System.Globalization.CultureInfo.InvariantCulture, out var contact)
                     ? contact : Config.Current.ContactShadows, 0f, 0f),
         };
+        tonemapKind = (int)settings.Post2.X;
+        tonemapScaleWhitePoint = float.NaN; // recomputed by UpdateTonemapInputScale
         *(GpuRenderSettings*)renderSettingsBuffer.Mapped = settings;
+    }
+
+    // ACES/AgX keep the stock Hable mid-grey: the input scale that maps 0.18 to where Hable(white point) puts it.
+    // Depends only on the white point, so it is computed here once per change instead of per pixel (Composite.slang
+    // tonemap; the AgX bisection was 16 AgX evaluations per 4K pixel). Same math as the shader (float).
+    private int tonemapKind;
+    private float tonemapScaleWhitePoint = float.NaN;
+
+    private unsafe void UpdateTonemapInputScale(float whitePoint)
+    {
+        if (renderSettingsBuffer == null || whitePoint == tonemapScaleWhitePoint)
+            return;
+        tonemapScaleWhitePoint = whitePoint;
+        var scale = 0f;
+        if (tonemapKind is 1 or 2)
+        {
+            var target = HableCurve(0.18f) / HableCurve(Math.Max(whitePoint, 0.01f));
+            if (tonemapKind == 1)
+            {
+                var a = 2.51f - 2.43f * target;
+                var b = 0.03f - 0.59f * target;
+                var c = -0.14f * target;
+                scale = (-b + MathF.Sqrt(Math.Max(b * b - 4f * a * c, 0f))) / (2f * Math.Max(a, 1e-4f)) / 0.18f;
+            }
+            else
+            {
+                float lo = 1e-4f, hi = 16f;
+                for (var i = 0; i < 16; i++)
+                {
+                    var mid = MathF.Sqrt(lo * hi);
+                    if (AgxGrey(mid) < target)
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                scale = MathF.Sqrt(lo * hi) / 0.18f;
+            }
+        }
+        ((GpuRenderSettings*)renderSettingsBuffer.Mapped)->Post2.Z = scale;
+    }
+
+    private static float HableCurve(float x)
+    {
+        const float A = 0.15f, B = 0.50f, C = 0.10f, D = 0.20f, E = 0.02f, F = 0.30f;
+        return (x * (A * x + C * B) + D * E) / (x * (A * x + B) + D * F) - E / F;
+    }
+
+    // Composite.slang agx() for a grey input, green channel.
+    private static float AgxGrey(float x)
+    {
+        x = Math.Max(x, 1e-10f);
+        var v = new Vector3(
+            x * (0.842479062253094f + 0.0784335999999992f + 0.0792237451477643f),
+            x * (0.0423282422610123f + 0.878468636469772f + 0.0791661274605434f),
+            x * (0.0423756549057051f + 0.0784336f + 0.879142973793104f));
+        static float Encode(float c)
+        {
+            const float minEv = -12.47393f, maxEv = 4.026069f;
+            var e = (Math.Clamp(MathF.Log2(Math.Max(c, 1e-10f)), minEv, maxEv) - minEv) / (maxEv - minEv);
+            e = Math.Clamp(e, 0f, 1f);
+            var e2 = e * e;
+            var e4 = e2 * e2;
+            return 15.5f * e4 * e2 - 40.14f * e4 * e + 31.96f * e4 - 6.868f * e2 * e + 0.4298f * e2 + 0.1191f * e - 0.00232f;
+        }
+        var r = Encode(v.X);
+        var g = Encode(v.Y);
+        var b = Encode(v.Z);
+        var o = -0.0528968517574562f * r + 1.15190312990417f * g - 0.0989611768448433f * b; // outset matrix, green row
+        return MathF.Pow(Math.Clamp(o, 0f, 1f), 2.2f);
     }
 
     // Resolves the environment cubemaps and writes this frame's constants. The indirect (prefiltered)
@@ -1905,17 +2278,42 @@ public sealed class VulkanRender : IMyRender
         // and tint the atmosphere), not fog over the scene.
         var fog = fogSettings;
         fog.FogMultiplier *= weatherFogScale;
-        // TAA: Halton(2,3) sub-pixel jitter (scene pixels), previous unjittered view-projection and camera movement
-        // for the motion vectors. 8 phases at native resolution; upscaling needs every output pixel covered by a
-        // sample, so the sequence grows with the area ratio (FSR 2: 8 x ratio^2; 18 at Quality, 32 at Performance).
+        // TAA/upscaler: use the backend's jitter sequence when it owns one (AMD FSR), otherwise Halton(2,3).
+        // The sequence covers every output pixel over time; FSR 2/3's phase count is ceil(8 x ratio^2)
+        // (18 at Quality, 23 at Balanced, 32 at Performance).
         if (taaEnabled && sceneTargets.Extent.width > 0)
         {
-            var scale = Math.Min(SceneRenderScale, 1f);
-            var phases = Math.Clamp((int)MathF.Ceiling(8f / (scale * scale)), 8, 32);
-            taaFrame = (taaFrame + 1) % phases;
-            var jx = Halton(taaFrame + 1, 2) - 0.5f;
-            var jy = Halton(taaFrame + 1, 3) - 0.5f;
-            camera.Jitter = new Vector2(2f * jx / sceneTargets.Extent.width, 2f * jy / sceneTargets.Extent.height);
+            var activeUpscaler = EnsureUpscaler();
+            if (activeUpscaler.ProvidesJitter)
+            {
+                var phaseCount = Math.Max(activeUpscaler.JitterPhaseCount(sceneTargets.Extent.width,
+                    frameLoop.BackbufferExtent.width), 1);
+                taaFrame = (taaFrame + 1) % phaseCount;
+                lastUpscalerJitter = activeUpscaler.GetJitterOffset(taaFrame, phaseCount);
+                if (Environment.GetEnvironmentVariable("VULKAN_FSR_NO_JITTER") == "1")
+                {
+                    // Diagnostic: isolate spatial FSR from its jitter reconstruction.
+                    lastUpscalerJitter = Vector2.Zero;
+                    camera.Jitter = Vector2.Zero;
+                }
+                else
+                {
+                    // Vulkan clip/UV space is Y-down here (the projection's M22 is negated): FSR's pixel jitter
+                    // maps to +2*jy/height, not the D3D-style -2*jy/height.
+                    camera.Jitter = new Vector2(2f * lastUpscalerJitter.X / sceneTargets.Extent.width,
+                        2f * lastUpscalerJitter.Y / sceneTargets.Extent.height);
+                }
+            }
+            else
+            {
+                var scale = Math.Min(SceneRenderScale, 1f);
+                var phases = Math.Clamp((int)MathF.Ceiling(8f / (scale * scale)), 8, 32);
+                taaFrame = (taaFrame + 1) % phases;
+                var jx = Halton(taaFrame + 1, 2) - 0.5f;
+                var jy = Halton(taaFrame + 1, 3) - 0.5f;
+                camera.Jitter = new Vector2(2f * jx / sceneTargets.Extent.width,
+                    2f * jy / sceneTargets.Extent.height);
+            }
         }
         else
         {
@@ -2002,6 +2400,9 @@ public sealed class VulkanRender : IMyRender
             taaReset = true; // teleport / camera switch: the history shows another place
         previousViewProjection = camera.ViewProjectionAt0;
         previousCameraPosition = camera.Position;
+        constants.PrevJitterX = previousJitter.X;
+        constants.PrevJitterY = previousJitter.Y;
+        previousJitter = camera.Jitter;
         if (rainWetness > 0f)
         {
             var gravity = (Vector3D)Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(camera.Position);
@@ -2031,7 +2432,9 @@ public sealed class VulkanRender : IMyRender
         constants.Lights = frameLights.Address;
         constants.LightCount = frameLights.Count;
         lightClusters?.Configure(ref constants, camera, frameLights.Count, Config.Current.EffectsDistance);
-        constants.ShadowParams = new Vector4(1f, 0.00005f, 1f, 4f);
+        // y: metres -> cascade depth units (orthographic near 0.1 / far 1200, ShadowMap.cs); the bias itself is
+        // receiver- and texel-dependent (Common/Lighting.slang sampleShadowCascade).
+        constants.ShadowParams = new Vector4(1f, 1f / 1199.9f, 1f, 4f);
         constants.SceneColor = sceneTargets.ColorSlot;
         constants.SceneDepth = sceneTargets.DepthSlot;
         constants.SceneGBuffer = sceneTargets.GBufferSlot;
@@ -2190,10 +2593,11 @@ public sealed class VulkanRender : IMyRender
             composite.Postprocess = postprocessSettings.Data;
             ssaoPass ??= new SsaoPass(gpu);
             ssaoPass.RtLevel = RtAoLevel;
+            ssaoPass.ProfileMark = gpuProfiler != null ? ProfileMark : null;
             composite.AoTexture = ssaoPass.Record(commands, frameLoop, sceneTargets, camera, lastFrameConstants)
                 ? ssaoPass.Slot
                 : 0u;
-            ProfileMark("ssao");
+            ProfileMark("ssao-denoise");
             volumetricPass ??= new VolumetricPass(gpu);
             volumetricPass.Level = Math.Clamp(
                 forcedVolumetric ?? Governed(RtGovernor.Feature.Volumetric, (int)Config.Current.VolumetricLighting), 0, 3);
@@ -2201,25 +2605,64 @@ public sealed class VulkanRender : IMyRender
                 ? volumetricPass.Slot
                 : 0u;
             ProfileMark("volumetric");
-            // Temporal upscaling: the composite stays at the scene resolution and TAA reconstructs the output size.
+            // B1: resolve the scene into linear HDR, run TAA/upscaling on that, then tonemap for display.
+            // Temporal upscaling: the resolve stays at the scene resolution and TAA reconstructs the output size.
             var taaThisFrame = taaEnabled && sceneTargets.VelocityLayout == VkImageLayout.ShaderReadOnlyOptimal;
-            var compositeExtent = taaThisFrame && sceneTargets.Extent.width < extent.width ? sceneTargets.Extent : extent;
-            composite.Record(commands, sceneTargets, compositeExtent, lastFrameConstants, exposurePass.Slot, bloomPass.Slot,
-                debugSpotMap && spotShadows is { HasFirst: true } ? spotShadows.FirstSlot : modelPass.ShadowSlot,
-                debugShadowMap || (debugSpotMap && spotShadows is { HasFirst: true }) ? 1u
-                    : (debugSsr ? 2u : (debugSsrColor ? 3u : 0u)),
-                postprocessSettings.Data.WhitePoint);
+            var shadowSlot = debugSpotMap && spotShadows is { HasFirst: true }
+                ? spotShadows.FirstSlot
+                : modelPass.ShadowSlot;
+            var shadowDebug = debugShadowMap || (debugSpotMap && spotShadows is { HasFirst: true })
+                ? 1u
+                : (debugSsr ? 2u : (debugSsrColor ? 3u : 0u));
+            var hdrSlot = composite.RecordResolve(commands, sceneTargets, sceneTargets.Extent, lastFrameConstants,
+                exposurePass.Slot, shadowSlot, shadowDebug);
+            ProfileMark("resolve");
 
-            // TAA resolves the composite against its history; FXAA then reads the TAA output.
-            finalSlot = composite.SourceSlot;
+            // TAA/FSR resolves the HDR scene against its history (and upscales when configured).
             if (taaThisFrame)
             {
-                taaPass ??= new TaaPass(gpu);
-                finalSlot = taaPass.Record(commands, composite.SourceSlot, compositeExtent, sceneTargets, extent,
-                    lastFrameConstants, taaReset);
-                taaReset = false;
-                ProfileMark("taa");
+                var activeUpscaler = EnsureUpscaler();
+                var motionSlot = sceneTargets.VelocitySlot;
+                var motionImage = sceneTargets.Velocity;
+                if (activeUpscaler is AmdFsrUpscaler)
+                {
+                    // FSR reads motion vectors directly; bake the depth/camera reprojection for static geometry and
+                    // sky (the scene leaves the -100 sentinel there, which only the TAA shader understands).
+                    motionFill ??= new MotionFillPass(gpu);
+                    motionSlot = motionFill.Record(commands, sceneTargets, sceneTargets.Extent, lastFrameConstants);
+                    motionImage = motionFill.Image;
+                    ProfileMark("motion-fill");
+                }
+                if (taaReset)
+                {
+                    activeUpscaler.Reset();
+                    taaReset = false;
+                }
+                if (activeUpscaler is AmdFsrUpscaler fsr)
+                {
+                    fsr.JitterPixels = lastUpscalerJitter;
+                    fsr.CameraNearPlane = camera.Near;
+                    fsr.CameraFovVertical = camera.FovV;
+                    // Upscaling: FSR's own RCAS setting (default 0.8; measured 2026-12-17: at Quality it brings FSR's
+                    // in-motion sharpness to within 2.4 % of the built-in TAAU at equal stability). Native AA: the
+                    // general Sharpening setting (FSR native is already as sharp as TAA).
+                    fsr.Sharpness = SharpnessOverride ?? (Config.EffectiveUpscaling > 0
+                        ? Math.Max(Config.Current.FsrSharpening, Config.Current.Sharpening)
+                        : Config.Current.Sharpening);
+                    fsr.TransparencyImage = composite.TransparencyImage;
+                }
+                hdrSlot = activeUpscaler.Record(commands, hdrSlot, composite.ResolveImage, sceneTargets.Extent,
+                    sceneTargets, extent, lastFrameConstants, composite.ReactiveSlot, composite.ReactiveImage,
+                    exposurePass.Slot, exposurePass.Image, motionSlot, motionImage);
+                ProfileMark(activeUpscaler is AmdFsrUpscaler ? "fsr" : "taa");
             }
+
+            // Tonemap/bloom/grading at output resolution; FXAA then reads the display target.
+            UpdateTonemapInputScale(postprocessSettings.Data.WhitePoint);
+            composite.RecordTonemap(commands, hdrSlot, extent, exposurePass.Slot, bloomPass.Slot,
+                postprocessSettings.Data.WhitePoint, displayReferred: AmdFsrUpscaler.DebugViewEnabled && upscaler is AmdFsrUpscaler);
+            finalSlot = composite.SourceSlot;
+            ProfileMark("tonemap");
 
             if (fxaa == null || compositeFormat != outputFormat)
             {
@@ -2239,14 +2682,18 @@ public sealed class VulkanRender : IMyRender
         api.vkCmdBeginRendering(commands, &renderingInfo);
         if (drawScene)
         {
-            var antialiasing = Config.Current.Fxaa;
+            // FSR reconstructs and anti-aliases the image itself (AMD recommends no second AA pass on its output).
+            // The pass still runs for the stock chromatic aberration/vignette and, for TAA/TAAU, CAS sharpening.
+            var antialiasing = Config.Current.Fxaa && upscaler is not AmdFsrUpscaler;
             var fxaaQuality = Math.Clamp(Config.Current.FxaaQuality, 1, 4) - 1;
             // Stock chromatic aberration / vignette (MyRender11: run when ChromaticFactor or VignetteStart != 0).
             fxaa.ChromaticFactor = Config.Current.ChromaticAberration ? postprocessSettings.Data.ChromaticFactor : 0f;
             fxaa.VignetteStart = postprocessSettings.Data.VignetteStart;
             fxaa.VignetteLength = postprocessSettings.Data.VignetteLength;
+            // FSR's own RCAS is part of its pipeline; do not apply the FXAA CAS on top of it.
+            var sharpening = upscaler is AmdFsrUpscaler ? 0f : SharpnessOverride ?? Config.Current.Sharpening;
             fxaa.Record(commands, finalSlot, extent, antialiasing, IsSrgb(outputFormat), fxaaQuality,
-                SharpnessOverride ?? Config.Current.Sharpening);
+                sharpening);
             if (!debugNoTransparent)
                 billboards.RecordLdr(commands, outputFormat, extent, sceneTargets, camera, lastFrameConstants,
                     IsSrgb(outputFormat));
@@ -2273,8 +2720,16 @@ public sealed class VulkanRender : IMyRender
             // without the old 2/4/8 Hz stepping. The lower default resolution and single-sample,
             // shadow-less capture keep the per-frame cost bounded.
             ProfileMark("composite+gui");
+            // Probe faces use the light list with effect lights clamped (SceneLights.ProbeLights): the probe is the
+            // ambient of every pixel, and a firework light at full strength washed the whole screen out.
+            var probeSource = lastFrameConstantsData;
+            if (!ProbeFullLights) // VULKAN_PROBE_FULL_LIGHTS=1: the old uncapped list (A/B for the wash-out fix)
+            {
+                probeSource.Lights = sceneLights.ProbeLights.Address;
+                probeSource.LightCount = sceneLights.ProbeLights.Count;
+            }
             probePass?.RecordCube(commands, frameLoop.FrameSlot, camera, loddingSettings, actors,
-                lastFrameConstantsData, sharedData, thrusterEffects, lastStaticIblSlot, lastStaticIblMips);
+                probeSource, sharedData, thrusterEffects, lastStaticIblSlot, lastStaticIblMips);
             ProfileMark("probe");
         }
 

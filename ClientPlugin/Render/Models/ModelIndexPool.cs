@@ -20,13 +20,13 @@ internal sealed class ModelIndexPool : IDisposable
     private readonly List<(uint Start, uint Count)> free = new(); // sorted by start, coalesced
     private bool reportedFull;
 
-    public ModelIndexPool(GpuContext context)
+    public ModelIndexPool(GpuContext context, string name = "model index pool")
     {
         this.context = context;
         Buffer = GpuBuffer.Create(context, CapacityBytes,
             VkBufferUsageFlags.IndexBuffer | VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst,
             hostVisible: false);
-        Buffer.DebugName = "model index pool";
+        Buffer.DebugName = name;
         free.Add((0, (uint)(CapacityBytes / sizeof(uint))));
     }
 

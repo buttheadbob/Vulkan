@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Vortice.Vulkan;
 using VRageMath;
 using VRageRender;
+using ClientPlugin.Render.Models;
 using ClientPlugin.Render.Shaders;
 using ClientPlugin.Render.Vulkan;
 using static Vortice.Vulkan.Vulkan;
@@ -19,8 +20,8 @@ internal struct GpuScenePart
     public ulong Indices;
     public uint IndexStart;
     public uint IndexCount;
-    public uint Pad0;
-    public uint Pad1;
+    public uint MeshletStart; // mesh-shader path: first meshlet descriptor (uint offset in ModelCache.MeshletPool)
+    public uint MeshletCount;
 
     public const uint Size = 80;
 }
@@ -77,11 +78,19 @@ internal struct GpuSceneActor
     public const uint Dynamic = 1u << 5;
     // Environment vegetation (trees/bushes): the reflection probe and the sky-occlusion map skip these records.
     public const uint Environment = 1u << 6;
+    // Just stopped moving: drawn into the static layers of cascades re-baked this frame AND into the dynamic layer of
+    // the others, until every cascade it overlaps has been re-baked with it (otherwise its shadow vanished for the
+    // 1-4 frames the one-cascade-per-frame re-bake needed; shadow review 2026-12-17).
+    public const uint DemotePending = 1u << 7;
 }
 
 [StructLayout(LayoutKind.Sequential)]
 internal unsafe struct CullParams
 {
+    // VULKAN_DEBUG_ONE_TRIANGLE=1: forward draws keep one triangle; =2: zero instances (command-processor cost only).
+    public static readonly uint DebugOneTriangleMode =
+        uint.TryParse(System.Environment.GetEnvironmentVariable("VULKAN_DEBUG_ONE_TRIANGLE"), out var oneTriangle) ? oneTriangle : 0u;
+
     public float LodCoefficient;
     public float ObjectDistanceAdd;
     public float ObjectDistanceMult;
@@ -150,9 +159,9 @@ internal unsafe struct CullParams
     public uint TransparentCapacity;
     public uint SkipEnvironment; // probe / sky-occlusion dispatches: skip records flagged Environment
     public float ProbeMinAngular; // reflection-probe faces: skip actors whose bounding sphere subtends less than this (radians); 0 = off
-    public uint ProbePad0;
-    public uint ProbePad1;
-    public uint ProbePad2;
+    public uint BlockLod; // 1: block-culled actors draw per-block LOD sub-lists (ModelPass.BlockLodEnabled; main view)
+    public uint DebugOneTriangle; // VULKAN_DEBUG_ONE_TRIANGLE=1 (per-draw overhead measurement)
+    public uint MeshletMode; // forward draws also write mesh-task commands (VULKAN_MESHLETS=1)
 }
 
 // Must match Shaders/Scene/Culling.slang and Scene/Model.slang (240 bytes)
@@ -175,7 +184,7 @@ internal struct GpuDrawData
     public uint InstanceStart;
     public uint InstanceCount;
     public uint Pad2;
-    public uint Pad3;
+    public uint MeshletStart; // mesh-shader path: first meshlet descriptor of the part
     public Vector4 PrevWorld0;
     public Vector4 PrevWorld1;
     public Vector4 PrevWorld2;
@@ -207,6 +216,11 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
     public const int DrawStride = 240;
     // VkDrawIndexedIndirectCommand: buckets are drawn indexed from the shared model index pool.
     public const int CommandStride = 20;
+    // Mesh-shader path (VULKAN_MESHLETS=1): VkDrawMeshTasksIndirectCommandEXT per draw slot, after the draw data.
+    public const int MeshCommandStride = 12;
+    // Set by ModelPass when the device has mesh shaders and VULKAN_MESHLETS=1: Culling.slang writes mesh commands.
+    public bool MeshletsActive;
+    public ulong MeshCommandOffset => (ulong)CommandOffset + (ulong)capacities[slot] * (CommandStride + DrawStride);
 
     // Frame light list (address, count) used for the per-draw light masks of every dispatch.
     public ulong FrameLights { get; set; }
@@ -334,11 +348,14 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         }
     }
 
+    public Action BeforeSlotReuse; // mesh path: ModelPass.UpdateMeshletGuard
+
     public void Begin(int frameSlot, int maxDraws)
     {
         slot = frameSlot;
         // The fence for this slot was waited on, so the previous use's counters are complete.
         peakDemand[slot] = MeasureDemand(frameSlot);
+        BeforeSlotReuse?.Invoke(); // the slot's finished buckets are still intact here
         Counters = *(GpuDiagnosticsCounters*)diagnosticsBuffers[slot].Mapped;
         OcclusionCounters = *(GpuDiagnosticsCounters*)occlusionDiagnosticsBuffers[slot].Mapped;
         ProbeCounters = *(GpuDiagnosticsCounters*)probeDiagnosticsBuffers[slot].Mapped;
@@ -392,7 +409,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         var api = context.Device.Api;
         var waitForPreviousFace = new VkMemoryBarrier2
         {
-            srcStageMask = VkPipelineStageFlags2.DrawIndirect | VkPipelineStageFlags2.VertexShader,
+            srcStageMask = VkPipelineStageFlags2.DrawIndirect | context.Device.GeometryStages,
             srcAccessMask = VkAccessFlags2.IndirectCommandRead | VkAccessFlags2.ShaderRead,
             dstStageMask = VkPipelineStageFlags2.Transfer | VkPipelineStageFlags2.ComputeShader,
             dstAccessMask = VkAccessFlags2.TransferWrite | VkAccessFlags2.ShaderRead |
@@ -455,7 +472,8 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         shrinkFrames[slot] = 0;
 
         var newCapacity = target;
-        var bucketSize = (ulong)(CommandOffset + newCapacity * CommandStride + newCapacity * DrawStride);
+        var bucketSize = (ulong)(CommandOffset + newCapacity * CommandStride + newCapacity * DrawStride) +
+                         (MeshletBuilder.Enabled ? (ulong)newCapacity * MeshCommandStride : 0ul);
         for (var bucket = 0; bucket < 8; bucket++)
         {
             bucketBuffers[slot, bucket]?.Dispose();
@@ -497,7 +515,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             srcAccessMask = VkAccessFlags2.HostWrite,
             // The culling dispatch reads the actor/cull data; the vertex stage reads the compacted
             // per-view instance list written into the same transient buffer.
-            dstStageMask = VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.VertexShader,
+            dstStageMask = VkPipelineStageFlags2.ComputeShader | context.Device.GeometryStages,
             dstAccessMask = VkAccessFlags2.ShaderRead | VkAccessFlags2.ShaderWrite,
         };
         var hostDependency = new VkDependencyInfo
@@ -549,6 +567,9 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             Visibility = occlusionVisibility,
             CubeIndices = occlusionVisibility != 0 ? cubeIndices : 0,
             CubeCounts = occlusionVisibility != 0 ? cubeCounts : 0,
+            BlockLod = occlusionVisibility != 0 && cubeIndices != 0 && ModelPass.BlockLodEnabled ? 1u : 0u,
+            MeshletMode = MeshletsActive ? 1u : 0u,
+            DebugOneTriangle = CullParams.DebugOneTriangleMode,
             TreeIndices = occlusionVisibility != 0 ? treeIndices : 0,
             TreeCounts = occlusionVisibility != 0 ? treeCounts : 0,
         };
@@ -588,7 +609,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         {
             srcStageMask = VkPipelineStageFlags2.ComputeShader,
             srcAccessMask = VkAccessFlags2.ShaderWrite,
-            dstStageMask = VkPipelineStageFlags2.VertexShader | VkPipelineStageFlags2.DrawIndirect,
+            dstStageMask = context.Device.GeometryStages | VkPipelineStageFlags2.DrawIndirect,
             dstAccessMask = VkAccessFlags2.ShaderRead | VkAccessFlags2.IndirectCommandRead,
         };
         var drawDependency = new VkDependencyInfo
@@ -647,6 +668,9 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             HizMipCount = mipCount,
             CubeIndices = cubeIndices,
             CubeCounts = cubeCounts,
+            BlockLod = cubeIndices != 0 && ModelPass.BlockLodEnabled ? 1u : 0u,
+            MeshletMode = MeshletsActive ? 1u : 0u,
+            DebugOneTriangle = CullParams.DebugOneTriangleMode,
             TreeIndices = treeIndices,
             TreeCounts = treeCounts,
             Visibility = visibility,
@@ -672,7 +696,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         {
             srcStageMask = VkPipelineStageFlags2.ComputeShader,
             srcAccessMask = VkAccessFlags2.ShaderWrite,
-            dstStageMask = VkPipelineStageFlags2.VertexShader | VkPipelineStageFlags2.DrawIndirect |
+            dstStageMask = context.Device.GeometryStages | VkPipelineStageFlags2.DrawIndirect |
                            VkPipelineStageFlags2.FragmentShader,
             dstAccessMask = VkAccessFlags2.ShaderRead | VkAccessFlags2.IndirectCommandRead,
         };
@@ -767,7 +791,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         {
             srcStageMask = VkPipelineStageFlags2.ComputeShader,
             srcAccessMask = VkAccessFlags2.ShaderWrite,
-            dstStageMask = VkPipelineStageFlags2.VertexShader | VkPipelineStageFlags2.DrawIndirect,
+            dstStageMask = context.Device.GeometryStages | VkPipelineStageFlags2.DrawIndirect,
             dstAccessMask = VkAccessFlags2.ShaderRead | VkAccessFlags2.IndirectCommandRead,
         };
         var drawDependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &drawBarrier };
@@ -827,6 +851,47 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
 
             RenderLog.Error($"GPU draw bucket {bucket}: count {count}, capacity {capacity}, invalid {bad}");
         }
+    }
+
+    // Guard for the mesh path: checks on the CPU the task commands the culling shader wrote for this slot's previous frame
+    // (finished: call it before the slot is reused). Returns null when all are valid, otherwise the first problem.
+    public unsafe string CheckMeshCommands(out uint commands, out uint largestX, out uint largestY, out ulong groups,
+        out uint withoutMeshlets)
+    {
+        commands = largestX = largestY = withoutMeshlets = 0;
+        groups = 0;
+        var capacity = capacities[slot];
+        for (var bucket = 0; bucket < 2 && capacity > 0; bucket++)
+        {
+            var buffer = bucketBuffers[slot, bucket];
+            if (buffer == null)
+                continue;
+            var mapped = buffer.Mapped;
+            var count = Math.Min(*(uint*)mapped, (uint)capacity);
+            var draws = (GpuDrawData*)(mapped + CommandOffset + (ulong)capacity * CommandStride);
+            var mesh = (uint*)(mapped + MeshCommandOffset);
+            for (var i = 0u; i < count; i++)
+            {
+                uint x = mesh[i * 3], y = mesh[i * 3 + 1], z = mesh[i * 3 + 2];
+                commands++;
+                largestX = Math.Max(largestX, x);
+                largestY = Math.Max(largestY, y);
+                groups += (ulong)x * y;
+                if (x > 65535 || y > 65535 || z != 1 || (ulong)x * y > 4194304)
+                    return $"bucket {bucket} command {i}: {x} x {y} x {z} task groups";
+                if (x == 0)
+                {
+                    withoutMeshlets++;
+                    continue;
+                }
+                var start = draws[i].MeshletStart & 0x3FFFFFFFu;
+                if (!Models.MeshletBuilder.UploadedParts.TryGetValue(start, out var expected) || (expected + 31) / 32 != x)
+                    return $"bucket {bucket} command {i}: {x} groups for meshlet start {start} (uploaded: {expected} meshlets)";
+                if (draws[i].Vertices == 0)
+                    return $"bucket {bucket} command {i}: no vertex buffer";
+            }
+        }
+        return null;
     }
 
     public VkBuffer BucketBuffer(int bucket) => bucketBuffers[slot, bucket].Handle;

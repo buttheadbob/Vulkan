@@ -50,53 +50,63 @@ uint volumeHash(uint x)
     return x;
 }
 
-// Lamps scattered by the air at p (camera-relative, on this pixel's view ray, so the screen-space light clusters
-// apply): stock attenuation (LightPoint/LightSpot: hard (1 - d^4)^3 window, polynomial falloff), spot cone and
-// reflector mask as Common/Lighting.slang, isotropic-ish phase towards the viewer. Unshadowed.
-float3 lampInscatter(FrameConstants* frame, float3 p, float3 direction, float g)
+// Lamps scattered by the air along the whole view ray: integral of lamp radiance x phase x transmittance dt. Stock
+// attenuation (LightPoint/LightSpot: hard (1 - d^4)^3 window, polynomial falloff), spot cone with a soft edge, HG
+// phase towards the viewer; unshadowed. 2026-12-17: the ray is intersected once with each lamp's range sphere and only
+// the chord inside it is sampled (LampSamples jittered points); before, every march step looked up its light cluster
+// and looped over that cluster's lamps (0.40 of the pass's 0.58 ms at the user's view; small lamps fell between steps).
+static const uint LampSamples = 6;
+
+float3 lampRayInscatter(FrameConstants* frame, float3 direction, float rayLength, float density, float jitter, float g)
 {
     if (frame->lightCount == 0)
         return 0.0;
     uint lightCount = min(frame->lightCount, 64u);
-    uint2 mask = clusterLightMask(frame, p);
-    if (lightCount < 32u)
-    {
-        mask.x &= (1u << lightCount) - 1u;
-        mask.y = 0u;
-    }
-    else if (lightCount < 64u)
-        mask.y &= (1u << (lightCount - 32u)) - 1u;
     float3 sum = 0.0;
-    for (uint word = 0; word < 2; word++)
+    for (uint i = 0u; i < lightCount; i++)
     {
-        uint bits = word == 0 ? mask.x : mask.y;
-        while (bits != 0u)
+        float4 positionRange = frame->lights[i].positionRange; // range test before loading the full record
+        float range = positionRange.w;
+        if (range <= 0.0)
+            continue;
+        float b = dot(positionRange.xyz, direction);
+        float c = dot(positionRange.xyz, positionRange.xyz) - range * range;
+        float disc = b * b - c;
+        if (disc <= 0.0)
+            continue;
+        float h = sqrt(disc);
+        float t0 = max(b - h, 0.0);
+        float t1 = min(b + h, rayLength);
+        if (t1 <= t0)
+            continue;
+        GpuLight light = frame->lights[i];
+        bool spot = light.params.w > 0.5;
+        float3 forward = spot ? normalize(light.direction.xyz) : float3(0.0, 0.0, 1.0);
+        float segment = (t1 - t0) / float(LampSamples);
+        float accumulated = 0.0;
+        for (uint k = 0u; k < LampSamples; k++)
         {
-            uint i = word * 32u + firstbitlow(bits);
-            bits &= bits - 1u;
-            GpuLight light = frame->lights[i];
-            float3 toLight = light.positionRange.xyz - p;
+            float t = t0 + (float(k) + jitter) * segment;
+            float3 toLight = positionRange.xyz - direction * t;
             float distanceToLight = length(toLight);
-            float range = light.positionRange.w;
-            if (distanceToLight >= range || range <= 0.0)
-                continue;
-            float3 L = toLight / max(distanceToLight, 1e-4);
             float d = distanceToLight / range;
             float dq = d * d;
             float attenuation = pow(saturate(1.0 - dq * dq), 3.0) / (1.0 + light.colorFalloff.w * dq);
-            if (light.params.w > 0.5)
+            float3 L = toLight / max(distanceToLight, 1e-4);
+            if (spot)
             {
-                float3 forward = normalize(light.direction.xyz);
                 float cosAngle = -dot(L, forward);
-                if (cosAngle < light.params.z)
-                    continue;
                 // Soft cone edge (the surface path uses the reflector mask texture for this).
-                attenuation *= smoothstep(light.params.z, lerp(light.params.z, 1.0, 0.25), cosAngle);
+                attenuation *= cosAngle < light.params.z
+                    ? 0.0 : smoothstep(light.params.z, lerp(light.params.z, 1.0, 0.25), cosAngle);
             }
             float cosTheta = dot(direction, L);
             float phase = (1.0 - g * g) / (4.0 * 3.14159265 * pow(max(1.0 + g * g - 2.0 * g * cosTheta, 1e-4), 1.5));
-            sum += light.colorFalloff.rgb * attenuation * phase;
+            accumulated += attenuation * phase * exp(-density * t);
         }
+        // Effect lights (stock firework particle lights reach 350-500) would fill the whole fog volume with light;
+        // lamp blocks stay <= ~10. Same cap as the reflection-probe light list (SceneLights.ProbeLampMax).
+        sum += min(light.colorFalloff.rgb, 10.0) * accumulated * segment;
     }
     return sum * renderSettings[0].tuning1.y;
 }
@@ -148,22 +158,19 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
     uint steps = max(push.steps, 1u);
     float stepLength = rayLength / float(steps);
     float visibleSum = 0.0;
-    float3 lampSum = 0.0;
     float transmittance = 1.0;
     float stepTransmittance = exp(-density * stepLength);
-    // Lamps only matter near the camera (ranges of a few to tens of metres): every other step beyond 60 m is enough.
     for (uint i = 0u; i < steps; i++)
     {
         float t = (float(i) + jitter) * stepLength;
         float3 p = direction * t;
         if (sunUp)
-            visibleSum += sunShadowFactor(frame, p, toSun, toSun) * planetSunOcclusion(frame, p, toSun) * transmittance;
-        if (t < 60.0 || (i & 1u) == 0u)
-            lampSum += lampInscatter(frame, p, direction, 0.3) * transmittance * (t < 60.0 ? 1.0 : 2.0);
+            visibleSum += volumeSunVisibility(frame, p) * planetSunOcclusion(frame, p, toSun) * transmittance;
         transmittance *= stepTransmittance;
     }
+    float3 lampIntegral = lampRayInscatter(frame, direction, rayLength, density, jitter, 0.3);
     // In-scattered radiance: sum(density * visibility * T * dt) * phase * sun radiance, plus the lamps.
     float3 sunColor = sunUp ? frame->sunColor.rgb * renderSettings[0].tuning0.x * frame->sunDirection.w : float3(0.0);
-    float3 inscatter = (sunColor * phase * visibleSum + lampSum) * density * stepLength * push.strength;
+    float3 inscatter = (sunColor * phase * visibleSum * stepLength + lampIntegral) * density * push.strength;
     return float4(inscatter, transmittance);
 }

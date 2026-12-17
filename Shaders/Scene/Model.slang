@@ -86,7 +86,7 @@ struct DrawData
     uint instanceStart;
     uint instanceCount;
     uint cascadeMask; // shadow draws: bit i = overlaps sun cascade i (0 = every cascade)
-    uint pad3;
+    uint meshletStart; // mesh-shader path: the part's first meshlet descriptor (uint offset in the meshlet pool)
     // Previous frame's world rows, camera-relative to the current camera (TAA motion vectors).
     float4 prevWorld0;
     float4 prevWorld1;
@@ -239,6 +239,194 @@ VertexOutput invalidVertexOutput()
 VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
     uint drawIndex : SV_DrawIndex)
 {
+    return modelVertex(vertexId, instanceId, drawIndex);
+}
+
+// Per-block occlusion: draw instance N is the N-th visible block of the phase's compacted list (null = all blocks).
+uint visibleInstance(uint* instanceIndices, uint instanceId)
+{
+#if defined(MESHLETS)
+    // In the task / mesh stages the instance is uniform per workgroup, and a driver may then execute the load without
+    // honouring the branch (lavapipe does: segfault on the null list). Never form an address that is not readable.
+    bool hasList = instanceIndices != nullptr;
+    uint* readable = hasList ? instanceIndices : (uint*)push.drawData;
+    uint mapped = readable[hasList ? instanceId : 0u];
+    return hasList ? mapped : instanceId;
+#else
+    if (instanceIndices != nullptr)
+        return instanceIndices[instanceId];
+    return instanceId;
+#endif
+}
+
+#if defined(MESHLETS)
+// Mesh-shader geometry path (Docs/Roadmap.md A3, VULKAN_MESHLETS=1; first slice: the depth pre-pass, no culling yet).
+// One workgroup per (meshlet, instance) of a GPU-driven draw: X = meshlet of the part (Models/MeshletBuilder.cs),
+// Y = instance. Vertices go through modelVertex like the vertex path (bit-identical positions for the colour pass).
+// GPU-driven draws do not use push.vertices: the mesh path passes the meshlet pool address there. Only compiled into
+// the ModelMesh module (shaders.json): a module declaring MeshShadingEXT must not be loaded without the extension.
+static const uint MeshletDescriptorUints = 12;
+
+static const uint MeshletNoCull = 0x80000000u; // skinned draw: bind-pose bounds, no meshlet culling
+static const uint MeshletNoCone = 0x40000000u; // two-sided / generic-instance draw: no back-face cone test
+
+float4 meshletPlane(float4 p)
+{
+    float lengthSq = dot(p.xyz, p.xyz);
+    return lengthSq > 1e-12 ? p * rsqrt(lengthSq) : p;
+}
+
+// Frustum and back-face cone test of one meshlet (Models/MeshletBuilder.cs bounds and outward-normal cone) under the
+// draw's instance and world transforms (camera-relative, like modelVertex).
+bool meshletVisible(DrawData draw, uint instanceId, uint* pool, uint descriptor, uint flags)
+{
+    if ((flags & MeshletNoCull) != 0u)
+        return true;
+    float3 center = asfloat(uint3(pool[descriptor + 4], pool[descriptor + 5], pool[descriptor + 6]));
+    float radius = asfloat(pool[descriptor + 7]);
+    float3 axis = asfloat(uint3(pool[descriptor + 8], pool[descriptor + 9], pool[descriptor + 10]));
+    float coneCos = asfloat(pool[descriptor + 11]);
+
+    float3x3 instanceRotation = float3x3(float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1));
+    float3 instanceTranslation = float3(0.0, 0.0, 0.0);
+    if ((draw.material.flags & uint(MaterialFlags.Instanced)) != 0)
+    {
+        if (draw.instances == nullptr)
+            return true;
+        instanceId = visibleInstance(draw.instanceIndices, instanceId);
+        if ((draw.material.flags & uint(MaterialFlags.GenericInstanced)) != 0)
+        {
+            GenericInstance instance = ((GenericInstance*)draw.instances)[draw.instanceStart + instanceId];
+            instanceRotation = genericInstanceRotation(instance.row0, instance.row1, instance.row2);
+            instanceTranslation = float3(instance.row0.w, instance.row1.w, instance.row2.w);
+        }
+        else
+        {
+            CubeInstance instance = draw.instances[draw.instanceStart + instanceId];
+            float4 packed = instance.translationAndRot;
+            int dir = (int)packed.w;
+            float3 forward = PACKED_DIR[dir / 6];
+            float3 up = PACKED_DIR[dir - (dir / 6) * 6];
+            instanceRotation = float3x3(cross(up, -forward), up, -forward);
+            instanceTranslation = packed.xyz;
+        }
+    }
+    float4 p = float4(mul(center, instanceRotation) + instanceTranslation, 1.0);
+    float3 world = float3(dot(p, draw.world0), dot(p, draw.world1), dot(p, draw.world2));
+    float3x3 worldRotation = transpose(float3x3(draw.world0.xyz, draw.world1.xyz, draw.world2.xyz));
+    float3x3 total = mul(instanceRotation, worldRotation);
+    float scale = max(length(total[0]), max(length(total[1]), length(total[2])));
+    float r = radius * scale * 1.01 + 0.01;
+
+    FrameConstants* frame = push.frame;
+    float4 c0 = frame.viewProj0;
+    float4 c1 = frame.viewProj1;
+    float4 c2 = frame.viewProj2;
+    float4 c3 = frame.viewProj3;
+    float4 planes[5] = { meshletPlane(c3 + c0), meshletPlane(c3 - c0), meshletPlane(c3 + c1), meshletPlane(c3 - c1),
+                         meshletPlane(c3 - c2) };
+    [unroll]
+    for (uint i = 0; i < 5; i++)
+    {
+        if (dot(planes[i].xyz, world) + planes[i].w < -r)
+            return false;
+    }
+
+    // Back faces: every point of the sphere sees every normal of the cone from behind when
+    // d * cos(beta + alpha) > r (beta: angle between the outward axis and the camera-to-centre direction).
+    if ((flags & MeshletNoCone) == 0u && coneCos > 0.0 && determinant(total) > 0.0)
+    {
+        float3 a = normalize(mul(axis, total));
+        float d = length(world);
+        if (d > r)
+        {
+            float cosB = dot(world / d, a);
+            float sinB = sqrt(saturate(1.0 - cosB * cosB));
+            float sinA = sqrt(saturate(1.0 - coneCos * coneCos));
+            if (d * (cosB * coneCos - sinB * sinA) > r)
+                return false;
+        }
+    }
+    return true;
+}
+
+static const uint MeshletPoolUints = 67108864u; // ModelIndexPool.CapacityBytes / 4
+
+struct MeshletPayload
+{
+    uint instance;
+    // SV_DrawIndex is only valid in the first active stage (Vulkan spec, DrawIndex: "The value read by other stages is
+    // poison"), so the mesh stage must get it from here. Reading the built-in there indexed drawData with garbage.
+    uint drawIndex;
+    uint meshlets[32]; // descriptor offsets of the visible meshlets
+};
+
+groupshared MeshletPayload meshletPayload;
+groupshared uint meshletPayloadCount;
+
+// Task stage: one workgroup tests 32 meshlets of a (draw, instance) and launches mesh workgroups only for the visible
+// ones (a mesh workgroup per meshlet that then culls itself costs about as much as the whole vertex-path pre-pass).
+[shader("amplification")]
+[numthreads(32, 1, 1)]
+void taskMain(uint3 threadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uint drawIndex : SV_DrawIndex)
+{
+    uint* pool = (uint*)push.vertices;
+    DrawData draw = push.drawData[drawIndex];
+    uint flags = draw.meshletStart & (MeshletNoCull | MeshletNoCone);
+    uint first = draw.meshletStart & 0x3FFFFFFFu;
+    // Guard: a start outside the pool launches nothing.
+    uint meshletCount = first < MeshletPoolUints - 12u ? pool[first + 3] : 0u;
+    uint meshlet = groupId.x * 32u + threadId.x;
+    if (threadId.x == 0u)
+        meshletPayloadCount = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint descriptor = first + meshlet * MeshletDescriptorUints;
+    // Debug view 97 (cost measurement): every meshlet culled - the task-stage cost alone.
+    bool visible = meshlet < meshletCount && (int)push.frame.colorizeHsv.w != 97 &&
+                   meshletVisible(draw, groupId.y, pool, descriptor, flags);
+    if (visible)
+    {
+        uint slot;
+        InterlockedAdd(meshletPayloadCount, 1u, slot);
+        meshletPayload.meshlets[slot] = descriptor;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    meshletPayload.instance = groupId.y;
+    meshletPayload.drawIndex = drawIndex;
+    DispatchMesh(meshletPayloadCount, 1, 1, meshletPayload);
+}
+
+[shader("mesh")]
+[numthreads(64, 1, 1)]
+[outputtopology("triangle")]
+void meshMain(uint3 threadId : SV_GroupThreadID, uint3 groupId : SV_GroupID,
+              in payload MeshletPayload payload, out vertices VertexOutput verts[64], out indices uint3 triangles[124])
+{
+    uint* pool = (uint*)push.vertices;
+    uint descriptor = payload.meshlets[groupId.x];
+    uint instance = payload.instance;
+    uint drawIndex = payload.drawIndex;
+    uint vertexOffset = pool[descriptor];
+    uint triangleOffset = pool[descriptor + 1];
+    uint counts = pool[descriptor + 2];
+    uint vertexCount = min(counts & 0xFFu, 64u);
+    uint triangleCount = min((counts >> 8) & 0xFFu, 124u);
+    if (vertexOffset >= MeshletPoolUints - 64u || triangleOffset >= MeshletPoolUints - 124u)
+        vertexCount = triangleCount = 0u; // guard: lists outside the pool draw nothing
+    SetMeshOutputCounts(vertexCount, triangleCount);
+    uint lane = threadId.x;
+    if (lane < vertexCount)
+        verts[lane] = modelVertex(pool[vertexOffset + lane], instance, drawIndex);
+    for (uint t = lane; t < triangleCount; t += 64u)
+    {
+        uint packed = pool[triangleOffset + t];
+        triangles[t] = uint3(packed & 0xFFu, (packed >> 8) & 0xFFu, (packed >> 16) & 0xFFu);
+    }
+}
+#endif
+
+VertexOutput modelVertex(uint vertexId, uint instanceId, uint drawIndex)
+{
     DrawMaterial material;
     ModelVertex vertex;
     float4 world0;
@@ -272,9 +460,16 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
         colorMaskHsv = draw.colorMaskHsv;
         cubeInstances = draw.instances;
         cubeInstanceStart = draw.instanceStart;
-        // Per-block occlusion: draw instance N is the N-th visible block of this phase's compacted list.
-        if (draw.instanceIndices != nullptr)
-            instanceId = draw.instanceIndices[instanceId];
+        instanceId = visibleInstance(draw.instanceIndices, instanceId);
+#if defined(MESHLETS)
+        // Same reason as in visibleInstance: the instance reads below must be readable even when the branch is not taken.
+        if (cubeInstances == nullptr)
+        {
+            cubeInstances = (CubeInstance*)push.frame;
+            cubeInstanceStart = 0;
+            instanceId = 0;
+        }
+#endif
     }
     else
     {
@@ -295,7 +490,9 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     if ((material.flags & uint(MaterialFlags.Instanced)) != 0 && cubeInstances == nullptr)
         return invalidVertexOutput();
 
-    float4 position = vertex.position;
+    // precise (no FMA contraction): the depth pre-pass (fragmentDepth) and the colour pass must compute bit-identical
+    // positions with different fragment stages attached.
+    precise float4 position = vertex.position;
     float3 normal = unpackNormal(vertex.normal);
     float4 tangent = unpackTangentSign(vertex.tangent);
     float3x3 instanceRotation = float3x3(float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1));
@@ -346,11 +543,11 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_Instan
     }
 
     // Row-vector convention: clip = mul(mul(position, world), viewProjection)
-    float4 worldPosition4 = float4(dot(position, world0),
+    precise float4 worldPosition4 = float4(dot(position, world0),
                                    dot(position, world1),
                                    dot(position, world2),
                                    1.0);
-    float4 clip = float4(dot(worldPosition4, push.frame.viewProj0),
+    precise float4 clip = float4(dot(worldPosition4, push.frame.viewProj0),
                          dot(worldPosition4, push.frame.viewProj1),
                          dot(worldPosition4, push.frame.viewProj2),
                          dot(worldPosition4, push.frame.viewProj3));
@@ -614,6 +811,35 @@ FragmentOutput fragmentMain(VertexOutput input)
     return shadeFragment(input);
 }
 
+// Depth pre-pass (ModelPass.RecordDepthPrepass): exactly the discards of shadeFragment (dither / hologram screen-door,
+// alpha mask with the same slot guard and cutoff), so the colour pass that follows with depth-equal shading sees the
+// same coverage. No other work: hidden fragments are never shaded afterwards.
+[shader("fragment")]
+void fragmentDepth(VertexOutput input)
+{
+    DrawMaterial material = push.drawData != nullptr
+        ? push.drawData[input.drawIndex].material
+        : *push.material;
+    uint flags = material.flags;
+    uint slotBound = push.frame.scenePad;
+    if (slotBound != 0 && material.alphamask >= slotBound)
+        flags &= ~uint(MaterialFlags.HasAlphamask);
+    float dithering = input.colorMaskHsv.w;
+    if (dithering != 0.0)
+    {
+        float threshold = bayer8(uint2(input.position.xy));
+        if (dithering > 0.0)
+            clip(frac(threshold + 0.5) - dithering);
+        else
+            clip(threshold + dithering);
+    }
+    if ((flags & uint(MaterialFlags.AlphaMasked)) != 0 && (flags & uint(MaterialFlags.HasAlphamask)) != 0)
+    {
+        float alpha = sampleTexture(material.alphamask, SamplerSlot.AnisotropicWrap, input.uv).r;
+        clip(alpha - ((int)push.frame.colorizeHsv.w == 53 ? 0.25 : 0.5));
+    }
+}
+
 // Highlight mask (Render/Scene/HighlightPass.cs, stock MyHighlight): the outline colour from colorMaskHsv. Alpha
 // is stored as colour alpha + 1 so covered pixels are recognisable even when the colour's alpha is 0.
 [shader("fragment")]
@@ -800,6 +1026,9 @@ FragmentOutput shadeFragment(VertexOutput input)
     baseColor *= material.colorMulEmissive.rgb * holoColor;
     // Stock SurfaceAlbedo: metals do not contribute diffuse, only their F0 does.
     float3 albedo = baseColor * (1.0 - metalness);
+    // Debug view 98 (cost measurement): material sampling only, no lighting (compare the opaque-models GPU time).
+    if ((int)push.frame.colorizeHsv.w == 98)
+        return makeOutput(float4(albedo, 1.0), normalize(input.normal), 0.5);
 
     float3 n = normalize(input.normal);
     float gloss = debris ? ng.w : 0.5;
@@ -865,25 +1094,49 @@ FragmentOutput shadeFragment(VertexOutput input)
     float3 diffuse = albedo * (nol / 3.14159265);
     float3 direct = diffuse * sunColor + specular * nol * renderSettings[0].tuning0.z * sunSpecularColor;
 
-    // Sun shadow cascades (Common/Lighting.slang).
-    float shadowFactor = sunShadowFactor(push.frame, input.worldPosition, faceNormal, toSun);
     float planetOcclusion = planetSunOcclusion(push.frame, input.worldPosition, toSun);
-    float sunVisibility = lerp(1.0, shadowFactor, saturate(push.frame.shadowParams.x));
+    float faceSun = dot(faceNormal, toSun);
+    float shadowFactor;
+    float sunVisibility;
     RtLightSamples rtLightVisibility = noRtLightSamples();
     uint2 rtLightChannels = uint2(0u, 0u);
 #if defined(RAY_TRACING)
-    // Ray-traced shadows (Phase 6, Common/Lighting.slang): sun combined with the cascades; the dynamic-light channels
-    // come from the same matched mask texel.
-    if (push.frame.tlas != 0 && push.frame.rtShadowQuality != 0)
+    if (push.frame.tlas != 0 && push.frame.rtShadowQuality >= 2)
     {
-        bool sunLit = nol > 0.0 && planetOcclusion > 0.0 && sunVisibility > 0.01;
+        // Ray-traced shadows Medium/High (Phase 6, Common/Lighting.slang): the per-pixel mask first (the dynamic-light
+        // channels come from the same matched texel). The cascade PCF (5-16 filtered taps) only where the mask leaves
+        // the sun visible - it still covers casters outside the TLAS (blocks beyond the RT range, skinned characters);
+        // surfaces facing away from the sun get no direct sun and visibility 0 without any lookup (2026-12-17: the
+        // cascade was evaluated for every opaque fragment on top of the mask).
+        bool sunLit = nol > 0.0 && faceSun > 0.0 && planetOcclusion > 0.0;
         float rtShadow = rtSunShadowAndLights(push.frame, input.worldPosition, input.previousClip, faceNormal, toSun,
                                               input.position.xy, sunLit, rtLightVisibility);
-        sunVisibility = min(sunVisibility, rtShadow);
-        shadowFactor = min(shadowFactor, rtShadow);
+        float cascade = sunLit && rtShadow > 0.01
+            ? sunShadowFactor(push.frame, input.worldPosition, faceNormal, toSun)
+            : (sunLit ? 1.0 : 0.0);
+        shadowFactor = min(cascade, rtShadow);
+        sunVisibility = min(lerp(1.0, cascade, saturate(push.frame.shadowParams.x)), rtShadow);
         rtLightChannels = push.frame.rtLights.xy;
     }
+    else
 #endif
+    {
+        // Sun shadow cascades (Common/Lighting.slang).
+        shadowFactor = sunShadowFactor(push.frame, input.worldPosition, faceNormal, toSun);
+        sunVisibility = lerp(1.0, shadowFactor, saturate(push.frame.shadowParams.x));
+#if defined(RAY_TRACING)
+        // Ray-traced shadows Low: only beyond the cascades (Common/Lighting.slang rtSunShadowAndLights).
+        if (push.frame.tlas != 0 && push.frame.rtShadowQuality != 0)
+        {
+            bool sunLit = nol > 0.0 && planetOcclusion > 0.0 && sunVisibility > 0.01;
+            float rtShadow = rtSunShadowAndLights(push.frame, input.worldPosition, input.previousClip, faceNormal,
+                                                  toSun, input.position.xy, sunLit, rtLightVisibility);
+            sunVisibility = min(sunVisibility, rtShadow);
+            shadowFactor = min(shadowFactor, rtShadow);
+            rtLightChannels = push.frame.rtLights.xy;
+        }
+#endif
+    }
     // Stock LightDir.hlsl: MainDirectionalLight * shadow * lightAO, lightAO = 1 - (1 - ao) * AODirLight (the environment's
     // AODirLight is 1): the material AO of the Extensions texture darkens the direct sun too, not only the ambient.
     direct *= sunVisibility * planetOcclusion * lerp(1.0, saturate(ao), (int)push.frame.colorizeHsv.w == 54 ? 0.0 : 1.0);

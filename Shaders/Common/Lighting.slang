@@ -93,8 +93,13 @@ float sampleShadowCascade(FrameConstants* frame, float4x4 matrix, uint slot, flo
     float3 n, float nol, float softness, float rotation)
 {
     float texelWorld = 2.0 * extent / max((float)frame.shadowSize, 1.0);
-    // One-texel normal offset suppresses self-shadowing on thin/edge geometry.
-    float4 light = float4(worldPosition + n * texelWorld, 1.0);
+    // Receiver-dependent bias (2026-12-17). The old constant depth bias was 6-24 cm in every cascade: 6-25 near-cascade
+    // texels (contact gaps, sun leaking through panels thinner than that) but too small for the wide far kernels
+    // (acne/banding on hulls and slopes 100-600 m away). Normal offset grows with the incidence angle; the depth bias
+    // covers the receiver's depth change across the filter kernel (tan of the incidence angle x kernel radius).
+    float sinT = sqrt(saturate(1.0 - nol * nol));
+    float tanT = min(sinT / max(nol, 0.1), 6.0);
+    float4 light = float4(worldPosition + n * texelWorld * max(0.3, sinT), 1.0);
     float4 shadowPos = float4(dot(light, matrix[0]), dot(light, matrix[1]),
                               dot(light, matrix[2]), dot(light, matrix[3]));
     float3 ndc = shadowPos.xyz / max(shadowPos.w, 1e-6);
@@ -103,7 +108,8 @@ float sampleShadowCascade(FrameConstants* frame, float4x4 matrix, uint slot, flo
         return 1.0;
 
     float texel = frame.shadowParams.z / max((float)frame.shadowSize, 1.0);
-    float bias = frame.shadowParams.y / max(nol, 0.25);
+    float radiusTexels = max(softness, 1.0) * frame.shadowParams.z;
+    float bias = texelWorld * (1.5 + radiusTexels * tanT) * frame.shadowParams.y; // metres -> depth units
     float cs = cos(rotation);
     float sn = sin(rotation);
     float2x2 rot = float2x2(cs, -sn, sn, cs);
@@ -157,6 +163,47 @@ float terrainShadowFactor(FrameConstants* frame, float3 worldPosition, float3 n)
     float2 edge = abs(uv * 2.0 - 1.0);
     float fade = saturate((1.0 - max(edge.x, edge.y)) * 10.0);
     return lerp(1.0, lit / taps, fade);
+}
+
+// Single-tap sun visibility for participating media (Post/Volumetric.slang): a volume sample has no surface (no normal
+// offset or slope bias) and the march averages 12-48 samples per pixel, so one bilinear depth tap per step replaces the
+// 5-16 tap PCF and the 8-tap terrain kernel (2026-12-17: the full surface lookups made volumetric Medium cost 1.75 ms).
+float volumeSunVisibility(FrameConstants* frame, float3 worldPosition)
+{
+    if (frame.shadowEnabled == 0)
+        return 1.0;
+    float visibility = 1.0;
+    float viewDistance = length(worldPosition);
+    if (viewDistance < frame.shadowSplits.w)
+    {
+        int cascade = viewDistance < frame.shadowSplits.x ? 0 : (viewDistance < frame.shadowSplits.y ? 1
+                    : (viewDistance < frame.shadowSplits.z ? 2 : 3));
+        ShadowCascadeSample c = getShadowCascade(frame, cascade);
+        float4 p = float4(worldPosition, 1.0);
+        float4 s = float4(dot(p, c.matrix[0]), dot(p, c.matrix[1]), dot(p, c.matrix[2]), dot(p, c.matrix[3]));
+        float3 ndc = s.xyz / max(s.w, 1e-6);
+        float2 uv = ndc.xy * 0.5 + 0.5;
+        if (all(uv >= 0.0) && all(uv <= 1.0) && ndc.z >= 0.0 && ndc.z <= 1.0)
+        {
+            float texelWorld = 2.0 * c.extent / max((float)frame.shadowSize, 1.0);
+            float stored = sampleTextureLevel(c.slot, SamplerSlot.LinearClamp, uv, 0.0).r;
+            visibility = ndc.z >= stored - 1.5 * texelWorld * frame.shadowParams.y ? 1.0 : 0.0;
+        }
+    }
+    if (frame.terrainShadowMap != 0 && visibility > 0.0)
+    {
+        float4 p = float4(worldPosition, 1.0);
+        float4 s = float4(dot(p, frame.terrainShadow0), dot(p, frame.terrainShadow1), dot(p, frame.terrainShadow2),
+                          dot(p, frame.terrainShadow3));
+        float3 ndc = s.xyz / max(s.w, 1e-6);
+        float2 uv = ndc.xy * 0.5 + 0.5;
+        if (all(uv >= 0.0) && all(uv <= 1.0) && ndc.z >= 0.0 && ndc.z <= 1.0)
+        {
+            float stored = sampleTextureLevel(frame.terrainShadowMap, SamplerSlot.LinearClamp, uv, 0.0).r;
+            visibility = ndc.z >= stored - frame.terrainShadowBias ? visibility : 0.0;
+        }
+    }
+    return visibility;
 }
 
 // Sun shadow cascades (reverse-Z). Four maps: a tight near cascade for close-up texel density and three
@@ -232,7 +279,7 @@ float3 sampleRtGi(FrameConstants* frame, float4 previousClip)
 {
     if (frame->rtGi == 0 || previousClip.w <= 1e-3)
         return float3(0.0, 0.0, 0.0);
-    float2 uv = previousClip.xy / previousClip.w * 0.5 + 0.5;
+    float2 uv = previousFrameUv(*frame, previousClip);
     if (any(uv <= 0.0) || any(uv >= 1.0))
         return float3(0.0, 0.0, 0.0);
     uint width, height;
@@ -310,10 +357,8 @@ float sunShadowFactor(FrameConstants* frame, float3 worldPosition, float3 faceNo
 
 // Light cluster of a camera-relative position (Scene/LightClusters.slang): screen tile from the projection and an
 // exponential depth slice. Returns all bits when clustering is off.
-uint2 clusterLightMask(FrameConstants* frame, float3 worldPosition)
+uint clusterIndex(FrameConstants* frame, float3 worldPosition)
 {
-    if (frame.lightClusters == nullptr)
-        return uint2(0xffffffffu, 0xffffffffu);
     float4 p = float4(worldPosition, 1.0);
     float4 clip = float4(dot(p, frame.viewProj0), dot(p, frame.viewProj1), dot(p, frame.viewProj2),
                          dot(p, frame.viewProj3));
@@ -323,7 +368,15 @@ uint2 clusterLightMask(FrameConstants* frame, float3 worldPosition)
     float depth = dot(worldPosition, frame.cameraForward.xyz);
     float slice = depth > frame.clusterDepth.x ? log(depth / frame.clusterDepth.x) * frame.clusterDepth.y : 0.0;
     uint s = uint(clamp(slice, 0.0, float(grid.z) - 1.0));
-    return frame.lightClusters[(s * grid.y + tile.y) * grid.x + tile.x];
+    return (s * grid.y + tile.y) * grid.x + tile.x;
+}
+
+// The primary lights (0..63) of the position's cluster.
+uint2 clusterLightMask(FrameConstants* frame, float3 worldPosition)
+{
+    if (frame.lightClusters == nullptr)
+        return uint2(0xffffffffu, 0xffffffffu);
+    return frame.lightClusters[clusterIndex(frame, worldPosition)];
 }
 
 // Dynamic point/spot lights. The game's light component already multiplies intensity into the linear color;
@@ -429,8 +482,21 @@ float3 dynamicLightsShadowed(FrameConstants* frame, float3 worldPosition, float3
         return dynamicLight;
 
     GpuLight* lights = frame.lights;
+    float4* spheres = (float4*)(lights + frame.lightCount); // SceneLights.Upload: positionRange of every light
     uint lightCount = min(frame.lightCount, 64u);
-    uint2 mask = clustered ? lightMask & clusterLightMask(frame, worldPosition) : lightMask;
+    bool hasClusters = clustered && frame.lightClusters != nullptr;
+    uint cluster = hasClusters ? clusterIndex(frame, worldPosition) : 0u;
+    uint2 mask = hasClusters ? lightMask & frame.lightClusters[cluster] : lightMask;
+    // Lights 64..1023 (SceneLights second tier): only through the clusters' second table, without ray-traced visibility.
+    // words: which mask words hold lights (0, 1: the primary mask).
+    uint words = (mask.x != 0u ? 1u : 0u) | (mask.y != 0u ? 2u : 0u);
+    uint* extraWords = (uint*)frame; // always readable: a compiler may load it although no word >= 2 is visited
+    if (hasClusters && frame.lightCount > 64u)
+    {
+        uint3 grid = uint3(frame.clusterGrid.xyz);
+        extraWords = (uint*)(frame.lightClusters + grid.x * grid.y * grid.z) + cluster * 32u;
+        words |= extraWords[0] & ~3u;
+    }
     if (lightCount < 32u)
     {
         mask.x &= (1u << lightCount) - 1u;
@@ -441,26 +507,33 @@ float3 dynamicLightsShadowed(FrameConstants* frame, float3 worldPosition, float3
         mask.y &= (1u << (lightCount - 32u)) - 1u;
     }
     float nov = saturate(dot(n, toCamera));
-    for (uint word = 0; word < 2; word++)
+    while (words != 0u)
     {
+        uint word = firstbitlow(words);
+        words &= words - 1u;
         uint bits = word == 0 ? mask.x : mask.y;
+        if (word >= 2u)
+            bits = extraWords[word];
         while (bits != 0u)
         {
             uint i = word * 32u + firstbitlow(bits);
             bits &= bits - 1u;
-            GpuLight light = lights[i];
-            float3 toLight = light.positionRange.xyz - worldPosition;
+            // Range test on the packed spheres: most lights of a cluster do not reach this pixel, and the full 80-byte
+            // record is five loads through the light pointer.
+            float4 positionRange = spheres[i];
+            float3 toLight = positionRange.xyz - worldPosition;
             float distanceToLight = length(toLight);
-            float range = light.positionRange.w;
-            if (distanceToLight >= range || range <= 0.0)
+            float range = positionRange.w;
+            if (distanceToLight >= range)
                 continue;
+            GpuLight light = lights[i];
 
             float3 L = toLight / max(distanceToLight, 1e-4);
             float d = distanceToLight / range;
             float spotMask = 1.0;
             // Ray-traced visibility of this light from the previous frame's mask (Phase 6)?
             uint lightBit = 1u << (i & 31u);
-            bool rtTraced = ((i < 32u ? rtRead.x : rtRead.y) & lightBit) != 0u &&
+            bool rtTraced = i < 64u && ((i < 32u ? rtRead.x : rtRead.y) & lightBit) != 0u &&
                             (rtSamples.weights.x + rtSamples.weights.y + rtSamples.weights.z + rtSamples.weights.w) > 1e-4;
             if (rtTraced)
             {
@@ -668,29 +741,30 @@ float rtSunShadowAndLights(FrameConstants* frame, float3 position, float4 previo
     float rtShadow = -1.0;
     if (quality >= 2 && frame->rtShadowMask != 0 && previousClip.w > 1e-3)
     {
-        float2 previousUv = previousClip.xy / previousClip.w * 0.5 + 0.5;
+        float2 previousUv = previousFrameUv(*frame, previousClip);
         if (all(previousUv > 0.0) && all(previousUv < 1.0))
         {
             float tolerance = 0.02 * previousClip.w + 0.05;
             uint maskWidth, maskHeight;
             textures[NonUniformResourceIndex(frame->rtShadowMask)].GetDimensions(maskWidth, maskHeight);
-            int2 center = int2(previousUv * float2(maskWidth, maskHeight));
-            // Bilinear, depth-matched taps for the per-light bits (and the sun): a soft one-texel shadow edge.
-            if (frame->rtLightMask != 0)
+            // Bilinear, depth-matched taps (sun and the per-light bits): a soft one-texel edge that follows the
+            // surface. (Before 2026-12-17 a 3x3 nearest-depth search always overwrote this, so the half-resolution
+            // mask was point-sampled: 2 px stair-steps at 4K that jumped with the TAA jitter.)
+            float2 texel = previousUv * float2(maskWidth, maskHeight) - 0.5;
+            int2 base = int2(floor(texel));
+            float2 fraction = texel - float2(base);
+            float4 bilinear = float4((1.0 - fraction.x) * (1.0 - fraction.y), fraction.x * (1.0 - fraction.y),
+                                     (1.0 - fraction.x) * fraction.y, fraction.x * fraction.y);
+            float sunSum = 0.0;
+            float sunWeight = 0.0;
+            [unroll]
+            for (int t = 0; t < 4; t++)
             {
-                float2 texel = previousUv * float2(maskWidth, maskHeight) - 0.5;
-                int2 base = int2(floor(texel));
-                float2 fraction = texel - float2(base);
-                float4 bilinear = float4((1.0 - fraction.x) * (1.0 - fraction.y), fraction.x * (1.0 - fraction.y),
-                                         (1.0 - fraction.x) * fraction.y, fraction.x * fraction.y);
-                float sunSum = 0.0;
-                float sunWeight = 0.0;
-                [unroll]
-                for (int t = 0; t < 4; t++)
+                int2 tapPixel = clamp(base + int2(t & 1, t >> 1), int2(0, 0), int2(maskWidth - 1, maskHeight - 1));
+                float2 m = textures[NonUniformResourceIndex(frame->rtShadowMask)].Load(int3(tapPixel, 0)).rg;
+                float weight = abs(m.g - previousClip.w) < tolerance ? bilinear[t] : 0.0;
+                if (frame->rtLightMask != 0)
                 {
-                    int2 tapPixel = clamp(base + int2(t & 1, t >> 1), int2(0, 0), int2(maskWidth - 1, maskHeight - 1));
-                    float2 m = textures[NonUniformResourceIndex(frame->rtShadowMask)].Load(int3(tapPixel, 0)).rg;
-                    float weight = abs(m.g - previousClip.w) < tolerance ? bilinear[t] : 0.0;
                     uint4 bits = uint4(round(textures[NonUniformResourceIndex(frame->rtLightMask)].Load(int3(tapPixel, 0)) * 65535.0));
                     uint2 packed = uint2(bits.x | (bits.y << 16), bits.z | (bits.w << 16));
                     if (t == 0) lightSamples.bitsA.xy = packed;
@@ -698,34 +772,40 @@ float rtSunShadowAndLights(FrameConstants* frame, float3 position, float4 previo
                     else if (t == 2) lightSamples.bitsB.xy = packed;
                     else lightSamples.bitsB.zw = packed;
                     lightSamples.weights[t] = weight;
-                    sunSum += m.r * weight;
-                    sunWeight += weight;
                 }
-                if (sunWeight > 1e-4)
-                    rtShadow = sunSum / sunWeight;
+                sunSum += m.r * weight;
+                sunWeight += weight;
             }
-            float bestError = tolerance;
-            float nearestDepth = 0.0;
-            [unroll]
-            for (int dy = -1; dy <= 1; dy++)
+            if (sunWeight > 1e-4)
+                rtShadow = sunSum / sunWeight;
+            else
             {
+                // No bilinear tap on this surface (thin geometry, silhouettes, jitter): the depth-nearest texel of
+                // the 3x3 neighbourhood, first with the normal tolerance, then a 4x looser one, so far silhouettes
+                // beyond the cascades do not flash lit for a frame.
+                int2 center = int2(previousUv * float2(maskWidth, maskHeight));
+                float bestError = 4.0 * tolerance;
+                float nearestDepth = 0.0;
                 [unroll]
-                for (int dx = -1; dx <= 1; dx++)
+                for (int dy = -1; dy <= 1; dy++)
                 {
-                    int2 tap = clamp(center + int2(dx, dy), int2(0, 0), int2(maskWidth - 1, maskHeight - 1));
-                    float2 m = textures[NonUniformResourceIndex(frame->rtShadowMask)].Load(int3(tap, 0)).rg;
-                    float error = abs(m.g - previousClip.w);
-                    if (error < bestError)
+                    [unroll]
+                    for (int dx = -1; dx <= 1; dx++)
                     {
-                        bestError = error;
-                        rtShadow = m.r;
-
+                        int2 tap = clamp(center + int2(dx, dy), int2(0, 0), int2(maskWidth - 1, maskHeight - 1));
+                        float2 m = textures[NonUniformResourceIndex(frame->rtShadowMask)].Load(int3(tap, 0)).rg;
+                        float error = abs(m.g - previousClip.w);
+                        if (error < bestError)
+                        {
+                            bestError = error;
+                            rtShadow = m.r;
+                        }
+                        nearestDepth = max(nearestDepth, m.g);
                     }
-                    nearestDepth = max(nearestDepth, m.g);
                 }
+                if (rtShadow < 0.0 && nearestDepth > 0.0)
+                    rtShadow = 1.0;
             }
-            if (rtShadow < 0.0 && nearestDepth > 0.0)
-                rtShadow = 1.0;
         }
     }
     if (skipSun)

@@ -13,6 +13,9 @@ namespace ClientPlugin.Render.Scene;
 // sampled layout) and before the composite, which blurs it depth-aware and applies it mostly to ambient light.
 internal sealed unsafe class SsaoPass : IDisposable
 {
+    // Optional profiler section boundary between the AO trace and its denoiser (VULKAN_GPU_PROFILE).
+    public Action<string> ProfileMark { get; set; }
+
     private const VkFormat Format = VkFormat.R16G16B16A16Sfloat; // occlusion in rgb (the denoiser filters rgb)
     private const float Radius = 2.0f;     // stock HBAO Radius
     private const float Bias = 0.2f;       // stock HBAO Bias
@@ -33,7 +36,12 @@ internal sealed unsafe class SsaoPass : IDisposable
         public float RtRadius;
         public float Power;
         public uint FrameIndex;     // ray-traced AO: low-discrepancy sample sequence position
+        public uint Checkerboard;   // ray-traced AO: half of the texels per frame (Post/Ssao.slang)
     }
+
+    // VULKAN_AO_CHECKER=1: ray-traced AO on every other texel per frame. Off by default: 2026-12-17 it saved only
+    // 0.09 ms (0.77 -> 0.68) but raised the AO edge noise in a pan by 72 % (short rays, cheap per texel).
+    private static readonly bool Checkerboard = Environment.GetEnvironmentVariable("VULKAN_AO_CHECKER") == "1";
 
     private readonly GpuContext context;
     private readonly VkPipeline pipeline;
@@ -130,6 +138,7 @@ internal sealed unsafe class SsaoPass : IDisposable
             // 1/1/2 rays (Low/Medium/High) per half-resolution texel; the denoiser accumulates and filters them.
             RtRays = rtRays,
             FrameIndex = frameIndex++,
+            Checkerboard = Checkerboard ? 1u : 0u,
             RtRadius = Radius,
             Power = Power,
         };
@@ -142,6 +151,7 @@ internal sealed unsafe class SsaoPass : IDisposable
             VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
             VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead);
         denoised = false;
+        ProfileMark?.Invoke("ssao-trace");
         if (rtRays > 0)
         {
             denoiser ??= new SvgfDenoiser(context, "ssao", iterations: 4);

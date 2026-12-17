@@ -10,6 +10,7 @@
 // exposure, z = 1 once initialised, w = filtered average luminance (diagnostics).
 
 import Common.Bindless;
+import Common.Oit;
 
 struct ExposureParams
 {
@@ -29,7 +30,11 @@ struct ExposureParams
     uint prioritizeCenter;
     uint sceneTexture;
     uint depthTexture;
-    uint pad;
+    uint oitAccum;      // weighted OIT targets (0 = none): stock measures after the transparency resolve, so bright
+    uint oitReveal;     // particles (fireworks, explosions) drive the eye adaptation
+    uint pad0;
+    uint pad1;
+    uint pad2;
 };
 
 struct PushConstants
@@ -76,6 +81,12 @@ void exposureMain(uint3 threadId : SV_GroupThreadID, uint threadIndex : SV_Group
             {
                 float2 uv = (float2(x, y) + 0.5) / float2(GridX, GridY);
                 float3 color = sampleTextureLevel(p.sceneTexture, SamplerSlot.LinearClamp, uv, 0.0).rgb;
+                if (p.oitAccum != 0u)
+                {
+                    float4 accum = sampleTextureLevel(p.oitAccum, SamplerSlot.LinearClamp, uv, 0.0);
+                    float reveal = saturate(sampleTextureLevel(p.oitReveal, SamplerSlot.LinearClamp, uv, 0.0).r);
+                    color = color * reveal + oitAverage(accum) * (1.0 - reveal);
+                }
                 float depth = sampleTextureLevel(p.depthTexture, SamplerSlot.PointClamp, uv, 0.0).r;
                 float luminance = dot(color, float3(0.2126, 0.7152, 0.0722));
 

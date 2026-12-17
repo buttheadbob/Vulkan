@@ -25,6 +25,7 @@ internal sealed unsafe class ProbePass : IDisposable
     private readonly ModelPass modelPass;
     private readonly SkyboxPass skybox;
     private readonly BillboardPass billboards;
+    private readonly ThrusterPass thrusters;
 
     public AtmospherePass Atmosphere { get; set; }
     private readonly VoxelPass voxels;
@@ -88,12 +89,13 @@ internal sealed unsafe class ProbePass : IDisposable
     public double LastCpuMs { get; private set; }
 
     public ProbePass(GpuContext context, ModelPass modelPass, SkyboxPass skybox, BillboardPass billboards,
-        VoxelPass voxels, uint resolution = 256)
+        ThrusterPass thrusters, VoxelPass voxels, uint resolution = 256)
     {
         this.context = context;
         this.modelPass = modelPass;
         this.skybox = skybox;
         this.billboards = billboards;
+        this.thrusters = thrusters;
         this.voxels = voxels;
 
         Resolution = Math.Max(16, resolution);
@@ -336,8 +338,8 @@ internal sealed unsafe class ProbePass : IDisposable
         Atmosphere?.Record(commands, probeCamera, allocation.Address, probe: true);
         // Thruster flames, particle glows and other billboards are not part of the opaque scene;
         // draw them into the probe too so glass and metal reflect the engine/emissive effects.
-        billboards.RecordProbe(commands, targets, probeCamera, actors, allocation.Address, sharedData,
-            thrusterEffects);
+        billboards.RecordProbe(commands, targets, probeCamera, actors, allocation.Address, sharedData);
+        thrusters?.RecordProbe(commands, targets, probeCamera, actors, allocation.Address, thrusterEffects);
         api.vkCmdEndRendering(commands);
 
         CopyFace(commands, face, targets);

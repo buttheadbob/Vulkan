@@ -17,6 +17,7 @@ internal sealed class MwmMeshData
     public BoundingBox Bounds;
     public bool HasTangents;
     public bool Skinned;
+    public bool IndicesOptimized; // VertexCacheOptimizer already reordered the triangles
 
     // Skinning streams (model bone space, stock layout)
     public Vector4I[] BoneIndices;

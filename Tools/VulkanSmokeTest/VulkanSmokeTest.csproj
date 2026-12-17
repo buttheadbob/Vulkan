@@ -13,6 +13,7 @@
   <ItemGroup>
     <Compile Include="../../ClientPlugin/Render/Vulkan/*.cs" Link="Linked/Vulkan/%(Filename)%(Extension)" />
     <Compile Include="../../ClientPlugin/Render/Platform/Sdl3.cs" Link="Linked/Platform/Sdl3.cs" />
+    <Compile Include="../../ClientPlugin/Render/Models/MeshletBuilder.cs" Link="Linked/Models/MeshletBuilder.cs" />
     <Compile Include="../../ClientPlugin/Render/Textures/DdsLoader.cs" Link="Linked/Textures/DdsLoader.cs" />
     <Compile Include="../../ClientPlugin/Render/Textures/TextureData.cs" Link="Linked/Textures/TextureData.cs" />
     <Compile Include="../../ClientPlugin/Render/Shaders/ShaderBytecode.g.cs" Link="Linked/Shaders/ShaderBytecode.g.cs" />

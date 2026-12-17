@@ -166,6 +166,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
         public bool InstancedListed;
         // Shadow caching: recently changed transform/visibility -> dynamic caster until it has been still for a while.
         public bool Dynamic;
+        // Cascades whose static layer still lacks this actor after it stopped moving (GpuSceneActor.DemotePending).
+        public uint DemotePendingMask;
         public long LastChangeFrame;
         // How often the actor went from still to moving (turrets, doors, rotors...): from the second time on it stays a
         // dynamic caster instead of being re-baked into the static shadow layers after every pause.
@@ -281,6 +283,64 @@ internal sealed unsafe partial class ModelPass : IDisposable
     private bool gpuSubmitted;
     private readonly VkPipeline pipeline;
     private readonly VkPipeline pipelineNoCull;
+    // Depth pre-pass (single-sample only): depth-only pipelines with the alpha/dither discards (Model.slang
+    // fragmentDepth), and colour pipelines for the GPU buckets afterwards (no depth write, 2-ulp bias towards the camera
+    // so a pre-pass depth equal up to rounding passes the GreaterOrEqual test; hidden fragments are rejected early).
+    private readonly VkPipeline depthPrepassPipeline;
+    private readonly VkPipeline depthPrepassPipelineNoCull;
+    // Mesh-shader depth pre-pass (VULKAN_MESHLETS=1 on a mesh-shader device): Model.slang meshMain over the meshlets.
+    private readonly VkPipeline meshPrepassPipeline;
+    private readonly VkPipeline meshPrepassPipelineNoCull;
+    // Staged use (the path has hung the GPU before): the first MeshletCheckFrames frames only generate the commands and
+    // check them on the CPU; any problem turns the path off for good. VULKAN_MESHLETS_DRAWS=<n>: launch only the first n
+    // draws per bucket and let the vertex path draw everything too (0 = check only); VULKAN_MESHLETS_FRAMES=<n>: back to the
+    // vertex path after n frames.
+    private const int MeshletCheckFrames = 240;
+    private static readonly int MeshletDrawLimit = MeshletLimit("VULKAN_MESHLETS_DRAWS");
+    private static readonly int MeshletFrameLimit = MeshletLimit("VULKAN_MESHLETS_FRAMES");
+    private int meshletFrames;
+    private bool meshletsFailed;
+
+    private static int MeshletLimit(string name) =>
+        int.TryParse(Environment.GetEnvironmentVariable(name), out var value) && value >= 0 ? value : int.MaxValue;
+
+    // Once per frame, before the slot's buckets are reset. Returns whether this frame may launch task shaders.
+    private bool meshletsAllowed;
+
+    private void UpdateMeshletGuard()
+    {
+        meshletsAllowed = false;
+        if (meshPrepassPipeline.IsNull || models.MeshletPool == null || meshletsFailed)
+            return;
+        // Every frame while checking, then every 60th (the buckets live in slow-to-read video memory).
+        if (meshletFrames <= MeshletCheckFrames || meshletFrames % 60 == 0)
+        {
+            var problem = gpuDraws.CheckMeshCommands(out var commands, out var x, out var y, out var groups, out var without);
+            if (problem != null)
+            {
+                meshletsFailed = true;
+                RenderLog.Error($"Meshlets: command check FAILED, mesh path off: {problem}");
+                return;
+            }
+            if (commands == 0 && meshletFrames < MeshletCheckFrames)
+                return; // nothing generated yet (loading): does not count as checked
+            if (meshletFrames % 120 == 0)
+                RenderLog.Info($"Meshlets: frame {meshletFrames}: {commands} commands valid, {without} without meshlets, " +
+                               $"largest {x} x {y}, {groups} task groups; draw limit {MeshletDrawLimit}");
+        }
+        meshletFrames++;
+        var launched = meshletFrames - MeshletCheckFrames;
+        meshletsAllowed = launched > 0 && launched <= MeshletFrameLimit && MeshletDrawLimit > 0;
+        if (launched == 1 && meshletsAllowed)
+            RenderLog.Info("Meshlets: checks passed, launching task shaders from this frame on");
+        else if (launched - 1 == MeshletFrameLimit)
+            RenderLog.Info($"Meshlets: {MeshletFrameLimit} frames launched, back to the vertex path");
+    }
+    private readonly VkPipeline afterPrepassPipeline;
+    private readonly VkPipeline afterPrepassPipelineNoCull;
+    public bool DepthPrepassAvailable => !depthPrepassPipeline.IsNull;
+    // Set by the renderer for this frame: the GPU buckets were already drawn by RecordDepthPrepass.
+    public bool DepthPrepassActive { get; set; }
     private readonly VkPipeline probePipeline;
     private readonly VkPipeline probePipelineNoCull;
     private readonly VkPipeline pipelineTransparent;
@@ -349,7 +409,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
         }.Build(context, "sky-occlusion-models");
 
         // Main-pass pipelines also write the TAA velocity attachment; probe faces have the first three only.
-        GraphicsPipelineBuilder Builder(VkCullModeFlags cullMode, VkSampleCountFlags sampleCount, bool mainPass = true) => new()
+        GraphicsPipelineBuilder Builder(VkCullModeFlags cullMode, VkSampleCountFlags sampleCount, bool mainPass = true,
+            bool afterPrepass = false) => new()
         {
             // Ray-tracing GPUs use the RAY_TRACING variant (ray-traced shadows/debug views); same entry points.
             Code = mainPass && context.Device.RayTracing ? ShaderBytecode.ModelRt.Code.ToArray() : ShaderBytecode.Model.Code.ToArray(),
@@ -360,7 +421,9 @@ internal sealed unsafe partial class ModelPass : IDisposable
             DepthFormat = SceneTargets.DepthFormat,
             Samples = sampleCount,
             DepthTest = true,
-            DepthWrite = true,
+            DepthWrite = !afterPrepass,
+            DepthBiasEnable = afterPrepass,
+            DepthBiasConstant = afterPrepass ? 2f : 0f,
             DepthCompare = VkCompareOp.GreaterOrEqual, // Reverse Z
             CullMode = cullMode,
 
@@ -376,8 +439,9 @@ internal sealed unsafe partial class ModelPass : IDisposable
             Code = context.Device.RayTracing ? ShaderBytecode.TransparentRt.Code.ToArray() : ShaderBytecode.Transparent.Code.ToArray(),
             VertexEntry = ShaderBytecode.Transparent.VertexMain,
             FragmentEntry = ShaderBytecode.Transparent.FragmentMain,
-            ColorFormats = [SceneTargets.OitAccumFormat, SceneTargets.OitRevealFormat],
-            BlendStates = [OitAccumBlend, OitRevealBlend],
+            // Third target: glass-only revealage (SceneTargets.GlassReveal), same multiplicative blend.
+            ColorFormats = [SceneTargets.OitAccumFormat, SceneTargets.OitRevealFormat, SceneTargets.GlassRevealFormat],
+            BlendStates = [OitAccumBlend, OitRevealBlend, OitRevealBlend],
             DepthFormat = SceneTargets.DepthFormat,
             DepthTest = true,
             DepthWrite = false,
@@ -404,6 +468,51 @@ internal sealed unsafe partial class ModelPass : IDisposable
 
         pipeline = Builder(VkCullModeFlags.Back, samples).Build(context, "model");
         pipelineNoCull = Builder(VkCullModeFlags.None, samples).Build(context, "model-nocull");
+        if (samples == VkSampleCountFlags.Count1)
+        {
+            GraphicsPipelineBuilder DepthBuilder(VkCullModeFlags cullMode) => new()
+            {
+                Code = context.Device.RayTracing ? ShaderBytecode.ModelRt.Code.ToArray() : ShaderBytecode.Model.Code.ToArray(),
+                VertexEntry = ShaderBytecode.Model.VertexMain,
+                FragmentEntry = ShaderBytecode.Model.FragmentDepth,
+                ColorFormats = [],
+                DepthFormat = SceneTargets.DepthFormat,
+                DepthTest = true,
+                DepthWrite = true,
+                DepthCompare = VkCompareOp.GreaterOrEqual, // Reverse Z
+                CullMode = cullMode,
+                FrontFace = VkFrontFace.Clockwise,
+            };
+            depthPrepassPipeline = DepthBuilder(VkCullModeFlags.Back).Build(context, "model-depth");
+            depthPrepassPipelineNoCull = DepthBuilder(VkCullModeFlags.None).Build(context, "model-depth-nocull");
+            if (context.Device.MeshShaders && MeshletBuilder.Enabled)
+            {
+                GraphicsPipelineBuilder MeshDepthBuilder(VkCullModeFlags cullMode) => new()
+                {
+                    Code = ShaderBytecode.ModelMesh.Code.ToArray(),
+                    VertexEntry = ShaderBytecode.ModelMesh.MeshMain,
+                    MeshStage = true,
+                    TaskEntry = ShaderBytecode.ModelMesh.TaskMain,
+                    FragmentEntry = ShaderBytecode.ModelMesh.FragmentDepth,
+                    ColorFormats = [],
+                    DepthFormat = SceneTargets.DepthFormat,
+                    DepthTest = true,
+                    DepthWrite = true,
+                    DepthCompare = VkCompareOp.GreaterOrEqual, // Reverse Z
+                    CullMode = cullMode,
+                    FrontFace = VkFrontFace.Clockwise,
+                };
+                meshPrepassPipeline = MeshDepthBuilder(VkCullModeFlags.Back).Build(context, "model-depth-mesh");
+                meshPrepassPipelineNoCull = MeshDepthBuilder(VkCullModeFlags.None).Build(context, "model-depth-mesh-nocull");
+                gpuDraws.MeshletsActive = true;
+                gpuDraws.BeforeSlotReuse = UpdateMeshletGuard;
+                RenderLog.Info("Meshlets: mesh-shader depth pre-pass enabled (VULKAN_MESHLETS=1). WARNING: the task " +
+                               "stage hung the GPU on RADV once (2026-12-17, see Docs/Roadmap.md A3) - debugging only");
+            }
+            afterPrepassPipeline = Builder(VkCullModeFlags.Back, samples, afterPrepass: true).Build(context, "model-after-depth");
+            afterPrepassPipelineNoCull = Builder(VkCullModeFlags.None, samples, afterPrepass: true)
+                .Build(context, "model-after-depth-nocull");
+        }
         // Probe faces are single-sample, so they cannot use the main MSAA pipelines.
         probePipeline = Builder(VkCullModeFlags.Back, VkSampleCountFlags.Count1, mainPass: false).Build(context, "model-probe");
         probePipelineNoCull = Builder(VkCullModeFlags.None, VkSampleCountFlags.Count1, mainPass: false)
@@ -566,7 +675,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
         {
             srcStageMask = VkPipelineStageFlags2.ComputeShader,
             srcAccessMask = VkAccessFlags2.ShaderWrite,
-            dstStageMask = VkPipelineStageFlags2.VertexShader,
+            dstStageMask = context.Device.GeometryStages,
             dstAccessMask = VkAccessFlags2.ShaderRead,
         };
         var dependency = new VkDependencyInfo
@@ -616,8 +725,49 @@ internal sealed unsafe partial class ModelPass : IDisposable
 
     private bool ShadowCachingAvailable => shadowCacheRequested && gpuDraws.CascadeListsEnabled;
 
+    // Bumped on every static-scene change that invalidates cached shadows (cascades and SpotShadowMaps' cache).
+    public long StaticSceneVersion { get; private set; }
+    public long FrameIndex => frameIndex;
+
+    // SpotShadowMaps cache: did an actor that moved after sinceFrame (or any skinned actor: animation does not move
+    // its record) overlap the light cone (absolute apex, unit direction, cosine of the half angle, range)? A caster
+    // outside the cone cannot shadow anything the light reaches (every lit ray stays inside the cone). Only the dynamic
+    // actor list is scanned; sphere-cone test (W. Wronski, "Cull that cone").
+    public bool DynamicChangedInCone(Vector3D apex, Vector3 direction, float cosHalfAngle, float range, long sinceFrame)
+    {
+        var relativeApex = (Vector3)(apex - renderOrigin);
+        var cos = Math.Clamp(cosHalfAngle, 0f, 1f);
+        var sin = MathF.Sqrt(1f - cos * cos);
+        foreach (var index in dynamicCached)
+        {
+            var cached = cachedActors[index];
+            if (cached.Dead || (cached.LastChangeFrame <= sinceFrame && !cached.Skinned))
+                continue;
+            // Depth views skip environment models (trees, sky helpers such as the camera-following 438 km
+            // ShadowHelperSphere, which otherwise "moved" inside every cone every frame).
+            if (cached.Environment && !probeEnvironment)
+                continue;
+            var bounds = actorStates.Peek(index).Bounds;
+            var v = new Vector3(bounds.X, bounds.Y, bounds.Z) - relativeApex;
+            var along = Vector3.Dot(v, direction);
+            if (along > range + bounds.W || along < -bounds.W)
+                continue;
+            var across = MathF.Sqrt(Math.Max(v.LengthSquared() - along * along, 0f));
+            if (cos * across - along * sin > bounds.W)
+                continue;
+            if (shadowStats)
+                LastConeMover = $"{Path.GetFileNameWithoutExtension(cached.Model?.Name ?? "?")} r={bounds.W:F1} " +
+                                $"changed {frameIndex - cached.LastChangeFrame} frames ago, skinned {cached.Skinned}";
+            return true;
+        }
+        return false;
+    }
+
+    public string LastConeMover { get; private set; }
+
     private void InvalidateStaticShadows([System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
+        StaticSceneVersion++;
         staticShadowDirtyMask = 0xFu;
         if (shadowStats)
             invalidationLines[line] = invalidationLines.GetValueOrDefault(line) + 1;
@@ -628,9 +778,24 @@ internal sealed unsafe partial class ModelPass : IDisposable
     // Only the cascades whose light-space footprint overlaps the actor (absolute bounding sphere) are re-rendered.
     private void InvalidateStaticShadows(Vector4 bounds, [System.Runtime.CompilerServices.CallerLineNumber] int line = 0)
     {
+        StaticSceneVersion++;
         if (!shadowsEnabled)
             return;
-        var center = new Vector3(bounds.X, bounds.Y, bounds.Z) - (Vector3)shadowCameraNow;
+        staticShadowDirtyMask |= CascadeOverlapMask(bounds);
+        if (shadowStats)
+            invalidationLines[line] = invalidationLines.GetValueOrDefault(line) + 1;
+    }
+
+    private readonly List<int> demotePending = new();
+
+    // Cascades whose light-space footprint overlaps an actor's bounding sphere (record space: relative to renderOrigin).
+    // Fixed 2026-12-17: the centre used to subtract the absolute camera position from the origin-relative bounds, so
+    // away from the world origin (every planet scene) no cascade ever matched - built, ground or stopped blocks did
+    // not re-bake the cached static shadow layers (stale/missing sun shadows until the camera moved far).
+    private uint CascadeOverlapMask(Vector4 bounds)
+    {
+        var mask = 0u;
+        var center = new Vector3(bounds.X, bounds.Y, bounds.Z) - (Vector3)(shadowCameraNow - renderOrigin);
         for (var cascade = 0; cascade < ShadowMap.Count; cascade++)
         {
             var m = shadowViewProjections[cascade];
@@ -639,15 +804,32 @@ internal sealed unsafe partial class ModelPass : IDisposable
             var rx = bounds.W * new Vector3(m.M11, m.M21, m.M31).Length();
             var ry = bounds.W * new Vector3(m.M12, m.M22, m.M32).Length();
             if (MathF.Abs(x) <= 1f + rx && MathF.Abs(y) <= 1f + ry)
-                staticShadowDirtyMask |= 1u << cascade;
+                mask |= 1u << cascade;
         }
-        if (shadowStats)
-            invalidationLines[line] = invalidationLines.GetValueOrDefault(line) + 1;
+        return mask;
     }
 
     // Actors that have been still for DynamicHoldFrames go back into the static layers (re-baked once).
     private void DemoteStillActors()
     {
+        // Pending demotions: the cascades re-baked this frame (staticCascadeMask) include the actor (Scene/Culling.slang
+        // draws a DemotePending actor into their static lists); once all of its cascades are re-baked it is static.
+        for (var i = demotePending.Count - 1; i >= 0; i--)
+        {
+            var pendingIndex = demotePending[i];
+            var pending = cachedActors[pendingIndex];
+            if (pending == null || pending.Dead || pending.Dynamic || pending.DemotePendingMask == 0)
+            {
+                demotePending.RemoveAt(i);
+                continue;
+            }
+            pending.DemotePendingMask &= ~staticCascadeMask;
+            if (pending.DemotePendingMask != 0)
+                continue;
+            actorStates[pendingIndex].Flags &= ~GpuSceneActor.DemotePending;
+            demotePending.RemoveAt(i);
+        }
+
         for (var i = dynamicCached.Count - 1; i >= 0; i--)
         {
             var index = dynamicCached[i];
@@ -676,8 +858,17 @@ internal sealed unsafe partial class ModelPass : IDisposable
             dynamicCached.RemoveAt(i);
             if (cached.Dead)
                 continue;
-            actorStates[index].Flags &= ~GpuSceneActor.Dynamic;
-            InvalidateStaticShadows(actorStates.Peek(index).Bounds);
+            var bounds = actorStates.Peek(index).Bounds;
+            InvalidateStaticShadows(bounds);
+            // Cascades not re-baked this frame keep drawing it as a dynamic caster until they are (no shadow gap).
+            cached.DemotePendingMask = shadowsEnabled ? CascadeOverlapMask(bounds) & ~staticCascadeMask : 0u;
+            ref var demoted = ref actorStates[index];
+            demoted.Flags &= ~GpuSceneActor.Dynamic;
+            if (cached.DemotePendingMask != 0)
+            {
+                demoted.Flags |= GpuSceneActor.DemotePending;
+                demotePending.Add(index);
+            }
         }
     }
     public bool ShadowsReady
@@ -807,6 +998,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
         cachedActors.Clear();
         skinnedCached.Clear();
         dynamicCached.Clear();
+        demotePending.Clear();
         InvalidateStaticShadows();
         instancedCached.Clear();
         cachedParts.Clear();
@@ -883,6 +1075,9 @@ internal sealed unsafe partial class ModelPass : IDisposable
             IndexStart = hasBuffers ? (uint)(lod.IndexPoolFirst + part.IndexStart) : 0u,
             // Hidden/empty parts keep their slot but draw nothing.
             IndexCount = visible && hasBuffers ? (uint)part.IndexCount : 0u,
+            // Mesh-shader path (VULKAN_MESHLETS=1): first meshlet descriptor (uint offset in the meshlet pool), count.
+            MeshletStart = hasBuffers ? part.MeshletStart : 0u,
+            MeshletCount = visible && hasBuffers ? part.MeshletCount : 0u,
         };
     }
 
@@ -1102,7 +1297,14 @@ internal sealed unsafe partial class ModelPass : IDisposable
                 // Ray-traced reflection hits read the actor's emissive state from the BLAS table: refresh the entry
                 // here (event-driven) instead of re-reading every actor's overrides every frame.
                 if (index < blasTable.Length && blasTable[index].Blas != 0)
+                {
                     blasTable[index].Emissive = ActorEmissive(cachedActors[index].Actor);
+                    blasTableVersion++;
+                    // Texture overrides may have changed (screens, skins): re-resolve its RT material variant at the
+                    // next periodic refresh (actors with final overrides leave that list).
+                    if (cachedActors[index].Actor.TextureChanges is { Count: > 0 } && !rtVariantActors.Contains(index))
+                        rtVariantActors.Add(index);
+                }
             }
         }
 
@@ -1119,12 +1321,13 @@ internal sealed unsafe partial class ModelPass : IDisposable
 
         foreach (var index in indices)
         {
+            if (HasBlockCubeJob(index))
+                cubeJobsDirty = true;
             actorStates[index].Flags &= ~GpuSceneActor.Visible;
             cachedActors[index].Dead = true;
             transparentActors.Remove(cachedActors[index]);
             transparentGpuDirty = true;
         }
-        cubeJobsDirty = true;
 
         cachedByActor.Remove(actor.Id);
     }
@@ -1151,12 +1354,13 @@ internal sealed unsafe partial class ModelPass : IDisposable
                     // A dynamic record is not in the static shadow layers: nothing to re-bake when it goes away.
                     if (!cachedActors[index].Dynamic)
                         InvalidateStaticShadows(actorStates.Peek(index).Bounds);
+                    if (HasBlockCubeJob(index))
+                        cubeJobsDirty = true;
                     actorStates[index].Flags &= ~GpuSceneActor.Visible;
                     cachedActors[index].Dead = true;
                     transparentActors.Remove(cachedActors[index]);
                     transparentGpuDirty = true;
                 }
-                cubeJobsDirty = true;
                 cachedByActor.Remove(id);
             }
 
@@ -1678,6 +1882,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
             flags |= GpuSceneActor.Skinned;
         if (cached.Dynamic)
             flags |= GpuSceneActor.Dynamic;
+        else if (cached.DemotePendingMask != 0)
+            flags |= GpuSceneActor.DemotePending;
         if (cached.Environment)
             flags |= GpuSceneActor.Environment;
 
@@ -1823,6 +2029,50 @@ internal sealed unsafe partial class ModelPass : IDisposable
         }
     }
 
+    // VULKAN_TRI_REPORT=1: every 5 s, the models with the most forward triangles among the actors seen last frame
+    // (GPU-selected LOD x instances; grid-cell block lists excluded, they are culled per block). Finds which models
+    // dominate the opaque pass's triangle count.
+    private static readonly bool TriangleReport = Environment.GetEnvironmentVariable("VULKAN_TRI_REPORT") == "1";
+    private long triangleReportTime;
+
+    private void LogTriangleReport(int frameSlot)
+    {
+        if (Environment.TickCount64 - triangleReportTime < 5000 || lodStateBuffers[frameSlot] == null)
+            return;
+        triangleReportTime = Environment.TickCount64;
+        var count = Math.Min(cachedActors.Count, (int)(lodStateBuffers[frameSlot].Size / sizeof(uint)));
+        var states = new ReadOnlySpan<uint>(lodStateBuffers[frameSlot].Mapped, count);
+        var byModel = new Dictionary<string, (long Triangles, int Actors, long Lod0)>();
+        var lodTriangles = new long[8];
+        long total = 0;
+        for (var i = 0; i < count && i < actorLastSeen.Length; i++)
+        {
+            var cached = cachedActors[i];
+            if (cached.Dead || cached.Model == null || frameIndex - actorLastSeen[i] > 1)
+                continue;
+            ref readonly var state = ref actorStates.Peek(i);
+            if (state.CubeJob != 0)
+                continue;
+            var lod = (int)Math.Min(states[i], (uint)Math.Max(cached.Model.LodCount - 1, 0));
+            var gpuLod = cached.Model.Lods[lod];
+            if (gpuLod?.Parts == null)
+                continue;
+            long triangles = 0;
+            foreach (var part in gpuLod.Parts)
+                triangles += part.IndexCount / 3;
+            triangles *= Math.Max(state.InstanceCount, 1u);
+            total += triangles;
+            lodTriangles[Math.Min(lod, 7)] += triangles;
+            var name = Path.GetFileNameWithoutExtension(cached.Model.Name ?? "?");
+            byModel.TryGetValue(name, out var entry);
+            byModel[name] = (entry.Triangles + triangles, entry.Actors + 1, entry.Lod0 + (lod == 0 ? triangles : 0));
+        }
+        var top = byModel.OrderByDescending(e => e.Value.Triangles).Take(12)
+            .Select(e => $"{e.Key} {e.Value.Triangles / 1000:N0}k ({e.Value.Actors} actors, LOD0 {e.Value.Lod0 / 1000:N0}k)");
+        RenderLog.Info($"Triangle report (seen actors, no grid cells): {total / 1000:N0}k; by LOD " +
+                       string.Join(" ", lodTriangles.Select((t, l) => $"{l}:{t / 1000:N0}k")) + "; top: " + string.Join(", ", top));
+    }
+
     private void RecordVisibilityReadback(VkCommandBuffer commands)
     {
         if (lastActorCount == 0 || visibilityBuffer == null || noUpdateThrottle)
@@ -1878,6 +2128,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
             {
                 // Its old position is baked into the static shadow layers: rebuild them without it.
                 cached.Dynamic = true;
+                cached.DemotePendingMask = 0;
                 cached.DynamicSince = frameIndex;
                 cached.MoveEpisodes++;
                 dynamicCached.Add(index);
@@ -2099,6 +2350,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
         GenericInstancesCulled = 0;
         instanceJobs.Clear();
         instanceJobMaxCount = 0;
+        genericCasters.Clear();
+        genericCastersUnknown = noGenericCull && instancedCached.Count > 0;
         // VULKAN_NO_GENERIC_CULL=1: draw the game's instance ranges unmodified (A/B for the compaction).
         if (instancedCached.Count == 0 || noGenericCull)
             return;
@@ -2115,6 +2368,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
             if (cached.Dead || (actorStates.Peek(i).Flags & GpuSceneActor.GenericInstances) == 0)
                 continue;
             ref var state = ref actorStates[i];
+            genericCasters.Add(i);
             var instances = instanceBuffers.Get(actor.InstanceBufferId);
             if (instances?.Buffer == null)
                 continue;
@@ -2224,7 +2478,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
         {
             srcStageMask = VkPipelineStageFlags2.ComputeShader,
             srcAccessMask = VkAccessFlags2.ShaderWrite,
-            dstStageMask = VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.VertexShader,
+            dstStageMask = VkPipelineStageFlags2.ComputeShader | context.Device.GeometryStages,
             dstAccessMask = VkAccessFlags2.ShaderRead,
         };
         var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
@@ -2260,6 +2514,16 @@ internal sealed unsafe partial class ModelPass : IDisposable
     }
 
     private BlasEntry[] blasTable = [];
+    // VULKAN_CPU_PROFILE=1: PrepareTlasInputs split (table rebuilds and their cause, periodic scans).
+    private static readonly bool tlasInputStats = Environment.GetEnvironmentVariable("VULKAN_CPU_PROFILE") == "1";
+    private long tlasTicksTable, tlasTicksNear, tlasTicksMerged, tlasStatLog;
+    private int tlasStatFrames, tlasRebuilds, tlasRebuildsCache, tlasRebuildsRt;
+    // Persistent per-slot GPU copies of blasTable, rewritten only when blasTableVersion changed (2026-12-17: the whole
+    // table, ~22k x 32 B, was copied into transient memory every frame).
+    private readonly GpuBuffer[] blasTableBuffers = new GpuBuffer[FrameLoop.FramesInFlight];
+    private readonly long[] blasTableSlotVersion = [.. System.Linq.Enumerable.Repeat(-1L, FrameLoop.FramesInFlight)];
+    private readonly int[] blasTableSlotCount = new int[FrameLoop.FramesInFlight];
+    private long blasTableVersion;
     private long blasTableCacheVersion = -1;
     private long blasTableRtVersion = -1;
     private AccelerationStructures rtManager;
@@ -2267,6 +2531,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
     private long lastMergedScanFrame = -1000;
     private long lastMergedPruneFrame = -10000;
     private bool mergedDistanceLogged;
+    private bool rtMemoryLogged;
+    private long lastBlasScanFrame = -1000;
 
     public bool PrepareTlasInputs(AccelerationStructures rt, int frameSlot, out ulong actors, out uint actorCount,
         out ulong table, out uint capacity)
@@ -2291,8 +2557,15 @@ internal sealed unsafe partial class ModelPass : IDisposable
             rt.PruneMerged(frameIndex, 1200);
         }
         var count = (int)lastActorCount;
+        var tlasT0 = Stopwatch.GetTimestamp();
         if (blasTable.Length < count || blasTableCacheVersion != cacheVersion || blasTableRtVersion != rt.Version)
         {
+            if (tlasInputStats)
+            {
+                tlasRebuilds++;
+                if (blasTableCacheVersion != cacheVersion) tlasRebuildsCache++;
+                if (blasTableRtVersion != rt.Version) tlasRebuildsRt++;
+            }
             if (blasTable.Length < count)
                 blasTable = new BlasEntry[Math.Max(count, blasTable.Length * 2)];
             rtVariantActors.Clear();
@@ -2331,21 +2604,45 @@ internal sealed unsafe partial class ModelPass : IDisposable
             }
             blasTableCacheVersion = cacheVersion;
             blasTableRtVersion = rt.Version;
+            blasTableVersion++;
             rtVariantRefreshFrame = frameIndex;
         }
         else if (rtVariantActors.Count > 0 && frameIndex - rtVariantRefreshFrame >= 20)
         {
-            // Screens that were not ready (generated target created later, resized) pick up their slot.
+            // Screens that were not ready (generated target created later, resized) and override textures still
+            // loading pick up their slot. Actors whose overrides are all loaded and not generated screens leave the
+            // list (2026-12-17: every skinned/textured actor was re-resolved every 20 frames, ~10 ms CPU spikes).
             rtVariantRefreshFrame = frameIndex;
-            foreach (var index in rtVariantActors)
+            var write = 0;
+            for (var read = 0; read < rtVariantActors.Count; read++)
             {
+                var index = rtVariantActors[read];
                 if (index >= count || index >= cachedActors.Count)
                     continue;
                 var model = cachedActors[index].Model;
                 if (model?.Lods is { Length: > 0 } lods && lods[0] != null && rt.TryGet(lods[0], out var blas))
-                    blasTable[index].GeometryBase = RtGeometryFor(rt, cachedActors[index].Actor, blas);
+                {
+                    var geometryBase = RtGeometryFor(rt, cachedActors[index].Actor, blas);
+                    if (blasTable[index].GeometryBase != geometryBase)
+                    {
+                        blasTable[index].GeometryBase = geometryBase;
+                        blasTableVersion++;
+                    }
+                    if (rtResolveNeedsRefresh)
+                        rtVariantActors[write++] = index;
+                }
             }
+            rtVariantActors.RemoveRange(write, rtVariantActors.Count - write);
         }
+        // On-demand BLAS builds: only models used by actors near the RT range need acceleration structures. This
+        // avoids building (and keeping in VRAM) every preloaded world model; a new near actor is picked up here.
+        var tlasT1 = Stopwatch.GetTimestamp();
+        if (frameIndex - lastBlasScanFrame >= 15)
+        {
+            lastBlasScanFrame = frameIndex;
+            EnqueueNearModels(rt, count);
+        }
+        var tlasT2 = Stopwatch.GetTimestamp();
         // Merged-BLAS opportunities are checked independently of the cached table: an actor may enter the build range
         // or become stable while neither the cache version nor the BLAS set changes.
         if (frameIndex - lastMergedScanFrame >= 15)
@@ -2353,17 +2650,88 @@ internal sealed unsafe partial class ModelPass : IDisposable
             lastMergedScanFrame = frameIndex;
             EnqueueMergedCandidates(rt, count);
         }
+        if (tlasInputStats)
+        {
+            var tlasT3 = Stopwatch.GetTimestamp();
+            tlasTicksTable += tlasT1 - tlasT0;
+            tlasTicksNear += tlasT2 - tlasT1;
+            tlasTicksMerged += tlasT3 - tlasT2;
+            tlasStatFrames++;
+            if (Environment.TickCount64 - tlasStatLog > 5000)
+            {
+                tlasStatLog = Environment.TickCount64;
+                double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency / Math.Max(tlasStatFrames, 1);
+                RenderLog.Info($"TLAS inputs CPU over {tlasStatFrames} frames (avg ms): table {Ms(tlasTicksTable):F3} " +
+                               $"({tlasRebuilds} rebuilds: cache version {tlasRebuildsCache}, RT version {tlasRebuildsRt}), " +
+                               $"near-model scan {Ms(tlasTicksNear):F3}, merged scan {Ms(tlasTicksMerged):F3}");
+                tlasTicksTable = tlasTicksNear = tlasTicksMerged = 0;
+                tlasStatFrames = tlasRebuilds = tlasRebuildsCache = tlasRebuildsRt = 0;
+            }
+        }
         // TLAS capacity from last frames' real demand (the instance shader counts every instance it wants to write),
         // not from a scan of every actor record (~13 MB of GpuSceneActor per frame). Too small for a frame or two after
         // a surge (a big grid appears): the surplus is dropped and counted, then the capacity follows.
+        if (debugMerged && !rtMemoryLogged && lastCullCamera != null)
+        {
+            rtMemoryLogged = true;
+            var used = new HashSet<GpuModel>();
+            var camera = lastCullCamera.Position - renderOrigin;
+            int withBlas = 0, withinRange = 0;
+            for (var i = 0; i < count && i < cachedActors.Count; i++)
+            {
+                var model = cachedActors[i].Model;
+                if (model == null)
+                    continue;
+                used.Add(model);
+                var lod = model.Lods is { Length: > 0 } ? model.Lods[0] : null;
+                if (lod != null && rt.TryGet(lod, out _))
+                    withBlas++;
+                var bounds = actorStates.Peek(i).Bounds;
+                if (Vector3D.Distance(new Vector3D(bounds.X, bounds.Y, bounds.Z), camera) - bounds.W <=
+                    AccelerationStructures.InstanceRange)
+                    withinRange++;
+            }
+            RenderLog.Info($"RT memory audit: {used.Count} used models, {rt.Count} BLAS, {rt.Bytes >> 20} MB; " +
+                           $"{withBlas}/{count} actors have a BLAS; {withinRange} actors within {AccelerationStructures.InstanceRange:F0} m");
+        }
         var instanceCapacityHint = rt.SuggestedCapacity;
-        var allocation = context.Transient.Allocate<BlasEntry>(count);
-        blasTable.AsSpan(0, count).CopyTo(allocation.AsSpan<BlasEntry>(count));
+        if (EnsureSlotBuffer(blasTableBuffers, frameSlot, (ulong)(count * sizeof(BlasEntry))) ||
+            blasTableSlotVersion[frameSlot] != blasTableVersion || blasTableSlotCount[frameSlot] != count)
+        {
+            blasTable.AsSpan(0, count).CopyTo(new Span<BlasEntry>(blasTableBuffers[frameSlot].Mapped, count));
+            blasTableSlotVersion[frameSlot] = blasTableVersion;
+            blasTableSlotCount[frameSlot] = count;
+        }
         actors = lastActorArray;
         actorCount = (uint)count;
-        table = allocation.Address;
+        table = blasTableBuffers[frameSlot].DeviceAddress;
         capacity = instanceCapacityHint;
         return true;
+    }
+
+    private void EnqueueNearModels(AccelerationStructures rt, int count)
+    {
+        if (lastCullCamera == null)
+            return;
+        var camera = lastCullCamera.Position - renderOrigin;
+        for (var i = 0; i < count && i < cachedActors.Count; i++)
+        {
+            var cached = cachedActors[i];
+            if (cached.Dead)
+                continue;
+            var model = cached.Model;
+            var lod = model?.Lods is { Length: > 0 } ? model.Lods[0] : null;
+            if (lod == null || lod.Disposed || lod.Vertices == null || lod.Indices == null)
+                continue;
+            var bounds = actorStates.Peek(i).Bounds;
+            if (Vector3D.Distance(new Vector3D(bounds.X, bounds.Y, bounds.Z), camera) - bounds.W >
+                AccelerationStructures.BlasPrefetchRange)
+                continue;
+            if (rt.TryGet(lod, out _))
+                rt.Touch(lod);
+            else
+                rt.Enqueue(model);
+        }
     }
 
     private bool IsMergedEligible(CachedActor cached, GpuLod lod, out InstanceBuffer instances)
@@ -2448,18 +2816,28 @@ internal sealed unsafe partial class ModelPass : IDisposable
             return blas.GeometryBase;
         object key = actor.TextureChangesShared ? actor.TextureChanges : actor;
         rtVariants.TryGetValue((key, blas.GeometryBase), out var variant);
+        rtResolveNeedsRefresh = false;
         variant = rt.ResolveVariant(blas, variant, part => ResolveMergedPart(actor, part));
         rtVariants[(key, blas.GeometryBase)] = variant;
-        if (index >= 0 && variant != blas.GeometryBase)
+        if (index >= 0 && rtResolveNeedsRefresh)
             rtVariantActors.Add(index);
         return variant;
     }
 
     // Per-actor texture swaps (ChangeMaterialTexture: LCD/cockpit screens, skins) for an RT geometry record.
     // 0 = keep the model's slot; Screen marks a generated screen target (its alpha is not metalness).
+    // Set by ResolveMergedPart during RtGeometryFor: an override texture is still loading or is a generated screen
+    // (its slot can change), so the actor stays in rtVariantActors for the periodic refresh.
+    private bool rtResolveNeedsRefresh;
+
     private (uint ColorMetal, uint Extensions, bool Screen) ResolveMergedPart(SceneActor actor, ModelPart part)
     {
         ResolveTextures(actor, part, out var colorMetal, out _, out var extensions, out _);
+        if ((colorMetal != null && !ReferenceEquals(colorMetal, part.ColorMetal) &&
+             (colorMetal.Status != TextureCache.State.Ready || colorMetal.IsGenerated)) ||
+            (extensions != null && !ReferenceEquals(extensions, part.Extensions) &&
+             (extensions.Status != TextureCache.State.Ready || extensions.IsGenerated)))
+            rtResolveNeedsRefresh = true;
         var cm = colorMetal != null && !ReferenceEquals(colorMetal, part.ColorMetal) &&
                  colorMetal.Status == TextureCache.State.Ready
             ? colorMetal.Slot
@@ -2605,7 +2983,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
         RecordCubeCullPhase2(commands);
         RecordTreeOcclusion(commands);
         gpuDraws.DispatchOcclusion(commands, lastCullCamera.CullingViewProjection, lastCullCamera.Position - renderOrigin,
-            lastCullCamera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f), lastActorArray, lastActorCount,
+            lastCullCamera.LodCoefficient / Math.Max(Config.EffectiveModelDetail, 0.01f), lastActorArray, lastActorCount,
             partBuffers[lastFrameSlot].DeviceAddress, rangeBuffers[lastFrameSlot].DeviceAddress,
             lodStateBuffers[lastFrameSlot].DeviceAddress, lastLodding, context.Bindless.WrittenTextureSlotCount,
             visibilityBuffer.DeviceAddress, hizBuffer.DeviceAddress, hizMips, hizMipCount, CubeIndicesAddress,
@@ -2697,6 +3075,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
         mark?.Invoke("prep-cache");
         frameIndex++;
         ReadVisibilityFeedback(frameSlot);
+        if (TriangleReport)
+            LogTriangleReport(frameSlot);
         if (shadowsEnabled)
         {
             ShadowMap.Configure(ClientPlugin.Config.Current.ShadowDistance);
@@ -2910,7 +3290,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
             cubeCullThisFrame = false;
 
         gpuDraws.Dispatch(commands, camera.CullingViewProjection, camera.Position - renderOrigin,
-            camera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f),
+            camera.LodCoefficient / Math.Max(Config.EffectiveModelDetail, 0.01f),
             actorArray, (uint)actorCount, partBuffers[frameSlot].DeviceAddress,
             rangeBuffers[frameSlot].DeviceAddress, lodStateBuffers[frameSlot].DeviceAddress, lodding,
             context.Bindless.WrittenTextureSlotCount, shadowsEnabled ? shadowViewProjections : null,
@@ -3049,7 +3429,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
             return;
 
         gpuDraws.DispatchProbe(commands, camera.CullingViewProjection, camera.Position - renderOrigin,
-            camera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f),
+            camera.LodCoefficient / Math.Max(Config.EffectiveModelDetail, 0.01f),
             actors, actorCount, partBuffers[frameSlot].DeviceAddress,
             rangeBuffers[frameSlot].DeviceAddress, lodStateBuffers[frameSlot].DeviceAddress, lodding,
             skinnedOffset, context.Bindless.WrittenTextureSlotCount,
@@ -3112,7 +3492,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
         if (actorCount == 0)
             return false;
         gpuDraws.DispatchProbe(commands, camera.CullingViewProjection, camera.Position - renderOrigin,
-            camera.LodCoefficient / Math.Max(Config.Current.ModelDetail, 0.01f),
+            camera.LodCoefficient / Math.Max(Config.EffectiveModelDetail, 0.01f),
             actors, actorCount, partBuffers[frameSlot].DeviceAddress,
             rangeBuffers[frameSlot].DeviceAddress, lodStateBuffers[frameSlot].DeviceAddress, lodding,
             Vector3.Zero, context.Bindless.WrittenTextureSlotCount, lodMode: lodMode, skipEnvironment: !probeEnvironment);
@@ -3161,6 +3541,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
             return;
 
         var caching = shadowCachingThisFrame && staticShadowMaps != null;
+        if (caching)
+            CollectShadowTiles();
         for (var cascade = 0; cascade < shadowMaps.Length; cascade++)
         {
             var map = shadowMaps[cascade];
@@ -3175,14 +3557,27 @@ internal sealed unsafe partial class ModelPass : IDisposable
                     extraCasters?.Invoke(commands, cascade, shadowViewProjections[cascade]);
                     context.Device.Api.vkCmdEndRendering(commands);
                 }
-                // Every frame: static layer -> sampled map, then the dynamic casters (kinds 2/3) on top.
-                CopyShadowLayer(commands, staticMap, map);
+                // Static layer -> sampled map, then the dynamic casters (kinds 2/3) on top. The map keeps its content
+                // between re-bakes (same light-space projection), so only the tiles a dynamic caster covers in this
+                // frame or covered in the last one are restored; none = the map is already right. (Full copies cost
+                // 0.50 ms every frame, 4 x 4096^2; two-layer cascades, tried 2026-12-17, cost 0.62 ms in shading.)
+                var full = shadowFullCopy || staticShadowRender[cascade] || !shadowMapCurrent[cascade];
+                var tiles = full ? ShadowTileCount * ShadowTileCount : MergeShadowTiles(cascade);
+                shadowTileStats[cascade] += tiles;
+                shadowMapCurrent[cascade] = true;
+                if (tiles == 0)
+                {
+                    mark?.Invoke($"shadow{cascade}");
+                    continue;
+                }
+                CopyShadowLayer(commands, staticMap, map, full);
                 BeginShadowLayer(commands, map, clear: false);
                 DrawShadowCasters(commands, cascade, 2, 3);
                 context.Device.Api.vkCmdEndRendering(commands);
             }
             else
             {
+                shadowMapCurrent[cascade] = false;
                 BeginShadowLayer(commands, map, clear: true);
                 DrawShadowCasters(commands, cascade, 0, 1);
                 extraCasters?.Invoke(commands, cascade, shadowViewProjections[cascade]);
@@ -3195,6 +3590,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
             mark?.Invoke($"shadow{cascade}");
         }
 
+        if (caching)
+            Array.Copy(shadowTilesNow, shadowTilesLast, shadowTilesNow.Length);
         ShadowPassRecorded = true;
         if (shadowStats)
         {
@@ -3203,8 +3600,11 @@ internal sealed unsafe partial class ModelPass : IDisposable
             if (Environment.TickCount64 - shadowStatTime > 5000)
             {
                 RenderLog.Info($"Shadow cache: {shadowStatRenders} static cascade renders in {shadowStatFrames} frames " +
-                               $"(caching {(caching ? "on" : "off")}, {dynamicCached.Count} dynamic records; invalidations by line: " +
-                               string.Join(", ", invalidationLines.Select(p => $"{p.Key}:{p.Value}")) + ")");
+                               $"(caching {(caching ? "on" : "off")}, {dynamicCached.Count} dynamic records, {demotePending.Count} demote-pending; invalidations by line: " +
+                               string.Join(", ", invalidationLines.Select(p => $"{p.Key}:{p.Value}")) + "); restored tiles per frame " +
+                               string.Join("/", shadowTileStats.Select(t => (t / Math.Max(shadowStatFrames, 1)).ToString())) +
+                               $" of {ShadowTileCount * ShadowTileCount}; casters: {shadowTileCasters}");
+                Array.Clear(shadowTileStats);
                 invalidationLines.Clear();
                 shadowStatTime = Environment.TickCount64;
                 shadowStatFrames = shadowStatRenders = 0;
@@ -3213,6 +3613,103 @@ internal sealed unsafe partial class ModelPass : IDisposable
     }
 
     private static readonly bool shadowStats = Environment.GetEnvironmentVariable("VULKAN_SHADOW_STATS") == "1";
+
+    // ---- Dirty-tile restore of the sampled cascades (2026-12-17) ----
+    // One bit per 128x128-texel tile (a uint per tile row) a dynamic caster can touch, this frame and in the frame the
+    // map was last drawn. VULKAN_SHADOW_FULL_COPY=1 copies the whole static layer every frame (the old way) for A/B.
+    private const int ShadowTileSize = 128;
+    private const int ShadowTileCount = (int)ShadowMap.Size / ShadowTileSize; // 32
+    private static readonly bool shadowFullCopy = Environment.GetEnvironmentVariable("VULKAN_SHADOW_FULL_COPY") == "1";
+    private readonly uint[] shadowTilesNow = new uint[ShadowMap.Count * ShadowTileCount];
+    private readonly uint[] shadowTilesLast = new uint[ShadowMap.Count * ShadowTileCount];
+    private readonly uint[] shadowTilesRestore = new uint[ShadowTileCount];
+    private readonly bool[] shadowMapCurrent = new bool[ShadowMap.Count]; // sampled map = static layer + last casters
+    private readonly long[] shadowTileStats = new long[ShadowMap.Count];
+    private string shadowTileCasters = "";
+    private readonly List<int> genericCasters = new(); // instanced vegetation records (CullGenericInstances)
+    private bool genericCastersUnknown;
+
+    // Must cover every record Scene/Culling.slang lists as a dynamic caster (kinds 2/3): moving, skinned, generic
+    // instances, pending demotions - with the same bounding spheres and cascade matrices as its overlap test.
+    private void CollectShadowTiles()
+    {
+        Array.Clear(shadowTilesNow);
+        if (shadowFullCopy)
+            return;
+        if (genericCastersUnknown)
+        {
+            Array.Fill(shadowTilesNow, uint.MaxValue);
+            return;
+        }
+        var largest = 0f;
+        var largestIndex = -1;
+        var count = 0;
+        void Add(List<int> list, float scale, float margin)
+        {
+            foreach (var index in CollectionsMarshal.AsSpan(list))
+            {
+                ref readonly var state = ref actorStates.Peek(index);
+                if (cachedActors[index].Dead || (state.Flags & GpuSceneActor.Visible) == 0)
+                    continue;
+                var bounds = state.Bounds;
+                bounds.W = bounds.W * scale + margin;
+                AddShadowTiles(bounds);
+                count++;
+                if (bounds.W > largest)
+                    (largest, largestIndex) = (bounds.W, index);
+            }
+        }
+        Add(dynamicCached, 1f, 0f);
+        Add(demotePending, 1f, 0f);
+        Add(genericCasters, 1f, 0f);
+        Add(skinnedCached, 1.5f, 1f); // animated limbs can leave the bind-pose sphere
+        if (shadowStats)
+            shadowTileCasters = $"{count}, largest r={largest:F0} m " +
+                                (largestIndex >= 0 ? Path.GetFileNameWithoutExtension(cachedActors[largestIndex].Model?.Name ?? "?") : "-");
+    }
+
+    private void AddShadowTiles(Vector4 bounds)
+    {
+        var center = new Vector3(bounds.X, bounds.Y, bounds.Z) - (Vector3)(shadowCameraNow - renderOrigin);
+        for (var cascade = 0; cascade < ShadowMap.Count; cascade++)
+        {
+            ref readonly var m = ref shadowViewProjections[cascade];
+            var x = center.X * m.M11 + center.Y * m.M21 + center.Z * m.M31 + m.M41;
+            var y = center.X * m.M12 + center.Y * m.M22 + center.Z * m.M32 + m.M42;
+            var rx = bounds.W * new Vector3(m.M11, m.M21, m.M31).Length();
+            var ry = bounds.W * new Vector3(m.M12, m.M22, m.M32).Length();
+            if (!(MathF.Abs(x) <= 1.01f + rx && MathF.Abs(y) <= 1.01f + ry))
+            {
+                if (float.IsNaN(x + y + rx + ry)) // broken bounds: restore everything
+                    Array.Fill(shadowTilesNow, uint.MaxValue, cascade * ShadowTileCount, ShadowTileCount);
+                continue;
+            }
+            // NDC -> tiles, two texels of slack for rasterisation and rounding.
+            const float scale = ShadowTileCount * 0.5f;
+            const float slack = 2f / ShadowTileSize;
+            var x0 = (int)Math.Clamp((x - rx + 1f) * scale - slack, 0f, ShadowTileCount - 1);
+            var x1 = (int)Math.Clamp((x + rx + 1f) * scale + slack, 0f, ShadowTileCount - 1);
+            var y0 = (int)Math.Clamp((y - ry + 1f) * scale - slack, 0f, ShadowTileCount - 1);
+            var y1 = (int)Math.Clamp((y + ry + 1f) * scale + slack, 0f, ShadowTileCount - 1);
+            var bits = (uint.MaxValue >> (31 - (x1 - x0))) << x0;
+            for (var row = y0; row <= y1; row++)
+                shadowTilesNow[cascade * ShadowTileCount + row] |= bits;
+        }
+    }
+
+    // Tiles to restore in this cascade (now | last drawn) -> shadowTilesRestore; returns their number.
+    private int MergeShadowTiles(int cascade)
+    {
+        var tiles = 0;
+        for (var row = 0; row < ShadowTileCount; row++)
+        {
+            var index = cascade * ShadowTileCount + row;
+            var bits = shadowTilesNow[index] | shadowTilesLast[index];
+            shadowTilesRestore[row] = bits;
+            tiles += System.Numerics.BitOperations.PopCount(bits);
+        }
+        return tiles;
+    }
     private long shadowStatTime;
     private int shadowStatFrames;
     private int shadowStatRenders;
@@ -3270,22 +3767,53 @@ internal sealed unsafe partial class ModelPass : IDisposable
         api.vkCmdSetScissor(commands, 0, 1, &scissor);
     }
 
-    private unsafe void CopyShadowLayer(VkCommandBuffer commands, ShadowMap source, ShadowMap destination)
+    // full: the whole layer, otherwise the tiles in shadowTilesRestore (runs of a row, merged over equal rows).
+    private unsafe void CopyShadowLayer(VkCommandBuffer commands, ShadowMap source, ShadowMap destination, bool full)
     {
-        TransitionShadow(commands, source, VkImageLayout.TransferSrcOptimal,
-            VkPipelineStageFlags2.LateFragmentTests, VkAccessFlags2.DepthStencilAttachmentWrite,
-            VkPipelineStageFlags2.Transfer, VkAccessFlags2.TransferRead);
+        if (source.Layout != VkImageLayout.TransferSrcOptimal)
+            TransitionShadow(commands, source, VkImageLayout.TransferSrcOptimal,
+                VkPipelineStageFlags2.LateFragmentTests, VkAccessFlags2.DepthStencilAttachmentWrite,
+                VkPipelineStageFlags2.Transfer, VkAccessFlags2.TransferRead);
         TransitionShadow(commands, destination, VkImageLayout.TransferDstOptimal,
             VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead,
             VkPipelineStageFlags2.Transfer, VkAccessFlags2.TransferWrite);
-        var region = new VkImageCopy
+        var regions = stackalloc VkImageCopy[ShadowTileCount * ShadowTileCount / 2];
+        var count = 0u;
+        void Region(int x, int y, int width, int height)
         {
-            srcSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Depth, 0, 0, 1),
-            dstSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Depth, 0, 0, 1),
-            extent = new VkExtent3D(ShadowMap.Size, ShadowMap.Size, 1),
-        };
+            var offset = new VkOffset3D(x * ShadowTileSize, y * ShadowTileSize, 0);
+            regions[count++] = new VkImageCopy
+            {
+                srcSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Depth, 0, 0, 1),
+                srcOffset = offset,
+                dstSubresource = new VkImageSubresourceLayers(VkImageAspectFlags.Depth, 0, 0, 1),
+                dstOffset = offset,
+                extent = new VkExtent3D((uint)(width * ShadowTileSize), (uint)(height * ShadowTileSize), 1),
+            };
+        }
+        if (full)
+            Region(0, 0, ShadowTileCount, ShadowTileCount);
+        else
+        {
+            for (var row = 0; row < ShadowTileCount;)
+            {
+                var bits = shadowTilesRestore[row];
+                var end = row + 1;
+                while (end < ShadowTileCount && shadowTilesRestore[end] == bits)
+                    end++;
+                while (bits != 0)
+                {
+                    var start = System.Numerics.BitOperations.TrailingZeroCount(bits);
+                    var length = System.Numerics.BitOperations.TrailingZeroCount(~(bits >> start)); // 32 when all set
+                    length = Math.Min(length, ShadowTileCount - start);
+                    Region(start, row, length, end - row);
+                    bits &= length + start >= 32 ? (1u << start) - 1u : ~(((1u << length) - 1u) << start);
+                }
+                row = end;
+            }
+        }
         context.Device.Api.vkCmdCopyImage(commands, source.Image.Handle, VkImageLayout.TransferSrcOptimal,
-            destination.Image.Handle, VkImageLayout.TransferDstOptimal, 1, &region);
+            destination.Image.Handle, VkImageLayout.TransferDstOptimal, count, regions);
     }
 
     // Model casters of one cascade: list kinds firstKind..lastKind (0/1 static culled/no-cull, 2/3 dynamic) when
@@ -3348,6 +3876,57 @@ internal sealed unsafe partial class ModelPass : IDisposable
     }
 
     // Records all opaque actors into the scene targets. Returns the number of draws recorded.
+    // Depth pre-pass of the GPU-driven opaque buckets (phase 1 of the occlusion culling). Recorded inside a depth-only
+    // rendering scope before the main pass; Record then shades only the visible surface of each pixel.
+    public void RecordDepthPrepass(VkCommandBuffer commands, SceneTargets targets, ulong frameConstants)
+    {
+        if (!gpuSubmitted || depthPrepassPipeline.IsNull)
+            return;
+        currentFrameConstants = frameConstants;
+        var api = context.Device.Api;
+        var viewport = new VkViewport(0, 0, targets.Extent.width, targets.Extent.height, 0, 1);
+        var scissor = new VkRect2D(0, 0, targets.Extent.width, targets.Extent.height);
+        api.vkCmdSetViewport(commands, 0, 1, &viewport);
+        api.vkCmdSetScissor(commands, 0, 1, &scissor);
+        for (var bucket = 0; bucket < 2; bucket++)
+        {
+            if (meshletsAllowed)
+            {
+                api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics,
+                    bucket == 0 ? meshPrepassPipeline : meshPrepassPipelineNoCull);
+                context.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
+                var meshPush = new ModelPushConstants
+                {
+                    Frame = frameConstants,
+                    Vertices = models.MeshletPool.Buffer.DeviceAddress, // Model.slang meshMain: the meshlet pool
+                    DrawData = gpuDraws.DrawDataAddress(bucket),
+                };
+                api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
+                    0, (uint)sizeof(ModelPushConstants), &meshPush);
+                api.vkCmdDrawMeshTasksIndirectCountEXT(commands, gpuDraws.BucketBuffer(bucket), gpuDraws.MeshCommandOffset,
+                    gpuDraws.BucketBuffer(bucket), 0, Math.Min(gpuDraws.MaxParts, (uint)MeshletDrawLimit),
+                    (uint)GpuSceneDraws.MeshCommandStride);
+                if (MeshletDrawLimit == int.MaxValue)
+                    continue;
+                // Limited: the vertex path below still draws everything, so the picture stays complete.
+            }
+            api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics,
+                bucket == 0 ? depthPrepassPipeline : depthPrepassPipelineNoCull);
+            context.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
+            var push = new ModelPushConstants
+            {
+                Frame = frameConstants,
+                DrawData = gpuDraws.DrawDataAddress(bucket),
+            };
+            api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,
+                0, (uint)sizeof(ModelPushConstants), &push);
+            api.vkCmdBindIndexBuffer(commands, models.IndexPool.Buffer.Handle, 0, VkIndexType.Uint32);
+            api.vkCmdDrawIndexedIndirectCount(commands, gpuDraws.BucketBuffer(bucket),
+                (ulong)GpuSceneDraws.CommandOffset, gpuDraws.BucketBuffer(bucket), 0,
+                gpuDraws.MaxParts, (uint)GpuSceneDraws.CommandStride);
+        }
+    }
+
     public int Record(VkCommandBuffer commands, SceneTargets targets, CameraState camera,
         MyNewLoddingSettings lodding, SceneActors actors, ulong frameConstants, out int culled,
         bool publishVisibility = true)
@@ -3375,7 +3954,9 @@ internal sealed unsafe partial class ModelPass : IDisposable
         {
             for (var bucket = 0; bucket < 2; bucket++)
             {
-                var bucketPipeline = bucket == 0 ? pipeline : pipelineNoCull;
+                var bucketPipeline = DepthPrepassActive
+                    ? (bucket == 0 ? afterPrepassPipeline : afterPrepassPipelineNoCull)
+                    : (bucket == 0 ? pipeline : pipelineNoCull);
                 api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Graphics, bucketPipeline);
                 context.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
 
@@ -3826,7 +4407,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
     {
         var normalizedScale = scale > 0f ? scale : 1f;
         var lodDistance = (distance / normalizedScale * camera.LodCoefficient /
-                           Math.Max(Config.Current.ModelDetail, 0.01f) + settings.ObjectDistanceAdd)
+                           Math.Max(Config.EffectiveModelDetail, 0.01f) + settings.ObjectDistanceAdd)
                           * settings.ObjectDistanceMult;
 
         GpuLod lod;
@@ -4077,6 +4658,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
             buffer?.Dispose();
         foreach (var buffer in lodStateBuffers)
             buffer?.Dispose();
+        foreach (var buffer in blasTableBuffers)
+            buffer?.Dispose();
 
         var api = context.Device.Api;
         gpuDraws.Dispose();
@@ -4094,6 +4677,13 @@ internal sealed unsafe partial class ModelPass : IDisposable
             context.Release(() => context.Device.Api.vkDestroyPipeline(shadowPipeline, null));
         if (shadowPipelineNoCull != VkPipeline.Null)
             context.Release(() => context.Device.Api.vkDestroyPipeline(shadowPipelineNoCull, null));
+        foreach (var prepassPipeline in new[] { depthPrepassPipeline, depthPrepassPipelineNoCull, meshPrepassPipeline,
+                     meshPrepassPipelineNoCull, afterPrepassPipeline,
+                     afterPrepassPipelineNoCull })
+        {
+            if (prepassPipeline != VkPipeline.Null)
+                context.Release(() => context.Device.Api.vkDestroyPipeline(prepassPipeline, null));
+        }
         visibilityBuffer?.Dispose();
         foreach (var readback in visibilityReadback)
             readback?.Dispose();

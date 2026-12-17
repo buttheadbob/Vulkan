@@ -97,7 +97,11 @@ TemporalOutput temporalMain(VertexOutput input)
         normal = -normal;
     result.guide = float4(normal, viewDepth);
 
-    float3 raw = textures[NonUniformResourceIndex(push.rawTexture)].Load(int3(texel, 0)).rgb;
+    float4 rawSample = textures[NonUniformResourceIndex(push.rawTexture)].Load(int3(texel, 0));
+    float3 raw = rawSample.rgb;
+    // Checkerboard tracing (Scene/RtGi.slang): alpha 0.5 = not traced this frame. The history carries the texel; a
+    // fresh texel (no history) takes the mean of its traced axial neighbours.
+    bool skipped = abs(rawSample.a - 0.5) < 0.25;
 
     // ---- reproject the history (4 bilinear taps, each checked for depth and normal consistency) ----
     float3 history = float3(0.0, 0.0, 0.0);
@@ -112,7 +116,7 @@ TemporalOutput temporalMain(VertexOutput input)
                                      dot(previous, frame->prevViewProj2), dot(previous, frame->prevViewProj3));
         if (previousClip.w > 1e-3)
         {
-            float2 previousUv = previousClip.xy / previousClip.w * 0.5 + 0.5;
+            float2 previousUv = previousFrameUv(*frame, previousClip);
             if (all(previousUv > 0.0) && all(previousUv < 1.0))
             {
                 uint width, height;
@@ -152,6 +156,32 @@ TemporalOutput temporalMain(VertexOutput input)
         m1History *= inv;
         m2History *= inv;
         lengthHistory *= inv;
+    }
+    if (skipped)
+    {
+        if (valid)
+        {
+            result.color = float4(history, max(max(m2History - m1History * m1History, 0.0), push.varianceFloor));
+            result.moments = float4(m1History, m2History, lengthHistory, 0.0);
+            return result;
+        }
+        uint rawWidth, rawHeight;
+        textures[NonUniformResourceIndex(push.rawTexture)].GetDimensions(rawWidth, rawHeight);
+        float3 neighbourSum = 0.0;
+        float neighbourCount = 0.0;
+        const int2 axial[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+        [unroll]
+        for (int n = 0; n < 4; n++)
+        {
+            int2 tap = clamp(texel + axial[n], int2(0, 0), int2(rawWidth - 1, rawHeight - 1));
+            float4 neighbour = textures[NonUniformResourceIndex(push.rawTexture)].Load(int3(tap, 0));
+            if (neighbour.a > 0.75)
+            {
+                neighbourSum += neighbour.rgb;
+                neighbourCount += 1.0;
+            }
+        }
+        raw = neighbourCount > 0.0 ? neighbourSum / neighbourCount : float3(0.0, 0.0, 0.0);
     }
 
     // ---- firefly clamp: a sample far outside what this pixel's history says is possible is pulled in ----

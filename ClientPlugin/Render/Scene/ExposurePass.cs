@@ -36,7 +36,11 @@ internal sealed unsafe class ExposurePass : IDisposable
         public uint PrioritizeCenter;
         public uint SceneTexture;
         public uint DepthTexture;
-        public uint Pad;
+        public uint OitAccum;  // weighted OIT targets (0 = none): stock measures the LBuffer after the transparency
+        public uint OitReveal; // resolve, so bright effects (fireworks, explosions) drive the eye adaptation
+        public uint Pad0;
+        public uint Pad1;
+        public uint Pad2;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -58,6 +62,7 @@ internal sealed unsafe class ExposurePass : IDisposable
     private long lastTimestamp;
 
     public uint Slot => slot;
+    public GpuImage Image => image;
 
     public ExposurePass(GpuContext context)
     {
@@ -75,7 +80,8 @@ internal sealed unsafe class ExposurePass : IDisposable
     }
 
     // After the scene pass: sceneTexture and depthTexture must be readable.
-    public void Record(VkCommandBuffer commands, uint sceneTexture, uint depthTexture, MyPostprocessSettings settings)
+    public void Record(VkCommandBuffer commands, uint sceneTexture, uint depthTexture, uint oitAccum, uint oitReveal,
+        MyPostprocessSettings settings)
     {
         var api = context.Device.Api;
         var data = settings.Data;
@@ -122,6 +128,8 @@ internal sealed unsafe class ExposurePass : IDisposable
             EyeAdaptation = settings.EnableEyeAdaptation ? 1u : 0u,
             PrioritizeCenter = settings.EyeAdaptationPrioritizeScreenCenter ? 1u : 0u,
             SceneTexture = sceneTexture,
+            OitAccum = oitAccum,
+            OitReveal = oitReveal,
             DepthTexture = depthTexture,
         };
 

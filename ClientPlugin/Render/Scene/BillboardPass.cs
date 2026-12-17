@@ -210,9 +210,9 @@ internal sealed unsafe class BillboardPass : IDisposable
     private static readonly VkPipelineColorBlendAttachmentState ProbeNoWrite = new() { colorWriteMask = 0 };
 
     public void Record(VkCommandBuffer commands, SceneTargets targets, CameraState camera, SceneActors actors,
-        ulong frameConstants, MySharedData sharedData, ThrusterEffects thrusterEffects)
+        ulong frameConstants, MySharedData sharedData)
     {
-        BuildInstances(camera, actors, sharedData, thrusterEffects, includeSharedBillboards: true);
+        BuildInstances(camera, actors, sharedData, includeSharedBillboards: true);
         DrawList(commands, targets.Extent, pipeline, instances, frameConstants, targets.DepthSlot, camera.Near,
             OcclusionVisibility);
     }
@@ -220,16 +220,16 @@ internal sealed unsafe class BillboardPass : IDisposable
     // Renders the same billboards into one face of the reflection probe. Camera-facing quads are
     // rebuilt for the probe camera, and only the HDR color target is written.
     public void RecordProbe(VkCommandBuffer commands, SceneTargets targets, CameraState camera,
-        SceneActors actors, ulong frameConstants, MySharedData sharedData, ThrusterEffects thrusterEffects)
+        SceneActors actors, ulong frameConstants, MySharedData sharedData)
     {
-        // The probe only needs the thruster/emissive billboards. Generic space dust and tiny
-        // particles turned into sparkle when reflected by the low-resolution cube.
-        BuildInstances(camera, actors, sharedData, thrusterEffects, includeSharedBillboards: false);
+        // The probe only needs the emissive billboards (thrusters have their own ThrusterPass). Generic space
+        // dust and tiny particles turned into sparkle when reflected by the low-resolution cube.
+        BuildInstances(camera, actors, sharedData, includeSharedBillboards: false);
         DrawList(commands, targets.Extent, probePipeline, instances, frameConstants, 0, 0f, 0);
     }
 
     private void BuildInstances(CameraState camera, SceneActors actors, MySharedData sharedData,
-        ThrusterEffects thrusterEffects, bool includeSharedBillboards)
+        bool includeSharedBillboards)
     {
         instances.Clear();
         additiveInstances.Clear();
@@ -255,7 +255,7 @@ internal sealed unsafe class BillboardPass : IDisposable
             }
         }
 
-        thrusterEffects?.Append(this, camera, actors);
+        // Thruster flames: ThrusterPass (procedural plume, Shaders/Scene/Thruster.slang), not billboards.
 
         // VULKAN_DEBUG_BILLBOARDS=1: bucket counts every 5 s (main view).
         if (DebugBillboards && includeSharedBillboards && Environment.TickCount64 - debugBillboardsLog > 5000)

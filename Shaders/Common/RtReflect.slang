@@ -131,8 +131,18 @@ float4 terrainMaterialColor(FrameConstants* frame, uint material, float3 texCoor
 // Terrain hit (custom index 0xFFFFFF): the instance data slot points at the cell's TerrainRecord; the colour is the hit
 // material's ColorMetal texture at the scale for the hit distance (Far3 colour when not loaded), lit by the sun and
 // ambient.
+// Sun visibility at a secondary (GI) hit: inside the camera-centred shadow cascades the cascade lookup (5 taps, 16
+// only in penumbrae) replaces a second traced ray; diffuse bounce light does not need ray-exact shadows. Beyond the
+// cascades (or with cascades off) the ray is traced.
+float hitSunVisibility(FrameConstants* frame, float3 position, float3 normal, float3 toSun, bool cheap)
+{
+    if (cheap && frame.shadowEnabled != 0 && length(position) < frame.shadowSplits.w * 0.95)
+        return cascadeShadowFactor(frame, position, normal, toSun);
+    return rayTracedSunVisibility(frame, position, normal, toSun);
+}
+
 float3 shadeTerrainHit(FrameConstants* frame, RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query, RayDesc ray,
-    float3 direction, bool shadowRays, bool lampLight)
+    float3 direction, bool shadowRays, bool lampLight, bool cheapSun = false)
 {
     uint4 bits = asuint(frame->rtInstanceColors[query.CommittedInstanceIndex() * 2u]);
     uint64_t recordAddress = uint64_t(bits.x) | (uint64_t(bits.y) << 32);
@@ -195,7 +205,7 @@ float3 shadeTerrainHit(FrameConstants* frame, RayQuery<RAY_FLAG_SKIP_PROCEDURAL_
     float nol = saturate(dot(hitNormal, toSun));
     float sunVisibility = nol > 0.0 ? planetSunOcclusion(frame, hitPosition, toSun) : 0.0;
     if (shadowRays && sunVisibility > 0.0)
-        sunVisibility *= rayTracedSunVisibility(frame, hitPosition, hitNormal, toSun);
+        sunVisibility *= hitSunVisibility(frame, hitPosition, hitNormal, toSun, cheapSun);
     float3 sunColor = frame->sunColor.rgb * renderSettings[0].tuning0.x * frame->sunDirection.w;
     float3 ambient = (frame->ambientColor.rgb * frame->ambientColor.w * ao + ambientFloor(frame, hitNormal)) *
                      renderSettings[0].tuning0.y;
@@ -219,15 +229,17 @@ float3 traceReflection(FrameConstants* frame, float3 origin, float3 direction, b
 // flat facet a few centimetres away (grazing view of a tank, pipe, rail, curved conveyor), which showed up as flat
 // triangles in the reflection. A hit that lies in the origin's tangent plane (within the facet sagitta) and close by is
 // that surface itself: the ray continues through it (max 2 times).
+// maxDistance: ray length (GI uses a short one: what lies farther is in the probe already); cheapSun: cascade lookup
+// instead of a shadow ray at the hit where the cascades cover it (GI).
 float3 traceRadiance(FrameConstants* frame, float3 origin, float3 direction, bool shadowRays, bool lampLight,
-    out bool hit, float3 originNormal = float3(0.0, 0.0, 0.0))
+    out bool hit, float3 originNormal = float3(0.0, 0.0, 0.0), float maxDistance = 2000.0, bool cheapSun = false)
 {
     hit = false;
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = direction;
     ray.TMin = 0.0;
-    ray.TMax = 2000.0;
+    ray.TMax = maxDistance;
     RaytracingAccelerationStructure scene = RaytracingAccelerationStructure(frame->tlas);
     RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
     bool checkSelf = dot(originNormal, originNormal) > 0.5;
@@ -249,7 +261,7 @@ float3 traceRadiance(FrameConstants* frame, float3 origin, float3 direction, boo
         if (length(hitPoint - origin) > 2.0 || abs(height) > 0.06 + 0.002 * length(origin))
             break; // a different surface
         ray.Origin = hitPoint + direction * 0.03;
-        ray.TMax = 2000.0;
+        ray.TMax = max(maxDistance - t, 0.0);
     }
     if (query.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
         return iblColor(*frame, direction, 0.0);
@@ -258,7 +270,7 @@ float3 traceRadiance(FrameConstants* frame, float3 origin, float3 direction, boo
     if (geometryBase == 0xFFFFFFu)
     {
         hit = true;
-        return shadeTerrainHit(frame, query, ray, direction, shadowRays, lampLight);
+        return shadeTerrainHit(frame, query, ray, direction, shadowRays, lampLight, cheapSun);
     }
     if (geometryBase == 0u || frame->rtGeometry == nullptr)
         return iblColor(*frame, direction, 0.0); // no material records: environment along the ray
@@ -320,7 +332,7 @@ float3 traceRadiance(FrameConstants* frame, float3 origin, float3 direction, boo
     float nol = saturate(dot(hitNormal, toSun));
     float sunVisibility = nol > 0.0 ? planetSunOcclusion(frame, hitPosition, toSun) : 0.0;
     if (shadowRays && sunVisibility > 0.0)
-        sunVisibility *= rayTracedSunVisibility(frame, hitPosition, hitNormal, toSun);
+        sunVisibility *= hitSunVisibility(frame, hitPosition, hitNormal, toSun, cheapSun);
     float3 sunColor = frame->sunColor.rgb * renderSettings[0].tuning0.x * frame->sunDirection.w;
     float3 radiance = albedo * (nol / 3.14159265) * sunColor * sunVisibility;
     // Lamps (all lights, unshadowed at the hit; positions off screen cannot use the clusters).

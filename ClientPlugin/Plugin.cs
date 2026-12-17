@@ -39,6 +39,14 @@ public class Plugin : IPlugin
     private bool testMoveDone;
     private bool testSavingOff;
     private DateTime testMoveStart;
+    private DateTime testPanLast;
+    private DateTime testPanStart;
+    private bool testPanLogged;
+    private Vector3D testPanEye;
+    private Vector3D testPanUp;
+    private Vector3D testPanForward;
+    private double testPanSweep;
+    private double testPanPeriod;
     private bool testBuildDone;
     private int testHighlightFrames;
     private int testDecalFrames;
@@ -483,7 +491,19 @@ public class Plugin : IPlugin
                                            VRage.ObjectBuilders.MyPersistentEntityFlags2.InScene;
                 var fireworkDistance = fireworkArgs.Length > 1 && double.TryParse(fireworkArgs[1], System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out var d) ? d : 12.0;
-                var origin = view.Translation + view.Forward * fireworkDistance;
+                // Optional third value: vertical launch offset along planet up in metres (e.g. -100 launches below the
+                // camera so the bursts happen around it - the "character up near the fireworks" wash-out case).
+                var fireworkLift = fireworkArgs.Length > 2 && double.TryParse(fireworkArgs[2], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var lift) ? lift : 0.0;
+                // Optional fifth value: sideways offset in metres (+ = camera left) to keep the flight path clear of grids.
+                var fireworkSide = fireworkArgs.Length > 4 && double.TryParse(fireworkArgs[4], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var side) ? side : 0.0;
+                var origin = view.Translation + view.Forward * fireworkDistance + (Vector3D)up * fireworkLift +
+                             view.Left * fireworkSide;
+                // Optional fourth value 1: fly back towards the camera (stock fireworks burst after MaxTrajectory 150 m,
+                // so "1,165,10,1" bursts ~15 m in front of the camera, 10 m above it).
+                if (fireworkArgs.Length > 3 && fireworkArgs[3] == "1")
+                    direction = Vector3.Normalize((Vector3)(view.Translation + (Vector3D)up * fireworkLift - origin));
                 builder.PositionAndOrientation = new VRage.MyPositionAndOrientation(origin, direction,
                     Vector3.CalculatePerpendicularVector(direction));
                 builder.EntityId = VRage.MyEntityIdentifier.AllocateId();
@@ -578,6 +598,83 @@ public class Plugin : IPlugin
                 moveCharacter.PositionComp.SetPosition(from + forward * metres);
                 moveCharacter.Physics?.ClearSpeed();
                 ClientPlugin.Render.RenderLog.Info($"Test move: character moved {metres} m along the camera forward ({from} -> {moveCharacter.PositionComp.GetPosition()})");
+            }
+        }
+
+        // VULKAN_TEST_PAN=<deg/s>[,<seconds>]: slowly yaw the spectator camera (place it with VULKAN_TEST_POSE first).
+        // Gives TAA/upscaler tests continuous screen-space motion, so ghosting/shimmer shows in screenshot bursts.
+        if (System.Environment.GetEnvironmentVariable("VULKAN_TEST_PAN") is { Length: > 0 } panText &&
+            MySector.MainCamera != null && Sandbox.Engine.Utils.MySpectatorCameraController.Static is not null)
+        {
+            var panParts = panText.Split(',');
+            var panInv = System.Globalization.CultureInfo.InvariantCulture;
+            double.TryParse(panParts[0], System.Globalization.NumberStyles.Float, panInv, out var panDegrees);
+            var panDuration = 30.0;
+            if (panParts.Length > 1)
+                double.TryParse(panParts[1], System.Globalization.NumberStyles.Float, panInv, out panDuration);
+            double panSweep = 0.0;
+            if (panParts.Length > 2)
+                double.TryParse(panParts[2], System.Globalization.NumberStyles.Float, panInv, out panSweep);
+            else if (System.Environment.GetEnvironmentVariable("VULKAN_TEST_PAN_SWEEP") is { Length: > 0 } sweepText)
+                double.TryParse(sweepText, System.Globalization.NumberStyles.Float, panInv, out panSweep);
+            var panPeriod = 24.0;
+            if (System.Environment.GetEnvironmentVariable("VULKAN_TEST_PAN_PERIOD") is { Length: > 0 } periodText)
+                double.TryParse(periodText, System.Globalization.NumberStyles.Float, panInv, out panPeriod);
+            if (testPanLast == default)
+            {
+                // Hold the current view in a fixed spectator camera and lift it 1 m above the eye along the local
+                // planet up (the camera's own up vector can be rolled, so it is not a safe lift direction).
+                var start = MySector.MainCamera;
+                var gravity = Sandbox.Game.GameSystems.MyGravityProviderSystem.CalculateNaturalGravityInPoint(start.Position);
+                var planetUp = gravity.LengthSquared() > 1e-8f
+                    ? -Vector3D.Normalize((Vector3D)gravity)
+                    : (Vector3D)start.UpVector;
+                var eye = start.Position + planetUp * 1.0;
+                var forward = (Vector3D)start.ForwardVector;
+                testPanEye = eye;
+                testPanUp = (Vector3D)start.UpVector;
+                testPanForward = forward;
+                testPanSweep = panSweep;
+                testPanPeriod = Math.Max(panPeriod, 2.0);
+                MySession.Static.SetCameraController(VRage.Game.MyCameraControllerEnum.SpectatorFixed, null, eye);
+                Sandbox.Engine.Utils.MySpectatorCameraController.Static.SetTarget(eye + forward * 100.0, start.UpVector);
+                // Lifting the camera alone leaves the local avatar body next to it; move the character far out of
+                // the test view (the automated equivalent of VULKAN_TEST_POSE_AWAY) so no head/body mesh blocks it.
+                if (MySession.Static.LocalCharacter is { } panCharacter)
+                {
+                    var away = panCharacter.PositionComp.GetPosition() + planetUp * 2000.0;
+                    panCharacter.PositionComp.SetPosition(away);
+                    panCharacter.Physics?.ClearSpeed();
+                    ClientPlugin.Render.RenderLog.Info("Test pan: local character moved 2000 m up out of the view");
+                }
+                testPanLast = DateTime.UtcNow;
+                testPanStart = testPanLast;
+                ClientPlugin.Render.FrameCapture.MarkTestStart();
+                if (!testPanLogged)
+                {
+                    testPanLogged = true;
+                    ClientPlugin.Render.RenderLog.Info($"Test pan: {panDegrees:0.#} deg/s for {panDuration:0.#} s" +
+                                                       (testPanSweep > 0 ? $" (sway +/-{testPanSweep:0.#} deg, period {testPanPeriod:0.#} s)" : "") +
+                                                       $" (camera 1 m above {start.Position})");
+                }
+            }
+            var panNow = DateTime.UtcNow;
+            var panDelta = Math.Min((panNow - testPanLast).TotalSeconds, 0.1);
+            testPanLast = panNow;
+            var panElapsed = (panNow - testPanStart).TotalSeconds;
+            if (panElapsed < panDuration && Math.Abs(panDegrees) > 1e-6)
+            {
+                var panCamera = MySector.MainCamera;
+                var panUp = testPanSweep > 0 ? testPanUp : (Vector3D)panCamera.UpVector;
+                var panForward = testPanSweep > 0 ? testPanForward : (Vector3D)panCamera.ForwardVector;
+                var panEye = testPanSweep > 0 ? testPanEye : panCamera.Position;
+                // Sweep mode sways around the initial view so the ship stays on screen through the whole test matrix.
+                var panAngle = testPanSweep > 0
+                    ? testPanSweep * Math.PI / 180.0 * Math.Sin(2.0 * Math.PI * panElapsed / testPanPeriod)
+                    : panDegrees * Math.PI / 180.0 * panDelta;
+                var panRotated = panForward * Math.Cos(panAngle) + Vector3D.Cross(panUp, panForward) * Math.Sin(panAngle);
+                Sandbox.Engine.Utils.MySpectatorCameraController.Static.SetTarget(
+                    panEye + panRotated * 100.0, panUp);
             }
         }
 

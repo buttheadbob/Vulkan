@@ -182,6 +182,7 @@ struct FragmentOutput
 {
     float4 accum : SV_Target0;  // premultiplied by alpha * weight, additive
     float reveal : SV_Target1;  // alpha; the reveal target blends dst *= (1 - src)
+    float glassReveal : SV_Target2; // same alpha into the glass-only revealage (temporal upscaler masks)
 };
 
 float3 reconstructScenePosition(float2 uv, float depth, FrameConstants frame)
@@ -337,6 +338,7 @@ FragmentOutput fragmentMain(VertexOutput input)
         FragmentOutput debug;
         debug.accum = float4(rtReflection, 1.0);
         debug.reveal = 1.0;
+        debug.glassReveal = 1.0;
         return debug;
     }
     if ((int)frame.colorizeHsv.w == 34)
@@ -346,6 +348,7 @@ FragmentOutput fragmentMain(VertexOutput input)
         FragmentOutput debug;
         debug.accum = float4(color, 1.0);
         debug.reveal = 1.0; // the revealage output is the layer alpha (opaque)
+        debug.glassReveal = 1.0;
         return debug;
     }
 #endif
@@ -363,5 +366,6 @@ FragmentOutput fragmentMain(VertexOutput input)
     FragmentOutput output;
     output.accum = float4(color * weight, alpha * weight);
     output.reveal = alpha;
+    output.glassReveal = alpha;
     return output;
 }

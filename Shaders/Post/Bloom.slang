@@ -2,6 +2,7 @@
 // scene. Bright-pass threshold is in linear HDR units, so emissive indicators and stars bloom.
 
 import Common.Bindless;
+import Common.Oit;
 
 struct PushConstants
 {
@@ -57,7 +58,7 @@ float3 sceneColor(float2 uv)
     float3 color = sampleTexture(push.source, SamplerSlot.LinearClamp, uv).rgb;
     float4 accum = sampleTexture(push.oitAccum, SamplerSlot.LinearClamp, uv);
     float reveal = saturate(sampleTexture(push.oitReveal, SamplerSlot.LinearClamp, uv).r);
-    float3 oitColor = accum.rgb / max(accum.a, 1e-4);
+    float3 oitColor = oitAverage(accum);
     float oitAlpha = 1.0 - reveal;
     return color * (1.0 - oitAlpha) + oitColor * oitAlpha;
 }

@@ -12,6 +12,9 @@ internal sealed class SceneTargets : IDisposable
     public const VkFormat DepthFormat = VkFormat.D32Sfloat;
     public const VkFormat OitAccumFormat = VkFormat.R16G16B16A16Sfloat;
     public const VkFormat OitRevealFormat = VkFormat.R16Sfloat;
+    // Revealage of glass/transparent models only (the first OIT pass): lets the resolve separate glass coverage
+    // (the temporal upscaler keeps its history there) from particles/billboards (reactive, no usable motion).
+    public const VkFormat GlassRevealFormat = VkFormat.R8Unorm;
     public const VkFormat GBufferFormat = VkFormat.R16G16B16A16Sfloat;
     // Screen-space motion (NDC delta, current - previous) written by models for TAA; cleared to VelocityUnset
     // (other geometry is reprojected from depth and the camera). Only allocated while TAA is on: the main scene
@@ -39,6 +42,7 @@ internal sealed class SceneTargets : IDisposable
     public uint VelocitySlot { get; private set; }
     public VkImageLayout VelocityLayout = VkImageLayout.Undefined;
     public GpuImage OitReveal { get; private set; }
+    public GpuImage GlassReveal { get; private set; }
     // Nearest glass (transparent model) depth, rendered only on frames with glass decals (stock "DsTheSecondLayer").
     public GpuImage GlassDepth { get; private set; }
     public uint GlassDepthSlot { get; private set; }
@@ -83,6 +87,7 @@ internal sealed class SceneTargets : IDisposable
     public uint GBuffer2Slot { get; private set; }
     public uint OitAccumSlot { get; private set; }
     public uint OitRevealSlot { get; private set; }
+    public uint GlassRevealSlot { get; private set; }
     public VkExtent2D Extent { get; private set; }
     public VkSampleCountFlags Samples { get; private set; } = VkSampleCountFlags.Count1;
 
@@ -93,6 +98,7 @@ internal sealed class SceneTargets : IDisposable
     public VkImageLayout GBuffer2Layout = VkImageLayout.Undefined;
     public VkImageLayout OitAccumLayout = VkImageLayout.Undefined;
     public VkImageLayout OitRevealLayout = VkImageLayout.Undefined;
+    public VkImageLayout GlassRevealLayout = VkImageLayout.Undefined;
 
     public SceneTargets(GpuContext context)
     {
@@ -139,6 +145,8 @@ internal sealed class SceneTargets : IDisposable
         OitAccum = GpuImage.Create2D(context, width, height, 1, 1, OitAccumFormat,
             VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled);
         OitReveal = GpuImage.Create2D(context, width, height, 1, 1, OitRevealFormat,
+            VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled);
+        GlassReveal = GpuImage.Create2D(context, width, height, 1, 1, GlassRevealFormat,
             VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.Sampled);
 
         GlassDepth = GpuImage.Create2D(context, width, height, 1, 1, DepthFormat,
@@ -198,6 +206,8 @@ internal sealed class SceneTargets : IDisposable
         context.Bindless.WriteTexture(OitAccumSlot, OitAccum.View);
         OitRevealSlot = context.Bindless.AllocateTextureSlot();
         context.Bindless.WriteTexture(OitRevealSlot, OitReveal.View);
+        GlassRevealSlot = context.Bindless.AllocateTextureSlot();
+        context.Bindless.WriteTexture(GlassRevealSlot, GlassReveal.View);
 
         ColorLayout = VkImageLayout.Undefined;
         DepthLayout = VkImageLayout.Undefined;
@@ -205,6 +215,7 @@ internal sealed class SceneTargets : IDisposable
         GBuffer2Layout = VkImageLayout.Undefined;
         OitAccumLayout = VkImageLayout.Undefined;
         OitRevealLayout = VkImageLayout.Undefined;
+        GlassRevealLayout = VkImageLayout.Undefined;
     }
 
     private void Release()
@@ -222,6 +233,7 @@ internal sealed class SceneTargets : IDisposable
         GBuffer2Ms?.Dispose();
         OitAccum.Dispose();
         OitReveal.Dispose();
+        GlassReveal.Dispose();
         GlassDepth?.Dispose();
         if (GlassDepth != null)
             context.Bindless.FreeTextureSlot(GlassDepthSlot);
@@ -273,6 +285,7 @@ internal sealed class SceneTargets : IDisposable
         context.Bindless.FreeTextureSlot(GBuffer2Slot);
         context.Bindless.FreeTextureSlot(OitAccumSlot);
         context.Bindless.FreeTextureSlot(OitRevealSlot);
+        context.Bindless.FreeTextureSlot(GlassRevealSlot);
         Color = null;
         ColorMs = null;
         Depth = null;
@@ -283,6 +296,7 @@ internal sealed class SceneTargets : IDisposable
         GBuffer2Ms = null;
         OitAccum = null;
         OitReveal = null;
+        GlassReveal = null;
     }
 
     public void Dispose() => Release();

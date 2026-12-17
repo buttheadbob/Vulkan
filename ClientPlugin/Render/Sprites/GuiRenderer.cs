@@ -56,6 +56,8 @@ internal sealed class GuiRenderer : IDisposable
     private readonly Stopwatch time = Stopwatch.StartNew();
     private volatile RenderFont debugFont;
     private int debugFontId = -1;
+    private (string Title, string Hint) testBanner;
+    private DiagnosticsStats testStats;
     private float mainViewportScale = 1f;
 
     public GuiRenderer(GpuContext context, TextureCache textures, Func<int> messageFrameId)
@@ -477,14 +479,57 @@ internal sealed class GuiRenderer : IDisposable
 
     public void SetDiagnostics(DiagnosticsStats stats)
     {
-        diagnostics.Draw(mainBatcher, debugFont, stats, (text, position, scale) =>
+        testStats = stats;
+        // During the upscaler test matrix the banner is the useful overlay; the stats panel would cover it and
+        // obscure the scene being judged.
+        if (testBanner == default)
+            diagnostics.Draw(mainBatcher, debugFont, stats, AddOverlayText);
+        DrawTestBanner();
+    }
+
+    // Test aid: a two-line banner over the scene (title + what to look for). Used by VULKAN_TEST_UPSCALERS.
+    public void SetTestBanner(string title, string hint)
+    {
+        testBanner = string.IsNullOrEmpty(title) ? default : (title, hint);
+    }
+
+    private void DrawTestBanner()
+    {
+        if (testBanner == default || debugFont == null)
+            return;
+        const float x = 40f;
+        const float y = 40f;
+        const float width = 980f;
+        const float height = 116f;
+        AddSolid(mainBatcher, x, y, width, height, new Color(0f, 0f, 0f, 0.72f));
+        AddSolid(mainBatcher, x, y, width, 2f, new Color(1f, 0.72f, 0.15f, 1f));
+        AddOverlayText(testBanner.Title, new Vector2D(x + 14, y + 10), 0.92f);
+        if (!string.IsNullOrEmpty(testBanner.Hint))
+            AddOverlayText(testBanner.Hint, new Vector2D(x + 14, y + 52), 0.7f);
+        // Live performance line so the test is judged on measured frame time, not just appearance. The scene used
+        // for the matrix is deliberately heavy and can be CPU-bound, which the frame/GPU split makes visible.
+        if (testStats.Fps > 0)
         {
-            if (debugFont != null && debugFontId >= 0 &&
-                gpuText.AddString(debugFontId, debugFont, text, position, scale, Color.White, true, 0,
-                    MyRenderTextAlignmentEnum.Align_Left, 0))
-                return;
-            debugFont?.DrawString(mainBatcher, position, Color.White, text, scale, true, double.MaxValue);
-        });
+            var gpu = testStats.GpuFrameMs > 0 ? $"   GPU {testStats.GpuFrameMs:F2} ms" : "";
+            AddOverlayText($"{testStats.Fps:F1} fps   frame {testStats.FrameMilliseconds:F2} ms{gpu}",
+                new Vector2D(x + 14, y + 80), 0.7f);
+        }
+    }
+
+    private void AddOverlayText(string text, Vector2D position, float scale)
+    {
+        if (debugFont != null && debugFontId >= 0 &&
+            gpuText.AddString(debugFontId, debugFont, text, position, scale, Color.White, true, 0,
+                MyRenderTextAlignmentEnum.Align_Left, 0))
+            return;
+        debugFont?.DrawString(mainBatcher, position, Color.White, text, scale, true, double.MaxValue);
+    }
+
+    private static void AddSolid(SpriteBatcher batcher, float x, float y, float width, float height, Color color)
+    {
+        batcher.Add((uint)BindlessDescriptors.TextureSlot.White, Vector2.One, color, Vector2.Zero, Vector2.UnitX,
+            null, new RectangleF(x, y, width, height), ignoreBounds: true, 0,
+            (uint)BindlessDescriptors.TextureSlot.White);
     }
 
     public int GpuTextRuns => gpuText.LastRunCount;

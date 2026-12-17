@@ -18,7 +18,7 @@ internal sealed unsafe class RtGiPass : IDisposable
         public ulong Frame;
         public uint DepthTexture;
         public uint GBufferTexture;
-        public uint HistoryTexture; // unused (the denoiser owns the history)
+        public uint Checkerboard;   // 1: half of the texels per frame (Scene/RtGi.slang, Scene/Denoise.slang)
         public uint Rays;
         public uint FrameIndex;
         public float MaxRadiance;
@@ -54,6 +54,9 @@ internal sealed unsafe class RtGiPass : IDisposable
         denoiser = new SvgfDenoiser(context, "rt-gi");
     }
 
+    // VULKAN_GI_CHECKER=0: trace every texel every frame (A/B for the checkerboard).
+    private static readonly bool Checkerboard = Environment.GetEnvironmentVariable("VULKAN_GI_CHECKER") != "0";
+
     // The slot the forward pass of the next frame reads (0 = none); only valid when the denoiser wrote it.
     public uint SlotForNextFrame(SceneTargets targets) => ValidForNextFrame && denoiser.OutputReadable ? Slot : 0u;
 
@@ -61,7 +64,7 @@ internal sealed unsafe class RtGiPass : IDisposable
     // resolution, 1 ray), 3 high (half resolution, 2 rays). Quarter-resolution GI upsampled to 4K showed 4 px stair-steps / dashed
     // lines along bevels and grooves (2026-11-04), so only Low keeps it. The raw estimate is denoised (SvgfDenoiser).
     public void Record(VkCommandBuffer commands, FrameLoop frameLoop, SceneTargets targets, ulong frameConstants,
-        int quality)
+        int quality, Action<string> profileMark = null)
     {
         ValidForNextFrame = false;
         if (quality <= 0 || frameConstants == 0 || targets.RtGi[0] == null ||
@@ -116,6 +119,7 @@ internal sealed unsafe class RtGiPass : IDisposable
             Rays = quality == 3 ? 2u : 1u,
             Step = quarter ? 4u : 2u,
             FrameIndex = frameIndex++,
+            Checkerboard = Checkerboard ? 1u : 0u,
             MaxRadiance = 3f,
         };
         api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0,
@@ -127,6 +131,7 @@ internal sealed unsafe class RtGiPass : IDisposable
             VkImageLayout.ColorAttachmentOptimal,
             VkPipelineStageFlags2.FragmentShader, VkAccessFlags2.ShaderSampledRead, VkImageLayout.ShaderReadOnlyOptimal);
         targets.RtGiLayout[baseIndex] = VkImageLayout.ShaderReadOnlyOptimal;
+        profileMark?.Invoke("rt-gi-trace");
 
         // Temporal accumulation + variance-guided filtering. The correction is smooth, low-frequency light: a long
         // averaging window (alphaMin 0.04 ~ 25 frames) is fine.

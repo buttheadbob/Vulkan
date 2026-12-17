@@ -197,13 +197,6 @@ FragmentOutput fragmentMain(VertexOutput input)
     float alpha = saturate(color.a);
     if ((input.flags & 12u) != 0)
         alpha = sourceAlpha;
-    if ((input.flags & 4u) != 0)
-    {
-        bool ion = color.b > color.r;
-        float core = smoothstep(ion ? 0.72 : 0.86, 1.0, sourceAlpha);
-        float luminance = dot(color.rgb, float3(0.2126, 0.7152, 0.0722));
-        color.rgb = lerp(color.rgb, luminance.xxx, core * (ion ? 0.4 : 0.18));
-    }
     color.rgb *= softFade;
     alpha *= softFade;
     float distanceToCamera = length(input.worldPosition);
@@ -234,13 +227,6 @@ float4 fragmentProbe(VertexOutput input) : SV_Target0
     float alpha = saturate(color.a);
     if ((input.flags & 12u) != 0)
         alpha = sourceAlpha;
-    if ((input.flags & 4u) != 0)
-    {
-        bool ion = color.b > color.r;
-        float core = smoothstep(ion ? 0.72 : 0.86, 1.0, sourceAlpha);
-        float luminance = dot(color.rgb, float3(0.2126, 0.7152, 0.0722));
-        color.rgb = lerp(color.rgb, luminance.xxx, core * (ion ? 0.4 : 0.18));
-    }
 
     return float4(color.rgb * alpha, 1.0);
 }

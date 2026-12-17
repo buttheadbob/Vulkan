@@ -16,7 +16,14 @@ internal sealed unsafe class TerrainShadowMap : IDisposable
     public const float HalfExtent = 6000f;
     private const float CasterDistance = 40000f;   // stock ShadowCascadeZOffset
     private const float ReRenderDistance = 400f;
-    private const int MaxFramesBetweenRenders = 240; // picks up streamed/changed voxel cells
+    // Re-render when the drawn voxel geometry changed (VoxelPass.StaticRevision), at most once per MinFramesBetweenRenders;
+    // the long fallback only guards against a missed revision. Before 2026-12-17 the full 4096^2 map was re-rendered
+    // every 240 frames regardless (a periodic frame spike).
+    private const int MinFramesBetweenRenders = 240; // never more often than the old fixed schedule (streaming cells)
+    private const int MaxFramesBetweenRenders = 1800;
+    // ~0.1 degree: at the 0.6 degree threshold used before, mountain shadows 5 km away jumped by ~50 m per re-render.
+    private const double SunDotThreshold = 0.9999985;
+    private long renderedVoxelRevision = -1;
 
     private readonly GpuContext context;
     private readonly ShadowMap map;
@@ -47,15 +54,17 @@ internal sealed unsafe class TerrainShadowMap : IDisposable
 
     // Renders the map when needed; draw records the casters with the camera-relative light view-projection.
     public void Record(VkCommandBuffer commands, Vector3D cameraPosition, Vector3D sunDirection,
-        Action<VkCommandBuffer, Matrix> draw)
+        Action<VkCommandBuffer, Matrix> draw, long voxelRevision = -1)
     {
         framesSinceRender++;
         var sun = sunDirection.LengthSquared() > 1e-12 ? Vector3D.Normalize(sunDirection) : Vector3D.Down;
-        var needed = !hasContent || framesSinceRender >= MaxFramesBetweenRenders ||
+        var voxelsChanged = voxelRevision != renderedVoxelRevision && framesSinceRender >= MinFramesBetweenRenders;
+        var needed = !hasContent || framesSinceRender >= MaxFramesBetweenRenders || voxelsChanged ||
                      Vector3D.DistanceSquared(cameraPosition, renderedCamera) > ReRenderDistance * ReRenderDistance ||
-                     Vector3D.Dot(sun, renderedSun) < 0.99995; // ~0.6 degrees
+                     Vector3D.Dot(sun, renderedSun) < SunDotThreshold;
         if (!needed)
             return;
+        renderedVoxelRevision = voxelRevision;
 
         renderedViewProjection = BuildViewProjection(sun);
         renderedCamera = cameraPosition;

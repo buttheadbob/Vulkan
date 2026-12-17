@@ -301,6 +301,11 @@
           SourceFiles="$(TargetDir)$(TargetName).pdb" DestinationFiles="$(PluginDirectory)$(PathSeparator)plugin.pdb" />
     <Copy Condition="'$(PluginDirectory)' != '' And Exists('$(PluginDataFile)')"
           SourceFiles="$(PluginDataFile)" DestinationFiles="$(PluginDirectory)$(PathSeparator)plugin.xml" />
+    <!-- AMD FSR bridge (Linux x64; Windows will ship the same ABI over the AMD FSR loader DLL). The game's plugin
+         loader rebuilds its Bin folder, so the bridge lives in the plugin data folder next to plugin.dll. -->
+    <Copy Condition="'$(PluginDirectory)' != '' And Exists('$(MSBuildProjectDirectory)$(PathSeparator)Native$(PathSeparator)linux-x64$(PathSeparator)libamdfidelityfx_fsr3_vk.so')"
+          SourceFiles="$(MSBuildProjectDirectory)$(PathSeparator)Native$(PathSeparator)linux-x64$(PathSeparator)libamdfidelityfx_fsr3_vk.so"
+          DestinationFiles="$(PluginDirectory)$(PathSeparator)libamdfidelityfx_fsr3_vk.so" />
     <Message Condition="'$(PluginDirectory)' != ''" Importance="high"
              Text="Deployed the $(TargetFramework) build to &quot;$(PluginDirectory)&quot;" />
   </Target>

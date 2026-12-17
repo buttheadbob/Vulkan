@@ -12,6 +12,9 @@ internal sealed class GraphicsPipelineBuilder
 
     public ReadOnlyMemory<uint> Code { get; init; }           // SPIR-V module from ShaderBytecode
     public string VertexEntry { get; init; }
+    // VertexEntry is a mesh-shader entry (VK_EXT_mesh_shader): no vertex input / input assembly state.
+    public bool MeshStage { get; init; }
+    public string TaskEntry { get; init; }                    // optional task (amplification) stage before the mesh stage
     public string FragmentEntry { get; init; }                // null for depth-only pipelines
     public VkFormat[] ColorFormats { get; init; } = [];
 
@@ -44,15 +47,19 @@ internal sealed class GraphicsPipelineBuilder
 
         try
         {
-            using var names = new VkStringArray(FragmentEntry == null ? [VertexEntry] : [VertexEntry, FragmentEntry]);
-            var stages = stackalloc VkPipelineShaderStageCreateInfo[2];
-            stages[0] = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Vertex, module = module, pName = ((byte**)names)[0] };
+            using var names = new VkStringArray([VertexEntry, FragmentEntry ?? "", TaskEntry ?? ""]);
+            var stages = stackalloc VkPipelineShaderStageCreateInfo[3];
+            stages[0] = new VkPipelineShaderStageCreateInfo
+            {
+                stage = MeshStage ? VkShaderStageFlags.MeshEXT : VkShaderStageFlags.Vertex,
+                module = module,
+                pName = ((byte**)names)[0],
+            };
             var stageCount = 1u;
             if (FragmentEntry != null)
-            {
-                stages[1] = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Fragment, module = module, pName = ((byte**)names)[1] };
-                stageCount = 2;
-            }
+                stages[stageCount++] = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.Fragment, module = module, pName = ((byte**)names)[1] };
+            if (MeshStage && TaskEntry != null)
+                stages[stageCount++] = new VkPipelineShaderStageCreateInfo { stage = VkShaderStageFlags.TaskEXT, module = module, pName = ((byte**)names)[2] };
 
             var vertexInput = new VkPipelineVertexInputStateCreateInfo
             {
@@ -109,8 +116,8 @@ internal sealed class GraphicsPipelineBuilder
                     pNext = &rendering,
                     stageCount = stageCount,
                     pStages = stages,
-                    pVertexInputState = &vertexInput,
-                    pInputAssemblyState = &inputAssembly,
+                    pVertexInputState = MeshStage ? null : &vertexInput,
+                    pInputAssemblyState = MeshStage ? null : &inputAssembly,
                     pViewportState = &viewportState,
                     pRasterizationState = &rasterization,
                     pMultisampleState = &multisample,

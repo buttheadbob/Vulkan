@@ -13,7 +13,7 @@ public struct RenderSettings
     public float4 tuning0; // x: sun, y: ambient, z: direct specular, w: metalness
     public float4 tuning1; // x: emissive, y: dynamic lights, z: IBL reflection, w: screen
     public float4 post;    // x: exposure, y: bloom strength, z: -1 = SSR off, w: reflection quality
-    public float4 post2;   // x: tonemapper (0 stock Hable, 1 ACES, 2 AgX)
+    public float4 post2;   // x: tonemapper (0 stock Hable, 1 ACES, 2 AgX), y: contact shadows, z: ACES/AgX input scale (0 = per pixel)
 };
 [[vk::binding(3, 0)]] public StructuredBuffer<RenderSettings> renderSettings;
 

@@ -20,4 +20,7 @@ internal struct GpuDiagnosticsCounters
     public uint FirstInvalidDrawPart;
     public uint FirstInvalidDrawKind; // 1: vertices, 2: indices, 3: instances, 4: skinned vertices
     public uint GenericInstancesDrawn;
+    public uint BlockTriangles;      // forward triangles from per-block lists (grid cells)
+    public uint Lod0Triangles;       // forward triangles drawn at LOD0
+    public uint BlockLod0Triangles;  // both
 }

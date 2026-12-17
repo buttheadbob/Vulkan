@@ -23,7 +23,7 @@ struct PushConstants
     float rtRadius;         // ray length (m)
     float power;            // AO exponent (stock HBAO+ PowerExponent)
     uint frameIndex;        // ray-traced AO: frame counter for the low-discrepancy sample sequence
-
+    uint checkerboard;      // ray-traced AO: 1 = every other texel per frame (the SVGF history carries the others)
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
@@ -166,6 +166,11 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
 {
     // Ray-traced AO is 1-2 rays per half-resolution texel: this is the RAW estimate, accumulated and filtered by
     // Scene/Denoise.slang (SvgfDenoiser). The screen-space AO (no ray tracing) is smooth enough to be used as is.
+    // Checkerboard (2026-12-17, as Scene/RtGi.slang): alpha 0.5 = not computed this frame, Scene/Denoise.slang keeps
+    // the reprojected history.
+    if (push.rtRays > 0u && push.checkerboard != 0u &&
+        ((uint(input.position.x) + uint(input.position.y) + push.frameIndex) & 1u) != 0u)
+        return float4(1.0, 1.0, 1.0, 0.5);
     float ao = aoCore(input);
     return float4(ao, ao, ao, 1.0);
 }

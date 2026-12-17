@@ -60,6 +60,7 @@ float4 traceLights(FrameConstants* frame, float3 position, float3 normal, float 
     else if (lightCount < 64u)
         mask.y &= (1u << (lightCount - 32u)) - 1u;
     GpuLight* lights = frame->lights;
+    float4* spheres = (float4*)(lights + frame->lightCount); // SceneLights.Upload
     for (uint word = 0; word < 2; word++)
     {
         uint bits = word == 0 ? mask.x : mask.y;
@@ -68,11 +69,12 @@ float4 traceLights(FrameConstants* frame, float3 position, float3 normal, float 
             uint bit = firstbitlow(bits);
             bits &= bits - 1u;
             uint i = word * 32u + bit;
-            GpuLight light = lights[i];
-            float3 toLight = light.positionRange.xyz - position;
+            float4 positionRange = spheres[i]; // range test before loading the 80-byte record
+            float3 toLight = positionRange.xyz - position;
             float distanceToLight = length(toLight);
-            if (distanceToLight >= light.positionRange.w || distanceToLight < 0.05)
+            if (distanceToLight >= positionRange.w || distanceToLight < 0.05)
                 continue;
+            GpuLight light = lights[i];
             float3 direction = toLight / distanceToLight;
             if (dot(normal, direction) <= 0.0)
                 continue;
@@ -144,6 +146,13 @@ float4 fragmentSun(VertexOutput input, out float4 lights)
     // pipes, rails) - a light ray from the flat facet is blocked by the neighbouring facets or the mesh itself; lifting the
     // origin along the normal by the facet deviation removes the flat dark patches while flat surfaces keep tight contact
     // shadows (bias stays 2 cm there).
+    // Only texels with a traced light in their cluster need the facet estimate (4 depth reconstructions) and the light
+    // rays; outdoors most texels have none (2026-12-17).
+    uint2 lightTrace = frame->rtLightsTrace.xy;
+    bool lightsHere = frame->lightCount != 0 && frame->tlas != 0 && (lightTrace.x | lightTrace.y) != 0u &&
+                      any((lightTrace & clusterLightMask(frame, position)) != 0u);
+    if (lightsHere)
+    {
     float3 positionX0 = reconstructPosition(frame, pixel + int2(-1, 0), width, height);
     float3 positionX1 = reconstructPosition(frame, pixel + int2(1, 0), width, height);
     float3 positionY0 = reconstructPosition(frame, pixel + int2(0, -1), width, height);
@@ -157,6 +166,7 @@ float4 fragmentSun(VertexOutput input, out float4 lights)
     deviation = (deviation == deviation) ? deviation : 0.0;
     float lightBias = clamp(0.15 + 25.0 * deviation, 0.15, 0.3);
     lights = traceLights(frame, position, normal, lightBias);
+    }
     float3 toSun = -normalize(frame->sunDirection.xyz);
     // Faces turned away from the sun get no direct light anyway; planet-occluded sun: nothing to trace.
     if (dot(normal, toSun) <= 0.0 || planetSunOcclusion(frame, position, toSun) <= 0.0)

@@ -1,6 +1,12 @@
-// Brings the HDR scene to the swapchain: fullscreen triangle, exposure and tonemapping.
+// Post-processing split for temporal upscaling (B1):
+// - resolveMain: resolves the HDR scene (IBL/SSR, SSAO, contact shadows, fog, volumetric, OIT) into a linear HDR
+//   target and writes the OIT coverage as a reactive mask for the temporal upscaler.
+// - tonemapMain: bloom, exposure, tonemapping, stock grading and HDR output expansion of the (temporally resolved)
+//   linear colour into the display image. The alpha channel of the resolve target is a passthrough flag for the
+//   display-referred debug views (0 = already display-referred).
 
 import Common.Bindless;
+import Common.Oit;
 import Common.Environment;
 
 struct PushConstants
@@ -58,6 +64,26 @@ struct VertexOutput
     float4 position : SV_Position;
     float2 uv : TEXCOORD0;
 };
+
+struct ResolveOutput
+{
+    float4 color : SV_Target0;        // RGB: linear HDR; A: 1 = scene, 0 = display-referred debug passthrough
+    float4 reactive : SV_Target1;     // R: particle/billboard coverage (no usable motion: FSR reactive mask, TAA fade)
+    float4 transparency : SV_Target2; // R: glass coverage (FSR transparency & composition mask; history kept)
+};
+
+ResolveOutput resolveResult(float3 color, float alpha, float reactive, float transparency = 0.0)
+{
+    ResolveOutput output;
+    output.color = float4(color, alpha);
+    output.reactive = float4(reactive, 0.0, 0.0, 0.0);
+    output.transparency = float4(transparency, 0.0, 0.0, 0.0);
+    return output;
+}
+
+// The resolve pass carries the glass-only revealage slot (SceneTargets.GlassReveal) in the tonemap-only bloom field:
+// the 128-byte push block is full.
+uint glassRevealTexture() { return push.bloomTexture; }
 
 [shader("vertex")]
 VertexOutput vertexMain(uint vertexId : SV_VertexID)
@@ -130,6 +156,11 @@ float3 tonemap(float3 x, float whitePoint)
     int kind = int(renderSettings[0].post2.x + 0.5);
     if (kind == 0)
         return hable(x, whitePoint);
+    // The mid-grey calibration below depends only on the white point: the CPU computes it once per frame
+    // (VulkanRender.TonemapInputScale, post2.z). Per pixel, the AgX bisection cost 16 AgX evaluations: ~0.2 ms at 4K.
+    float inputScale = renderSettings[0].post2.z;
+    if (inputScale > 0.0)
+        return kind == 1 ? acesFilm(x * inputScale) : agx(x * inputScale);
     float target = hable(float3(0.18, 0.18, 0.18), whitePoint).g;
     if (kind == 1)
     {
@@ -182,7 +213,10 @@ float contactShadow(float3 viewPosition, float3 normal, float3 toSun, float2 pix
 {
     float length = lerp(0.45, 1.6, saturate(depthMeters / 60.0));
     float thickness = 0.12 + length * 0.35;
-    float noise = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
+    // Interleaved gradient noise offset by the projection jitter, which changes every frame: a fixed per-pixel pattern
+    // was a screen-door that TAA/FSR could not average (shadow review 2026-12-17). Without TAA the jitter is 0.
+    float frameOffset = frac(abs(push.frame.jitter.x) * 4096.0 + abs(push.frame.jitter.y) * 1931.0) * 5.588238;
+    float noise = frac(52.9829189 * frac(dot(pixel + frameOffset, float2(0.06711056, 0.00583715))));
     float3 origin = viewPosition + normal * (0.01 + depthMeters * 0.0006);
     float occlusion = 0.0;
     const int Steps = 12;
@@ -277,7 +311,7 @@ float3 screenSpaceReflection(float2 uv, float3 viewPosition, float3 normal, floa
 }
 
 [shader("fragment")]
-float4 fragmentMain(VertexOutput input) : SV_Target0
+ResolveOutput resolveMain(VertexOutput input) : SV_Target0
 {
     // Validation view: show the raw sun shadow map (reverse-Z depth) stretched over the screen.
     // Empty texels are 0; casters are brighter towards the near plane.
@@ -285,7 +319,7 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
     {
         float depth = sampleTexture(push.shadowMap, SamplerSlot.PointClamp, input.uv).r;
         float value = saturate(depth * 4.0);
-        return float4(value.xxx, 1.0);
+        return resolveResult(value.xxx, 0.0, 0.0);
     }
 
     if (push.shadowDebug == 2 || push.shadowDebug == 3)
@@ -293,14 +327,14 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
         float d = sampleTexture(push.depthTexture, SamplerSlot.PointClamp, input.uv).r;
         float4 gb = sampleTexture(push.gbufferTexture, SamplerSlot.PointClamp, input.uv);
         if (d <= 0.00001 || dot(gb.xyz, gb.xyz) <= 0.01)
-            return float4(0.0, 0.0, 0.0, 1.0);
+            return resolveResult(0.0, 0.0, 0.0);
         float3 vp = reconstructPosition(input.uv, d, *push.frame);
         float hit;
         float4 gb2Debug = sampleTexture(push.gbuffer2Texture, SamplerSlot.PointClamp, input.uv);
         float3 r = screenSpaceReflection(input.uv, vp, normalize(gb.xyz * 2.0 - 1.0), gb.w, gb2Debug.rgb, hit);
         if (push.shadowDebug == 3)
-            return float4(saturate(r * 8.0), 1.0);
-        return float4(hit > 0.5 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), 1.0);
+            return resolveResult(saturate(r * 8.0), 0.0, 0.0);
+        return resolveResult(hit > 0.5 ? float3(0.0, 1.0, 0.0) : float3(1.0, 0.0, 0.0), 0.0, 0.0);
     }
 
     float4 sceneSample = sampleTexture(push.sceneTexture, SamplerSlot.LinearClamp, input.uv);
@@ -446,14 +480,16 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
         float ao = weightSum > 1e-4 ? aoSum / weightSum : 1.0;
         // Debug view 43 (VULKAN_DEBUG_VIEW=43): the blurred ambient occlusion (screen-space or ray-traced) as grey.
         if ((int)push.frame.colorizeHsv.w == 43)
-            return float4(ao, ao, ao, 1.0);
+            return resolveResult(ao.xxx, 0.0, 0.0);
         float aoWeight = lerp(1.0, push.sepiaDark.w, saturate(sceneSample.a));
         color *= lerp(1.0, ao, aoWeight);
     }
 
     // Contact shadows (see contactShadow): only where the sun reaches the surface (alpha = sun visibility), applied to
     // the lit colour like the ambient occlusion above (a forward renderer has no separate direct term here).
-    float contactStrength = renderSettings[0].post2.y;
+    // With ray-traced sun shadows Medium/High the per-pixel shadow ray already resolves contact detail (the review of
+    // 2026-12-17 found the screen-space march doubled the darkening there); the march stays for cascades-only setups.
+    float contactStrength = push.frame->tlas != 0 && push.frame->rtShadowQuality >= 2 ? 0.0 : renderSettings[0].post2.y;
     if (contactStrength > 0.0 && depth > 0.00001 && sceneSample.a > 0.02 && dot(gbuffer.xyz, gbuffer.xyz) > 0.01)
     {
         float distanceMeters = length(viewPosition);
@@ -467,7 +503,7 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
         {
             float contact = contactShadow(viewPosition, faceNormal, toSun, input.position.xy, distanceMeters);
             if ((int)push.frame.colorizeHsv.w == 45)
-                return float4((1.0 - contact).xxx, 1.0);
+                return resolveResult((1.0 - contact).xxx, 0.0, 0.0);
             color *= 1.0 - contactStrength * 0.85 * contact * fade * facing * saturate(sceneSample.a);
         }
     }
@@ -492,8 +528,8 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
     {
         float3 inscatter = sampleTexture(push.volumetricTexture, SamplerSlot.LinearClamp, input.uv).rgb;
         if ((int)push.frame.colorizeHsv.w == 44) // debug view 44: the in-scattering alone, x8
-            return float4(saturate(inscatter * 8.0 * sampleTexture(push.exposureTexture, SamplerSlot.PointClamp,
-                                                                   float2(0.5, 0.5)).r), 1.0);
+            return resolveResult(saturate(inscatter * 8.0 * sampleTexture(push.exposureTexture, SamplerSlot.PointClamp,
+                                                                            float2(0.5, 0.5)).r), 0.0, 0.0);
         color += inscatter;
     }
 
@@ -501,10 +537,33 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
     // remaining visibility of the opaque scene.
     float4 accum = sampleTexture(push.oitAccum, SamplerSlot.LinearClamp, input.uv);
     float reveal = saturate(sampleTexture(push.oitReveal, SamplerSlot.LinearClamp, input.uv).r);
-    float3 oitColor = accum.rgb / max(accum.a, 1e-4);
+    float3 oitColor = oitAverage(accum);
     float oitAlpha = 1.0 - reveal;
     color = color * (1.0 - oitAlpha) + oitColor * oitAlpha;
 
+    // Linear HDR result for the temporal upscaler. Glass is drawn on surfaces with valid motion (the hull behind it,
+    // static panes): it goes into the transparency & composition mask, where FSR tightens its history clamp but keeps
+    // accumulating (as a reactive mask it reset FSR's accumulation every frame and glass edges never anti-aliased).
+    // Particles/billboards have no motion vectors: their coverage (total revealage / glass revealage) is the reactive
+    // mask. FSR recommends clamping the maximum reactivity to ~0.9.
+    float glassReveal = glassRevealTexture() != 0u
+        ? saturate(sampleTexture(glassRevealTexture(), SamplerSlot.PointClamp, input.uv).r)
+        : 1.0;
+    float effectReveal = glassReveal > 0.02 ? saturate(reveal / glassReveal) : 1.0;
+    return resolveResult(color, 1.0, min(1.0 - effectReveal, 0.9), min(1.0 - glassReveal, 0.9));
+}
+
+[shader("fragment")]
+float4 tonemapMain(VertexOutput input) : SV_Target0
+{
+    // Tonemap the (temporally resolved) linear HDR image: bloom, exposure, Hable/ACES/AgX and stock grading.
+    // The resolve alpha flags display-referred debug views, which must bypass exposure and tonemapping.
+    float4 resolved = sampleTexture(push.sceneTexture, SamplerSlot.LinearClamp, input.uv);
+    // push.shadowDebug == 2: the source is a display image (VULKAN_FSR_DEBUG: FSR's mask panels, exact values).
+    if (resolved.a < 0.5 || push.shadowDebug == 2u)
+        return float4(resolved.rgb, 1.0);
+
+    float3 color = resolved.rgb;
     float3 bloom = sampleTexture(push.bloomTexture, SamplerSlot.LinearClamp, input.uv).rgb;
     color += bloom * push.bloomMult * renderSettings[0].post.y;
 

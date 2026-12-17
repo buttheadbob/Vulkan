@@ -40,6 +40,15 @@ internal sealed unsafe partial class ModelPass
         public ulong Hiz;
         public fixed uint HizMips[64];
         public ulong DebugOut;
+        // Per-block LOD (Scene/CubeCull.slang selectBlockLod; same values as the main CullParams).
+        public float LodCoefficient;
+        public float ObjectDistanceAdd;
+        public float ObjectDistanceMult;
+        public float Hysteresis;
+        public uint EnableLodSelection;
+        public uint LodSelection;
+        public uint LodUpdate;
+        public uint BlockLod;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -53,7 +62,15 @@ internal sealed unsafe partial class ModelPass
         public ulong Counts;
         public uint ActorStride;
         public uint Phase;
+        public ulong BlockLods;
     }
+
+    // Per-block LOD (2026-12-17): grid blocks take their LOD from their own distance (stock rule and hysteresis)
+    // instead of their render cell's bounding sphere (40-100 m radius: every block of a nearby cell was LOD0).
+    // VULKAN_BLOCK_LOD=0 restores the per-actor LOD. Must match Scene/CubeCull.slang BlockLodSlots.
+    internal static readonly bool BlockLodEnabled = Environment.GetEnvironmentVariable("VULKAN_BLOCK_LOD") != "0";
+    private const uint BlockLodSlots = 4;
+    private GpuBuffer cubeBlockLods;
 
     private static readonly bool cubeCullRequested = Environment.GetEnvironmentVariable("VULKAN_NO_CUBE_CULL") != "1";
     private bool cubeJobsDirty = true;
@@ -122,6 +139,16 @@ internal sealed unsafe partial class ModelPass
         }
     }
 
+    // Only removing an actor that owns a block job changes the job list (2026-12-17: every removed or replaced actor -
+    // effects, debris, helper models - rebuilt all ~5600 jobs and reset every block's visibility, ~2 times a second,
+    // and the next frame drew every visible block in occlusion phase 2: 2 ms GPU spikes). A dead block actor's job
+    // until the rebuild is harmless: its record is no longer Visible, so Culling.slang draws nothing for it.
+    private bool HasBlockCubeJob(int index)
+    {
+        var job = actorStates.Peek(index).CubeJob;
+        return job != 0 && (job & TreeJobFlag) == 0;
+    }
+
     // CPU part, before this frame's actor states are copied for the GPU.
     private void UpdateCubeJobs()
     {
@@ -180,6 +207,15 @@ internal sealed unsafe partial class ModelPass
                 if ((st.Flags & GpuSceneActor.Skinned) != 0) skinned++;
                 if (cachedActors[i].Actor.HasInstances && (st.Instances == 0 || st.InstanceCount == 0)) zeroCount++;
             }
+            // Blocks binned by the bounding radius of their actor (LOD is chosen per actor from that sphere).
+            Span<long> radiusBins = stackalloc long[5];
+            foreach (var job in cubeJobs)
+            {
+                var radius = actorStates.Peek((int)job.Actor).Bounds.W;
+                radiusBins[radius < 5f ? 0 : radius < 15f ? 1 : radius < 40f ? 2 : radius < 100f ? 3 : 4] += job.Count;
+            }
+            RenderLog.Info($"Cube cull blocks by actor radius: <5 m {radiusBins[0]}, 5-15 m {radiusBins[1]}, " +
+                           $"15-40 m {radiusBins[2]}, 40-100 m {radiusBins[3]}, >100 m {radiusBins[4]}");
             RenderLog.Info($"Cube cull jobs rebuilt: {cubeJobs.Count} block actors, {total} blocks, max {maxCount} per actor; " +
                            $"records {cachedActors.Count} (dead {dead}), HasInstances {withInstances}, generic {generic}, " +
                            $"skinned {skinned}, instanced without GPU range {zeroCount}");
@@ -190,7 +226,8 @@ internal sealed unsafe partial class ModelPass
         cubeVisibility?.Dispose();
         cubeIndices?.Dispose();
         cubeCounts?.Dispose();
-        cubeJobBuffer = cubeVisibility = cubeIndices = cubeCounts = null;
+        cubeBlockLods?.Dispose();
+        cubeJobBuffer = cubeVisibility = cubeIndices = cubeCounts = cubeBlockLods = null;
         if (cubeJobs.Count == 0)
             return;
         cubeJobBuffer = GpuBuffer.Create(context, (ulong)(cubeJobs.Count * sizeof(CubeCullJob)),
@@ -198,10 +235,14 @@ internal sealed unsafe partial class ModelPass
         CollectionsMarshal.AsSpan(cubeJobs).CopyTo(new Span<CubeCullJob>(cubeJobBuffer.Mapped, cubeJobs.Count));
         cubeVisibility = GpuBuffer.Create(context, Math.Max(total, 1u) * 4ul,
             VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst, hostVisible: false);
-        cubeIndices = GpuBuffer.Create(context, Math.Max(total, 1u) * 8ul, VkBufferUsageFlags.StorageBuffer,
+        // Two phases x BlockLodSlots LOD sub-lists, each with room for every block of the job.
+        cubeIndices = GpuBuffer.Create(context, Math.Max(total, 1u) * 8ul * BlockLodSlots, VkBufferUsageFlags.StorageBuffer,
             hostVisible: false);
-        cubeCounts = GpuBuffer.Create(context, (ulong)cubeJobs.Count * 8ul,
+        cubeCounts = GpuBuffer.Create(context, (ulong)cubeJobs.Count * 8ul * BlockLodSlots,
             VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst, hostVisible: false);
+        cubeBlockLods = GpuBuffer.Create(context, Math.Max(total, 1u) * 4ul,
+            VkBufferUsageFlags.StorageBuffer | VkBufferUsageFlags.TransferDst, hostVisible: false);
+        cubeBlockLods.DebugName = "cube block LODs";
         cubeJobBuffer.DebugName = "cube cull jobs";
         cubeVisibility.DebugName = "cube visibility/age";
         cubeIndices.DebugName = "cube visible indices";
@@ -223,15 +264,17 @@ internal sealed unsafe partial class ModelPass
         {
             cubeVisibilityNeedsReset = false;
             api.vkCmdFillBuffer(commands, cubeVisibility.Handle, 0, VK_WHOLE_SIZE, 0u);
+            api.vkCmdFillBuffer(commands, cubeBlockLods.Handle, 0, VK_WHOLE_SIZE, 0u);
         }
         api.vkCmdFillBuffer(commands, cubeCounts.Handle, 0, VK_WHOLE_SIZE, 0u);
-        // Fills, and the previous frame's phase 2 visibility writes, before this dispatch.
-        CubeBarrier(commands, VkPipelineStageFlags2.Transfer | VkPipelineStageFlags2.ComputeShader,
+        // Fills, and the previous frame's phase 2 visibility writes, before this dispatch; and the previous frame's draws
+        // must have finished reading the compacted lists it overwrites.
+        CubeBarrier(commands, VkPipelineStageFlags2.Transfer | VkPipelineStageFlags2.ComputeShader | context.Device.GeometryStages,
             VkAccessFlags2.TransferWrite | VkAccessFlags2.ShaderWrite,
             VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderRead | VkAccessFlags2.ShaderWrite);
         DispatchCubeCull(commands, camera, actorArray, 1, 0, null, 0);
         CubeBarrier(commands, VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderWrite,
-            VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.VertexShader, VkAccessFlags2.ShaderRead);
+            VkPipelineStageFlags2.ComputeShader | context.Device.GeometryStages, VkAccessFlags2.ShaderRead);
         cubeCullThisFrame = true;
         if (!rtCullLogged && RtCullEnabled)
         {
@@ -248,7 +291,7 @@ internal sealed unsafe partial class ModelPass
             return;
         DispatchCubeCull(commands, lastCullCamera, lastActorArray, 2, hizBuffer.DeviceAddress, hizMips, hizMipCount);
         CubeBarrier(commands, VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderWrite,
-            VkPipelineStageFlags2.ComputeShader | VkPipelineStageFlags2.VertexShader, VkAccessFlags2.ShaderRead);
+            VkPipelineStageFlags2.ComputeShader | context.Device.GeometryStages, VkAccessFlags2.ShaderRead);
     }
 
     private void DispatchCubeCull(VkCommandBuffer commands, CameraState camera, ulong actorArray, uint phase,
@@ -260,6 +303,7 @@ internal sealed unsafe partial class ModelPass
                 ShaderBytecode.CubeCull.CullMain, "cube-cull");
 
         var vp = camera.CullingViewProjection;
+        var lodSettings = VRageRender.MyGlobalLoddingSettings.Default;
         var parameters = context.Transient.Allocate<CubeCullParams>();
         ref var p = ref parameters.As<CubeCullParams>();
         p = new CubeCullParams
@@ -275,6 +319,14 @@ internal sealed unsafe partial class ModelPass
             DebugMode = cubeCullDebug,
             Hiz = hiz,
             DebugOut = cubeCullDebug == 3 ? CubeDebugBuffer(phase).DeviceAddress : 0,
+            LodCoefficient = camera.LodCoefficient / Math.Max(Config.EffectiveModelDetail, 0.01f),
+            ObjectDistanceAdd = lodSettings.ObjectDistanceAdd,
+            ObjectDistanceMult = lodSettings.ObjectDistanceMult,
+            Hysteresis = lodSettings.HisteresisRatio,
+            EnableLodSelection = lodSettings.EnableLodSelection ? 1u : 0u,
+            LodSelection = (uint)Math.Clamp(lodSettings.LodSelection, 0, 7),
+            LodUpdate = lodSettings.IsUpdateEnabled ? 1u : 0u,
+            BlockLod = BlockLodEnabled ? 1u : 0u,
         };
         if (mips != null)
         {
@@ -292,6 +344,7 @@ internal sealed unsafe partial class ModelPass
             Counts = cubeCounts.DeviceAddress,
             ActorStride = (uint)sizeof(GpuSceneActor),
             Phase = phase,
+            BlockLods = cubeBlockLods.DeviceAddress,
         };
         api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Compute, cubeCullPipeline);
         context.Bindless.Bind(commands, VkPipelineBindPoint.Compute);
@@ -346,6 +399,7 @@ internal sealed unsafe partial class ModelPass
         cubeVisibility?.Dispose();
         cubeIndices?.Dispose();
         cubeCounts?.Dispose();
+        cubeBlockLods?.Dispose();
         var handle = cubeCullPipeline;
         if (handle != VkPipeline.Null)
             context.Release(() => context.Device.Api.vkDestroyPipeline(handle, null));

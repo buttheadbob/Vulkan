@@ -9,15 +9,34 @@ rendering, better lighting and shadows, IBL/GI, TAA/FSR, HDR output and scalable
 
 ## Status
 
-**At a glance (2026-12-08).** Working on Linux/RADV (the only tested platform): main menu, HUD, world load/save,
+**At a glance (2026-12-17).** Working on Linux/RADV (the only tested platform): main menu, HUD, world load/save,
 grids, characters, voxel planets with grass and trees, atmosphere/clouds/weather, all stock particle effects, decals,
 glass/OIT, cascaded + spotlight + ray-traced shadows, TAA with temporal upscaling, HDR10 output, ray-traced
 AO/reflections and volumetric lighting (ray tracing needs a GPU with Vulkan ray queries). The plugin builds and starts
 against Space Engineers build **1.211.019** (2026-12-08 compatibility update). Not implemented: video playback
 (main-menu background), non-ray-traced GI (screen-space/probe; ray-traced diffuse GI exists, off by default),
-FSR 3 / frame generation. Untested: Windows. The live plan, open items and the
+AMD FSR 4 on Linux (FSR 3.1 runs through the MIT FidelityFX provider) and frame generation. Untested: Windows. The live plan, open items and the
 list of things to verify in game are in [Docs/Roadmap.md](Docs/Roadmap.md) (*Start here* and *User check list*). The
 dated notes below are a changelog, newest first, and may describe options that were later renamed.
+
+**2026-12-17 (FSR fixed, shadows, fireworks, thrusters):** AMD FSR's softness and shimmer were integration bugs, not
+FSR: wrong surface-format numbers made FSR read our motion vectors, depth, exposure and reactive mask as garbage, its
+textures sat in uncached GPU memory, and its Lanczos look-up table blurred the history every frame on Linux. Fixed
+(validation-clean); FSR native now costs 1.4 ms at 4K (was 2.8), is sharper and 4x more stable than TAA at rest and on
+par with TAA while the camera moves. Glass no longer resets FSR's history (transparency mask). Ray-traced shadow edges
+no longer wobble (the shadow mask was point-sampled and looked up without the previous frame's jitter). Firework lights
+no longer flood the reflection probe (which is every surface's ambient). New procedural thruster flames (tapering
+volumetric jets with a hot core) replace the stretched sprites. Optimisation: a depth pre-pass for the opaque models
+(shaded fragments 12.6M -> 2.1M), a tighter occlusion test (interior blocks behind hulls are culled: 17.7M -> 11.4M
+triangles), checkerboard RT GI tracing, cheaper GI rays, cached spot-light shadow maps, per-light volumetric lamp
+integration and a per-frame (not per-pixel) tonemap calibration: GPU frame 23.3 -> 17.0 ms in the heavy 4K ship view
+at native resolution, 12.5 -> 10.4 ms with TAAU Quality. Details: [Docs/Roadmap.md](Docs/Roadmap.md).
+
+**2026-12-12 (FSR grids):** AMD FSR now follows AMD's FSR 3.1 sample contract and no longer shimmers on grid block
+seams: one context is reused across upscaling presets with dynamic render sizes, the motion buffer is the sample's
+UV motion, and a 0.25 px motion deadzone removes sub-pixel reprojection noise. Static remote-camera grid
+measurement: TAA 0.5/255, FSR native 3.7 before -> 0.8 after; FSR Quality 0.7. TAAU's history weighting is also
+less history-bound at reduced ratios. Details and test hooks: [Docs/Roadmap.md](Docs/Roadmap.md).
 
 **2026-12-08 (game update):** Space Engineers build **1.211.019** changed the `MyRenderDeviceSettings` constructor;
 `VulkanRender.DefaultSettings` now uses the new parameter order (`settingsMandatory`, then `DRSSettingsPresets`;
@@ -150,7 +169,10 @@ Implemented and verified in game:
   ships pick up green/white ground colour; screen-space reflections are **off by default** and remain an optional
   metal/high-gloss sharpening pass (Low/Medium/High).
 - **TAA** (temporal anti-aliasing, default on, restart required) accumulates sub-pixel-jittered frames: smooth
-  geometry edges, thin lines, alpha-tested foliage and less specular shimmer at about 0.5 ms (4K). Models write
+  geometry edges, thin lines, alpha-tested foliage and less specular shimmer at about 0.5 ms (4K). The scene
+  resolves into **linear HDR** first (IBL/SSR, SSAO, contact shadows, fog, volumetric, OIT); TAA runs there before
+  bloom/exposure/tonemapping, with HDR luminance weighting and an OIT reactive mask so bright highlights and
+  glass/particles do not smear. Models write
   per-object motion vectors (moving ships and rotors), everything else is reprojected from depth. While TAA is on
   MSAA is ignored. **FXAA** still runs after it (optional) with a **Low / Medium / High / Very high** quality slider
   (Medium matches stock). With TAA off, optional **MSAA** 2x/4x/8x smooths block silhouettes (restart required);
@@ -191,14 +213,22 @@ Implemented and verified in game:
   build preview); triangle and custom-projection billboards (rotation hints).
 - **Spotlight shadows** for the nearest shadow-casting spot lights (**Spotlight shadows** 0-8, default 4 = vanilla
   High).
-- **Upscaling** (own temporal upscaler on top of TAA: Quality 67 % / Balanced 59 % / Performance 50 % per axis)
-  and **Sharpening** (AMD CAS) in the Quality tab.
+- **Upscaling** (Quality 67 % / Balanced 59 % / Performance 50 % per axis) with an **Upscaler** choice:
+  built-in TAAU or **AMD FSR**, plus **Sharpening** (AMD CAS) in the Quality tab. On Linux AMD FSR uses the MIT
+  FidelityFX SDK 3.1.6 Vulkan provider (native AA, Quality, Balanced, Performance); on Windows the same bridge can
+  load AMD's unified FSR 2.4 loader, which selects FSR 4.1 on supported GPUs or falls back to FSR 3.1.6. The native
+  library ships in `ClientPlugin/Native/linux-x64` (build: `Tools/Fsr3Vk/build.sh`). The built-in TAAU reconstructs
+  with a 4×4 Catmull-Rom filter and snaps sub-pixel motion to zero; FSR follows AMD's sample contract (UV motion at
+  render resolution, reverse-Z infinite depth, one context reused across upscaling presets with dynamic render
+  sizes). A 0.25 px motion deadzone keeps block seams from shimmering. FSR's own AA/RCAS replaces FXAA on its
+  output; **Sharpening** (AMD CAS) still applies to TAA/TAAU.
 - Game screenshots (F4, world-save and blueprint thumbnails) and a persistent Vulkan pipeline cache.
 
 Known rendering gaps (see the roadmap): sunlit grass ~15-20 % brighter than stock, night ambient/probe reflection a
 little brighter than stock, reflection calibration on large close surfaces. Still open: rock/pebble foliage, LOD1+
 shadow verification, skinned/transparent shadow casters, GTAO, non-ray-traced GI (SSGI/probe grid) and GI on
-grass/decals, FSR 3 library / frame generation, video playback (needs a decoder decision), Windows test pass.
+grass/decals, frame generation (AMD FSR upscaling now runs on Linux; FSR 4 waits for an AMD Linux loader),
+video playback (needs a decoder decision), Windows test pass.
 
 **Fireworks (2026-10-31 evening):** particle effects no longer drop their first frame (emitter slot fix, a likely
 cause of the reported fireworks crash), rainbow fireworks show stock per-particle hue variation, and a particle-pass
@@ -228,7 +258,9 @@ Experimental A2/TLAS tests (default off): `VULKAN_RT_MERGED=1` merges each block
 slower, 15.0 vs 12.0 ms in the cruiser view; `VULKAN_RT_MERGED_MAX` / `VULKAN_RT_MERGED_STABLE` tune it), and
 `VULKAN_RT_CULL=1` culls TLAS instances after a block has been hidden for `VULKAN_RT_CULL_AGE` frames (default 30;
 visibility-age hysteresis; 80.6k -> 45.7k blocks, ~0.2 ms, stable in an 8-frame RT series). Both are awaiting the
-user's in-game check; merged is slower. See `Docs/Roadmap.md`.
+user's in-game check; merged is slower. On-demand BLAS streaming is on by default: `VULKAN_RT_BLAS_AGE=<frames>`
+(default 240) and `VULKAN_RT_BLAS_PREFETCH=<x>` (default 1.5) bound model BLAS VRAM to the RT neighbourhood
+(cruiser view: 918 -> 385 BLAS, 648 -> 331 MB; teleport test: 5 model BLAS / 76 MB). See `Docs/Roadmap.md`.
 More test switches (2026-10-31): `VULKAN_HDR=0/1`, `VULKAN_TONEMAPPER=0/1/2`, `VULKAN_VOLUMETRIC=<0..3>`,
 `VULKAN_VOLUMETRIC_STRENGTH=<x>`, `VULKAN_AO_POWER=<x>`, `VULKAN_AO_SUNLIT=<x>`, `VULKAN_NO_PROBE_PREFILTER=1`,
 `VULKAN_AMBIENT_FORWARD=1`, `VULKAN_PROBE_NO_SUN=1`, `VULKAN_PROBE_NO_AMBIENT=1`, `VULKAN_DEBUG_MODEL=<name part>`
@@ -275,7 +307,7 @@ same settings; VSync/MSAA need a restart. The screen has General / Quality / Lig
 details panel that explains the option under the mouse, **Auto configure** (quality preset from the detected GPU
 type and VRAM), and **Save** / **Cancel** (changes preview live; Cancel, Escape or closing restores them). Only monitor/output and resolution are shared with the vanilla renderer.
 
-Performance: `VULKAN_GPU_PROFILE=1` logs per-pass GPU milliseconds every 5 s, `VULKAN_CPU_PROFILE=1` the render-thread CPU milliseconds per section; shadow caching (`VULKAN_SHADOW_CACHE=0` disables, `VULKAN_SHADOW_STATS=1` logs re-renders) and two-phase occlusion culling (`VULKAN_NO_OCCLUSION=1` disables) are on by default. TAA: `VULKAN_NO_TAA=1` disables it for a run, `VULKAN_TAA_DEBUG=1` shows motion vectors (red: model motion, green: depth reprojection, full brightness = 64 px/frame). Terrain is drawn GPU-driven (shared geometry arena, compute culling, one indirect draw per block); `VULKAN_VOXEL_CPU_DRAW=1` uses the old per-cell CPU draws. `VULKAN_TEST_THIRD_PERSON=1` switches the loaded character to third person (visibility checks). `VULKAN_TEST_SETTINGS=<tab>` opens the settings screen on a tab after loading. Exposure follows the world's postprocess settings with stock histogram eye adaptation; `VULKAN_DEBUG_EXPOSURE=1` logs it, `VULKAN_NO_BLOOM=1` / `VULKAN_NO_FOG=1` remove bloom / fog for comparisons. `VULKAN_DEBUG_CLOUDS=1` logs cloud layers (`=2` draws them solid red). Grid blocks hidden behind other geometry are culled per block on the GPU (`VULKAN_NO_CUBE_CULL=1` disables). Trees and bushes hidden behind geometry are culled per tree (`VULKAN_NO_TREE_OCCLUSION=1` disables). `VULKAN_DEBUG_TEXTURE_LOADS=1` logs every first texture request with its time (finds late loads / pop-in). Transparent model parts (glass) are culled and drawn on the GPU like the opaque ones (`VULKAN_CPU_TRANSPARENT=1` uses the old CPU path). GPU-driven records are relative to a render origin near the camera (re-centred every 8 km; `VULKAN_ABSOLUTE_RECORDS=1` uses absolute positions for comparison). `VULKAN_NO_SHADOW_LOD_SHIFT=1` / `VULKAN_PROBE_FULL_LOD=1` disable the stock per-pass LODs of the far shadow cascades / reflection probe; `VULKAN_GPU_PROFILE=1` also lists periodic spikes. `VULKAN_DEBUG_BILLBOARDS=1` logs billboard counts per stock blend bucket; `VULKAN_TEST_LIGHT=1` switches the helmet lamp on. Dynamic lights are clustered (screen tiles x depth slices; `VULKAN_NO_LIGHT_CLUSTERS=1` disables). Pulsar's `DebugBuild` profile option compiles the plugin without JIT optimisation (CPU ~1.5x slower); use it only for debugging; `VULKAN_LOG_FPS=1` logs the game's
+Performance: `VULKAN_GPU_PROFILE=1` logs per-pass GPU milliseconds every 5 s, `VULKAN_CPU_PROFILE=1` the render-thread CPU milliseconds per section; shadow caching (`VULKAN_SHADOW_CACHE=0` disables, `VULKAN_SHADOW_STATS=1` logs re-renders) and two-phase occlusion culling (`VULKAN_NO_OCCLUSION=1` disables) are on by default. TAA: `VULKAN_NO_TAA=1` disables it for a run, `VULKAN_TAA_DEBUG=1` shows motion vectors (red: model motion, green: depth reprojection, full brightness = 64 px/frame), `VULKAN_TAA_WEIGHT=<0.01..0.5>` overrides the 0.1 history blend, `VULKAN_UPSCALER=taau|fsr` selects the upscaler, and `VULKAN_TEST_PAN=<deg/s>[,<seconds>[,<sway degrees>]]` pans or sways a fixed test camera (lifted 1 m, local character moved 2 km away) for motion/upscaler captures. `VULKAN_TEST_UPSCALERS=1 VULKAN_TEST_STEP=<seconds>` cycles TAA native, TAAU Quality/Balanced/Performance and AMD FSR Native/Quality/Balanced/Performance with an on-screen banner showing measured fps/frame/GPU ms (the diagnostic panel is hidden while the test runs). `VULKAN_FSR_DEBUG=1` shows FSR's internal motion/disocclusion/reactive debug view, `VULKAN_FSR_DEBUG_CHECK=1` enables the SDK's dispatch-contract checks, and `VULKAN_FSR_MOTION_DEADZONE=<px>` tunes the 0.25 px sub-pixel motion deadzone (0 = off). Terrain is drawn GPU-driven (shared geometry arena, compute culling, one indirect draw per block); `VULKAN_VOXEL_CPU_DRAW=1` uses the old per-cell CPU draws. `VULKAN_TEST_THIRD_PERSON=1` switches the loaded character to third person (visibility checks). `VULKAN_TEST_SETTINGS=<tab>` opens the settings screen on a tab after loading. Exposure follows the world's postprocess settings with stock histogram eye adaptation; `VULKAN_DEBUG_EXPOSURE=1` logs it, `VULKAN_NO_BLOOM=1` / `VULKAN_NO_FOG=1` remove bloom / fog for comparisons. `VULKAN_DEBUG_CLOUDS=1` logs cloud layers (`=2` draws them solid red). Grid blocks hidden behind other geometry are culled per block on the GPU (`VULKAN_NO_CUBE_CULL=1` disables). Trees and bushes hidden behind geometry are culled per tree (`VULKAN_NO_TREE_OCCLUSION=1` disables). `VULKAN_DEBUG_TEXTURE_LOADS=1` logs every first texture request with its time (finds late loads / pop-in). Transparent model parts (glass) are culled and drawn on the GPU like the opaque ones (`VULKAN_CPU_TRANSPARENT=1` uses the old CPU path). GPU-driven records are relative to a render origin near the camera (re-centred every 8 km; `VULKAN_ABSOLUTE_RECORDS=1` uses absolute positions for comparison). `VULKAN_NO_SHADOW_LOD_SHIFT=1` / `VULKAN_PROBE_FULL_LOD=1` disable the stock per-pass LODs of the far shadow cascades / reflection probe; `VULKAN_GPU_PROFILE=1` also lists periodic spikes. `VULKAN_DEBUG_BILLBOARDS=1` logs billboard counts per stock blend bucket; `VULKAN_TEST_LIGHT=1` switches the helmet lamp on. Dynamic lights are clustered (screen tiles x depth slices; `VULKAN_NO_LIGHT_CLUSTERS=1` disables). Pulsar's `DebugBuild` profile option compiles the plugin without JIT optimisation (CPU ~1.5x slower); use it only for debugging; `VULKAN_LOG_FPS=1` logs the game's
 own FPS counter (works with the stock renderer too, for comparisons); `VULKAN_DEBUG_VIEW=20/21/22` render flat
 fragments / skip dynamic lights / skip shadow sampling to measure their cost.
 

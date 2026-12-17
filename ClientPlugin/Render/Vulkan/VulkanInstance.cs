@@ -213,7 +213,9 @@ internal sealed unsafe class VulkanInstance : IDisposable
         caps.TextureCompressionBC = features2.features.textureCompressionBC;
         caps.SamplerAnisotropy = features2.features.samplerAnisotropy;
         caps.DrawIndirectFirstInstance = features2.features.drawIndirectFirstInstance;
+        caps.PipelineStatisticsQuery = features2.features.pipelineStatisticsQuery;
         caps.ShaderInt64 = features2.features.shaderInt64;
+        caps.ShaderFloat16 = features12.shaderFloat16;
         caps.IndependentBlend = features2.features.independentBlend;
         caps.UpdateUnusedWhilePending = features12.descriptorBindingUpdateUnusedWhilePending;
         caps.ScalarBlockLayout = features12.scalarBlockLayout;

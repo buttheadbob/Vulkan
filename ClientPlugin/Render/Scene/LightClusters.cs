@@ -7,15 +7,15 @@ using VRageMath;
 
 namespace ClientPlugin.Render.Scene;
 
-// Clustered dynamic lights (Scene/LightClusters.slang): a 32x18 screen-tile x 24 depth-slice grid; each cluster
-// gets a 64-bit mask of the lights overlapping it, and Common/Lighting.slang dynamicLights visits only those lights.
+// Clustered dynamic lights (Scene/LightClusters.slang): a 32x18 screen-tile x 48 depth-slice grid; each cluster
+// gets a mask of the lights overlapping it (64 bits for the primary lights; lights 64..1023 in a second table of 32 words, word 0 = which words are not empty), and Common/Lighting.slang dynamicLights visits only those lights.
 // Before this, every shaded pixel tested every light its actor/cell overlapped (~1.9 ms of the opaque pass at the
 // user's close grid view). VULKAN_NO_LIGHT_CLUSTERS=1 disables it.
 internal sealed unsafe class LightClusters : IDisposable
 {
     private const uint TilesX = 32;
     private const uint TilesY = 18;
-    private const uint Slices = 24;
+    private const uint Slices = 48;
     private const float NearDepth = 0.5f;
     private static readonly bool Disabled = Environment.GetEnvironmentVariable("VULKAN_NO_LIGHT_CLUSTERS") == "1";
 
@@ -34,7 +34,7 @@ internal sealed unsafe class LightClusters : IDisposable
     public LightClusters(GpuContext context)
     {
         this.context = context;
-        clusters = GpuBuffer.Create(context, TilesX * TilesY * Slices * 8ul, VkBufferUsageFlags.StorageBuffer,
+        clusters = GpuBuffer.Create(context, TilesX * TilesY * Slices * (8ul + 128ul), VkBufferUsageFlags.StorageBuffer,
             hostVisible: false);
         clusters.DebugName = "light clusters";
     }

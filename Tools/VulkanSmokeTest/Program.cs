@@ -12,6 +12,7 @@ namespace VulkanSmokeTest;
 // Exercises the plugin's Vulkan device layer the way the game will: an SDL3 window created with
 // SDL_WINDOW_VULKAN (as LinuxCompat does), then instance, surface, device, swapchain and frame loop.
 // Usage: VulkanSmokeTest [--validation] [--seconds N]
+//        VulkanSmokeTest --meshlets [--draws N] [--max-draws N] [--frames N]   (task + mesh path, see MeshletTest.cs)
 //        VulkanSmokeTest --dds <directory>   (parse every DDS file below the directory with the plugin's loader)
 internal static unsafe class Program
 {
@@ -76,6 +77,8 @@ internal static unsafe class Program
 
             using var device = VulkanDevice.Create(instance, surface, null);
 
+            if (Array.IndexOf(args, "--meshlets") >= 0)
+                return MeshletTest.Run(instance, device, args);
             if (shadowTest)
                 return RunShadowPipelineTest(instance, device);
             if (foliageTest)

@@ -72,9 +72,9 @@ public struct FrameConstants
 
     public GpuLight* lights;       // dynamic point/spot lights, 0 when lightCount == 0
     public uint lightCount;
-    public uint pad2;
+    public float prevJitterX;      // previous frame's projection jitter (NDC): its screen-space buffers were rendered
     public float emissiveScale;    // MyPostprocessSettings.Data.BloomEmissiveness
-    public uint pad3;
+    public float prevJitterY;      // with it, so lookups into them add it back (see previousFrameUv)
 
     // Stock back directional lights (fill from the environment/planet).
     public float4 backLight1Direction; // xyz: direction FROM light, w: gloss factor
@@ -203,6 +203,15 @@ public struct FrameConstants
 
     // User tuning lives in the persistent GPU settings buffer (Bindless.renderSettings).
 };
+
+// UV in a buffer the previous frame rendered (ray-traced shadow/GI masks, denoiser history) of a point whose
+// previous-frame clip position came from the *unjittered* prevViewProj: last frame's texels sit at its jittered
+// positions, so the previous jitter is added back (without it the lookup is off by up to half a pixel, differently
+// every frame - wobbling shadow edges and GI).
+public float2 previousFrameUv(FrameConstants frame, float4 previousClip)
+{
+    return (previousClip.xy / previousClip.w + float2(frame.prevJitterX, frame.prevJitterY)) * 0.5 + 0.5;
+}
 
 // 0..1 rain wetness of a camera-relative surface point. Up-facing surfaces get fully wet, walls partly,
 // undersides stay dry; the sky-occlusion lookup is pushed 0.6 m out along the normal so roof tops and walls

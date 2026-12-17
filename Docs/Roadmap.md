@@ -8,8 +8,9 @@
 ## Start here
 
 **Working status (updated 2026-12-12).** The renderer is feature-complete against stock for everything the game
-sends through the render-message boundary except video playback, and goes beyond stock with TAA/temporal upscaling,
-ray-traced shadows/AO/reflections, volumetric lighting, HDR10 output and a tonemapper choice. Linux (RADV, RX 7900 XTX)
+sends through the render-message boundary except video playback, and goes beyond stock with TAA/temporal upscaling
+(including AMD FSR 3.1 on Linux), ray-traced shadows/AO/reflections, volumetric lighting, HDR10 output and a
+tonemapper choice. Linux (RADV, RX 7900 XTX)
 is the only tested platform. The plugin currently builds and starts against Space Engineers build **1.211.019**
 (2026-12-08 game-update compatibility fix, see the session log). Vulkan **1.3** remains the API target: the Vortice
 binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only functionality (see
@@ -17,6 +18,97 @@ binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only 
 [User check list](#user-check-list); the history of every session is in the [Session log](#session-log).
 
 **What was worked on last.**
+- 2026-12-17 (unattended; FSR fixed - it now beats TAA at rest and matches it in motion): the FSR integration had
+  **four real bugs**, found with a new consecutive-frame capture (`VULKAN_SCREENSHOT_INTERVAL=0`) + motion-compensated
+  shimmer metric, the legible FSR debug view and the Khronos validation layer: (1) the C# `FfxSurfaceFormat` numbers
+  were off by one from R10G10B10A2 on, so FSR read our **motion vectors as A2B10G10R10, depth and exposure as
+  R8G8_UINT and the reactive mask as R16_SNORM** (every MV was garbage: the "shimmer/softness" was FSR rejecting
+  history); the bridge ABI now carries `VkFormat` and the SDK's `ffxGetSurfaceFormatVK` translates it; (2) the SDK
+  backend's `findMemoryTypeIndex` kept the *last* device-local type = RADV's `DEVICE_COHERENT|UNCACHED_AMD` type: all
+  FSR textures were uncached (FSR native 2.8 -> **1.40 ms** at 4K after the fix); (3) the **Lanczos LUT** history
+  reprojection blurred every frame on Linux (static unjittered output at 57 % of the input's gradient energy, 2x2
+  block look) - the blobs now use the exact Lanczos (type 0; 16 % steadier in motion than the type 2 polynomial);
+  (4) the shim's shared images lacked
+  TRANSFER_DST (FSR clears the reconstructed depth every frame). Also: SDK GLSL declared `rw_luma_history` rgba8
+  (patched to rgba16f), FSR inputs now have compute-stage barriers, **velocity factor default 0** (SDK 1 drops the
+  history weight to 0.15 above 0.5 px/frame motion), new `fsr3_set_constant` tuning hooks, glass goes to a new
+  **transparency & composition mask** (glass-only revealage target in the glass OIT pass) and only
+  particles/billboards are reactive (also improves TAA through windows). Result (4K grid, 32-frame repeats):
+  **at rest** FSR residual 0.03 vs TAA 0.12, sharpness 2.95 vs 2.63; **2 deg/s pan** FSR residual 2.17 vs 2.00,
+  sharpness 8.19 vs 7.81 (per unit sharpness 0.265 vs 0.256 = parity). Validation clean. Details: session log.
+  Same session: **firework wash-out** root cause (probe faces were shaded with the full light list; the probe's last
+  mip is every pixel's ambient, and a stock firework light is intensity 350-500 / range 160 m) -> probe lights
+  clamped to lamp-block range (`SceneLights.ProbeLampMax` 10, `VULKAN_PROBE_FULL_LIGHTS=1` = old), OIT average
+  sanitised (fp16 Inf/NaN), exposure histogram now includes the OIT layer (stock measures after transparency),
+  volumetric lamp in-scatter capped; **shadows**: RT sun mask was effectively point-sampled (bilinear result always
+  overwritten) and looked up without the previous frame's jitter -> fixed (static grid temporal residual -15 % TAA,
+  -33 % FSR), texel/slope-scaled cascade bias, spot maps skipped for spots with readable RT shadows; **thrusters**:
+  new procedural volumetric plume pass (`ThrusterPass`, `Shaders/Scene/Thruster.slang`) replaces the stretched
+  billboard sprites (tuned in game: tapering flames, hot core, Mach rings, soft hull/ground intersection).
+  Later the same day: **FSR upscaling sharpening** setting (RCAS 0.8 default when FSR upscales: Quality now matches
+  TAAU's in-motion stability and is within 2.4 % of its sharpness); **optimisation** of the 4K cruiser view 23.3 ->
+  ~19.0 ms GPU (model depth pre-pass: shaded fragments 12.6M -> 2.1M; checkerboard RT GI 2.56 -> 2.01 ms; cheaper GI
+  sun rays and volumetric shadow taps; RT mask lamp work only where a traced lamp reaches); terrain shadow map
+  re-renders on voxel changes instead of every 240 frames. Rejected with numbers: two-layer shadow cascades,
+  checkerboard RT AO (opt-in `VULKAN_AO_CHECKER=1`), terrain pre-pass (overdraw only ~1.15x). Then A3's first
+  step: the depth-pyramid occlusion test was far too conservative (interior blocks behind the hull passed it):
+  triangles 17.7M -> 11.4M, cruiser view ~19.0 -> **17.9 ms**, user's TAAU Quality 12.5 -> 11.3 ms; plus per-block LOD
+  and vertex-cache ordering (small); tonemap calibration hoisted to the CPU (AgX: 0.48 -> 0.11 ms); spot shadow
+  maps cached (0.31 -> 0.13 ms); volumetric lamps integrated per light chord (0.58 -> 0.33 ms); **cached sun cascades
+  now re-bake when blocks change or stop moving** (origin bug). User settings 12.5 -> **10.4 ms** GPU. Render
+  thread 5.47 -> **~1.5 ms** (terrain depth-only views drew ~3300 per-material parts -> merged runs; RT material
+  variants of every skinned actor re-resolved every 20 frames -> only pending ones, 15-20 ms hitches gone; light list
+  read back from write-combined upload memory -> stack buffer); GPU spikes from needless block-job rebuilds removed
+  (occlusion-draws 2 ms spikes gone). **Meshlet prototype (`VULKAN_MESHLETS=1`): its task stage hung
+  RADV and crashed the desktop session on 2026-12-17 09:01. Two shader faults found and fixed the same day and guards
+  added (A3 in the plan), bit-exact on the software driver, but NOT yet run on the real GPU again: only with the user
+  present, never unattended.**
+  Mesa 26.0.8 -> 26.2.4 and kernel -42 -> -48 were installed afterwards: **new baseline** at the user's settings
+  10.13 ms GPU (earlier numbers are from the old driver; do not compare across). Next: compute cluster culling instead of task shaders (A3) / A4.
+- 2026-12-12 (AMD FSR correct usage + grid shimmer, uncommitted): FSR now follows AMD's FSR 3.1 sample contract.
+  **One context** is created for the backbuffer (max render = max upscale) and reused with per-dispatch render
+  sizes, so Quality/Balanced/Performance switches do not recreate the effect or drain the device; it is rebuilt
+  only when the backbuffer or the required max render size grows. `MotionFill` writes the sample's **UV motion**
+  (previous UV minus current UV) and the dispatch passes `motionVectorScale = render size`; the real **vertical
+  FOV**, `cameraNear = FLT_MAX` / `cameraFar = near` for the reverse-Z infinite projection, and the **frame
+  delta** are passed. The bridge enables the SDK's **debug checking** (`VULKAN_FSR_DEBUG_CHECK=1`). The grid
+  stationary FSR shimmer was traced with a **static remote camera** to sub-pixel depth/jitter reprojection
+  noise: a **0.25 px motion deadzone** in MotionFill (and in TAAU's history reprojection) removes the stationary
+  case. Grid-region static frame-to-frame delta: TAA 0.5/255, FSR native before 3.7, after 0.8; FSR Quality 0.7;
+  TAAU Quality 0.4. TAAU's current-frame weight floor is 0.5 (was 0.15) so the history no longer dominates at
+  59 %. FSR skips FXAA (its own AA/RCAS); the pass still runs for chromatic aberration/vignette. Measured 4K
+  cruiser view (FSR / total GPU): native AA ~2.8/24.4, Quality ~1.5/15.2, Balanced ~1.3/13.7 ms vs ~22 ms for
+  native TAA. Test matrix: `VULKAN_TEST_UPSCALERS=1 VULKAN_TEST_STEP=20`; `VULKAN_FSR_DEBUG=1` shows FSR's
+  internal debug view; `VULKAN_FSR_MOTION_DEADZONE=<px>` overrides the 0.25 px deadzone. Windows will use the
+  same bridge ABI with AMD's FSR 2.4 loader (FSR 4.1 / 3.1.6 selection); Linux FSR 4 waits for AMD. Bridge
+  sources/build: `Tools/Fsr3Vk/`.
+  **Live check failed (2026-12-12, user):** FSR Native AA is visibly softer than TAA and still shimmers on
+  grid block/glass edges in motion; the deadzone only masked the stationary sub-pixel case. `VULKAN_TAA_DEBUG=2`
+  shows the hull **does** write model velocity (green = 1) with ~0 motion at rest, so the remaining gap is FSR
+  3.1's native reconstruction/accumulation (Lanczos current frame plus a much higher current-frame weight than
+  TAA's 10 %), not missing motion vectors. A live FSR Native AA run also hit a RADV **GPUVM fault at address 0
+  / device lost (`vkQueueSubmit2`, hard recovery)** after ~4 minutes; not isolated yet (could be FSR or RT/BLAS).
+  **FSR Native AA is not the default and is not considered finished.** TAA remains the native AA path; FSR
+  upscaling remains available but should be treated as experimental. The user's config was restored to TAAU
+  Quality after the failed live check. **Superseded 2026-12-17:** the root causes were integration bugs (wrong
+  surface formats, uncached memory, LUT blur), all fixed - see the entry above.
+- 2026-12-12 (B1 HDR split + TAAU reconstruction, uncommitted): `CompositePass` is split into `resolveMain`
+  (scene-linear HDR: IBL/SSR, SSAO, contact shadows, fog, volumetric, OIT) and `tonemapMain` (bloom, exposure,
+  HDR tonemapping/grading, output expansion). TAA now runs on the **linear HDR resolve before tonemapping**, with
+  exposure-tonemapped luminance weighting, an **OIT reactive mask** and display-referred debug passthrough. 4K GPU
+  marks: resolve 0.69 ms, taa 0.25 ms, tonemap 0.42 ms (the old combined composite+TAA was ~1.35 ms); SDR, HDR,
+  TAA-off and debug view 43 verified without validation/device faults. TAAU reconstruction changed from a 3×3
+  Gaussian to a **4×4 Catmull-Rom** filter: Balanced edge energy 7.98 → 9.16 against native 11.78, TAA 0.21 → 0.26
+  ms. Both changes are uncommitted. B2's `IUpscaler` contract followed, then B3: the Linux FSR 3.1 provider is
+  integrated (see the entry above); the Windows unified FSR loader remains the follow-up.
+- 2026-12-12 (BLAS streaming + compaction, uncommitted): model BLAS builds are now **on demand for actors inside the
+  RT/prefetch range** (`VULKAN_RT_BLAS_PREFETCH`, default 1.5×), with **LRU/time eviction** (`VULKAN_RT_BLAS_AGE`,
+  default 240 frames) and re-enqueue when near again. Terrain cell BLASes now use the same delayed compaction path
+  as model BLASes. Measured on the cruiser view: **918 → 385 BLAS, 648 → 331 MB**; teleporting to another grid
+  dropped the model set to **5 BLAS / 76 MB** (terrain retained) with no faults. Negative experiments (all reverted):
+  per-instance RT LOD (no GPU win, +CPU/memory), TLAS update mode (slower), persistent TLAS input table (no CPU win).
+  TAA min/max history clamp is uncommitted and improved the TAA-vs-clean image delta; TAAU is frozen; next step is
+  B1/FSR input contract.
 - 2026-12-12 (.NET 10 hot-path pass): instance-buffer uploads now stage a `ReadOnlySpan<byte>` directly (the old
   `byte[]` `ToArray()` per cube/generic update is gone), and the CPU cube transform/paint snapshot is built only
   when `VULKAN_RT_MERGED=1`. Uses `CollectionsMarshal.AsSpan`, `MemoryMarshal.AsBytes/Cast` and a 64-byte
@@ -58,8 +150,8 @@ binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only 
   user's saved character view = run with NO pose (character camera, primary); for a head-free view of the same spot use
   `VULKAN_TEST_POSE=<pose of the character eye>` + `VULKAN_TEST_POSE_AWAY=300`; vanilla at the same pose with `<Renderer>DirectX11</Renderer>`.
   **Open (priority):** (1) our scene is grey/darker where vanilla is blue-teal lit and ~1.3-1.7x brighter (colour of ambient/lamp response; the
-  RT GI negative term takes ~25 % of the ambient everywhere - check against RTAO double counting); (2) only the 64 nearest of ~300 lights are
-  uploaded (cut ~27 m): needs index-list clustering beyond 64 (masks are 64-bit in cull, clusters, volumetric, RT mask); (3) white panels
+  RT GI negative term takes ~25 % of the ambient everywhere - check against RTAO double counting); (2) ~~only the 64 nearest of ~300 lights are
+  uploaded~~ (done 2026-12-17: 1024 lights in two tiers, see "Dynamic lights"); (3) white panels
   have weaker normal-map relief than vanilla and the cyan door glow is missing; (4) walking stutter and the AO on/off colour flip are
   unverified; (5) NVIDIA test machine for DLSS (question to the user, unanswered). Then continue the dependency-ordered plan with **A2**.
 - 2026-11-03 (performance + noise session, user present): the user's saved ship-bridge view ran at 7 fps with reflections High,
@@ -124,9 +216,9 @@ binding is generated from Vulkan 1.4 headers, but the renderer uses no 1.4-only 
    LOD1+ shadow verification, skinned/transparent shadow casters, rock/pebble foliage, near-cascade static shadow re-render spike,
    probe/shadow/sky voxel views still on the CPU draw path (also not spherized), the shafts-only volumetric (no uniform haze).
 4. **Large plan items not started** (see [Agreed plan: beyond stock](#agreed-plan-beyond-stock-2026-10-30)): DDGI probes / ReSTIR GI,
-   virtual geometry (clusters, grid proxies, continuous LOD, visibility buffer), async compute queue, FSR 3 library / frame
-   generation / dynamic resolution, frame graph, texture streaming and VRAM budgets, CPU SIMD pass. Performance: ~17-20 ms at 4K in the
-   grid view (opaque models ~5 ms, shadows ~2 ms, TLAS 1.5 ms) vs stock ~13 ms.
+   virtual geometry (clusters, grid proxies, continuous LOD, visibility buffer), async compute queue, FSR 3 **frame generation**
+   (FSR 3.1 SR is in; verify moving-grid motion vectors), frame graph, texture streaming and VRAM budgets, CPU SIMD pass.
+   Performance: ~17-20 ms at 4K in the grid view (opaque models ~5 ms, shadows ~2 ms, TLAS 1.5 ms) vs stock ~13 ms.
 5. **Blocked on the user:** video playback (needs a decoder decision: own FFmpeg/Media Foundation or a LinuxCompat API),
    and the Windows test pass (needs a Windows machine). **.NET Framework / Pulsar Legacy support is dropped for good
    (user, 2026-11-03)**: net10 only.
@@ -159,7 +251,9 @@ explain why things are the way they are but are **not** a to-do list.
 
 **User preferences / rules (all sessions):**
 - Never run git commands. The user commits and pushes.
-- Do all work directly in this session: **no subagents and no task tool**.
+- Do the main work directly in the session. **Update 2026-12-17 (user): "use fable where needed, this is a complex
+  project"** - Fable sub-agents may be used for complex read-only analysis/design (they must not edit the repo,
+  build, run the game or use git; the main session integrates and tests).
 - Never guess. Verify claims against the decompiled source, the shipped shaders or official docs; when a
   runtime behaviour is unknown, instrument it instead of assuming.
 - If there is a problem to diagnose, add console logging (`RenderLog.Info/Warning/Error`, which prefixes
@@ -181,6 +275,7 @@ explain why things are the way they are but are **not** a to-do list.
 | Khronos validation (local package, no root) | `apt-get download vulkan-validationlayers`, then `dpkg-deb -x <deb> /tmp/vklayer`; run with `VK_LAYER_PATH=/tmp/vklayer/usr/share/vulkan/explicit_layer.d LD_LIBRARY_PATH=/tmp/vklayer/usr/lib/x86_64-linux-gnu VULKAN_VALIDATION=1 VULKAN_VALIDATION_GPU=1`. GPU-AV adds shader access checks; use `AMD_DEBUG=hang RADV_DEBUG=zerovram` for a RADV fault dump. |
 | Vulkan smoke test (no game) | `dotnet run --project Tools/VulkanSmokeTest -- [--validation] [--seconds N] [--shadow]` — opens an SDL3 window, runs the plugin's device layer; `--shadow` creates the depth-only shadow pipeline |
 | Shadow debug / validation | `VULKAN_SHADOWS=1` enables the opt-in shadow pass; `VULKAN_DEBUG_VIEW=6` shows the per-fragment shadow factor, `9` shows the raw shadow map. `VULKAN_DEBUG_LOOKAT=<model or *>`, `VULKAN_DEBUG_DARK=1`, `VULKAN_DEBUG_TOP=1`, `VULKAN_DEBUG_DISTANCE=<m>` position the debug camera. |
+| Mesh-shader test (no game, software driver) | `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json VULKAN_ALLOW_CPU=1 VULKAN_MESHLETS=1 VULKAN_NO_RT=1 dotnet run --project Tools/VulkanSmokeTest -- --meshlets [--draws N] [--max-draws N] [--frames N] [--mesh-spirv file]` — vertex vs task+mesh depth, bit-exact |
 | DDS loader survey | `dotnet run --project Tools/VulkanSmokeTest -- --dds ~/.local/share/Steam/steamapps/common/SpaceEngineers/Content/Textures` (expect 1 failure: a PSD misnamed `.dds`) |
 | Run the game | `cd ~/.local/share/PulsarRelease && ./Interim.bin -sources` (Pulsar **v2.4.3** official release). Steam launch option alternative: `/home/sentorx/.local/share/PulsarRelease/Interim.bin %command% -sources` with Proton disabled. Pulsar recompiles the plugin from `~/Development/Vulkan` when files change (debug build). |
 | Frame capture | Run with `VULKAN_SCREENSHOT=/tmp/x.png VULKAN_SCREENSHOT_DELAY=25` (env vars); the renderer writes one PNG after the delay. View it with the Read tool. This is how to verify rendering without the user. |
@@ -226,7 +321,7 @@ Pulsar client plugin, that:
 | Vulkan | **Vulkan 1.3** required and remains the target (2026-12-12 review). Binding: **Vortice.Vulkan 3.3.0** (`<NuGetReferences>` in `Vulkan.xml` + `PackageReference` in csproj); the binding is generated from Vulkan 1.4.363 headers, but the renderer uses no 1.4-only functionality. Do **not** require Vulkan 1.4: it raises the hardware/driver bar (Windows is still untested) for no measured gain; adopt specific 1.4-promoted features as extensions with capability checks and a 1.3 fallback when a measured benefit exists. Uses the system loader. Required device features: dynamicRendering, synchronization2, timelineSemaphore, bufferDeviceAddress, descriptor indexing set, shaderDrawParameters, textureCompressionBC, samplerAnisotropy, VK_KHR_swapchain. Software rasterizers (llvmpipe) are rejected. |
 | Code paths | One path. **No DXVK interop**, no D3D11 hybrid. |
 | Shaders | Written by us in **Slang** (`Shaders/*.slang`, modules + `import`, generics/interfaces instead of define permutations, real pointers for buffer device addresses). Compiled offline by `Tools/ShaderCompiler` with the pinned official `slangc` (v2026.20) into one SPIR-V module per file (all entry points), committed as generated `ReadOnlySpan<uint>` data plus entry-point name constants in `ShaderBytecode.g.cs`. Keen's shaders are an algorithm reference only, never copied or redistributed. (DXC/HLSL was tried first; switched to Slang 2026-10-17 at the user's request for cleaner, more modern code. Vortice.Dxc is broken on Linux: UTF-16 vs 4-byte wchar_t.) |
-| Upscaling / frame generation | **Reopened 2026-11-03 (user): support every vendor's option behind one `IUpscaler` abstraction** - own TAAU (exists), AMD FSR (FidelityFX SDK, MIT), NVIDIA DLSS Super Resolution + DLAA, optionally Intel XeSS-SR; frame generation via FSR 3 FG (all GPUs) first, DLSS FG later. Earlier rule "no DLSS (no NVIDIA licences)" is superseded: the DLSS runtime is redistributable under NVIDIA's licence terms (ship only the runtime library + licence text; **verify the SDK `LICENSE.txt` and programming guide section 9.5 before shipping**). The dev machine is AMD: DLSS/XeSS paths cannot be tested here and need NVIDIA/Intel hardware or a tester. FSR 4 (ML) licence unverified; FSR 3 Vulkan backend availability must be checked in the current FidelityFX SDK. XeSS-FG/XeLL are DX12-only per Intel's table. |
+| Upscaling / frame generation | **Reopened 2026-11-03 (user): support every vendor's option behind one `IUpscaler` abstraction** - own TAAU (exists), AMD FSR (FidelityFX SDK, MIT), NVIDIA DLSS Super Resolution + DLAA, optionally Intel XeSS-SR; frame generation via FSR 3 FG (all GPUs) first, DLSS FG later. Earlier rule "no DLSS (no NVIDIA licences)" is superseded: the DLSS runtime is redistributable under NVIDIA's licence terms (ship only the runtime library + licence text; **verify the SDK `LICENSE.txt` and programming guide section 9.5 before shipping**). The dev machine is AMD: DLSS/XeSS paths cannot be tested here and need NVIDIA/Intel hardware or a tester. FSR 4 (ML) licence unverified; the open FSR 3.1.6 Vulkan provider is built and working on Linux (2026-12-12), while AMD's unified loader/FSR 4 selection currently ships as signed Windows DLLs only (`ffx_api_loader.h` rejects non-Windows). XeSS-FG/XeLL are DX12-only per Intel's table. |
 | Linux window | Provided by the **LinuxCompat** plugin (SDL3), a Pulsar core plugin on Linux. **Detected at runtime** (reflection), not a `<DependencyIds>` entry (that would force it on Windows players too). |
 | Hook timing | `IPlugin.Init` is too late (device exists by then). Harmony patches in category `VulkanEarly` are applied from `Preloader.Finish()`, which Pulsar runs before `Game.StartSpaceEngineers` (verified in Pulsar source and in game). |
 | Safety | Renderer choice is a config option (restart required). If the Vulkan probe fails, the stock D3D11 renderer starts. If device creation fails later, the config is switched to DirectX11 and a `MyRenderException` explains to restart. |
@@ -254,16 +349,18 @@ Pulsar client plugin, that:
 | User settings | All lighting/exposure/bloom sliders live in a persistent one-element `GpuRenderSettings` storage buffer (set 0 binding 3) once per device, not in per-frame constants. `Config.PropertyChanged` only sets a dirty flag; the render thread uploads the 48-byte block when it changes. Shaders read `renderSettings[0]` (sun/ambient/specular/metalness, emissive/lights/reflection/screen, exposure/bloom). Slider tuning has no per-frame CPU reads or transfers; the frame limit and diagnostics visibility are polled per frame. Defaults: Exposure 1.0 (= vanilla eye adaptation), Specular 1, Reflections 1, Sun/Ambient/Metalness/Emissive/Lights 1, Screen 4, Bloom 1.0 (= the world's stock BloomMult/threshold). **SSR** is off by default; **Reflection close/far distance**, **far blur**, **minimum blur** and **update blend** are live; Voxels are always enabled; there is no user toggle. **Light distance** (150-1000 m) and **Shadow distance** (50-1000 m, default 250) are separate render-thread settings; the former controls dynamic-light culling and the latter controls the sun cascades. Optional **Supersampling** (1.0-2.0, default 1.0, under Advanced) sizes the scene targets while the composite resolves them to the backbuffer. FXAA follows the game's Graphics > Anti-aliasing setting (None/FXAA), with a **Low/Medium/High/Very high** quality slider; Medium matches stock preset 29, High uses preset 39 and Very high extends it with more search steps and lower edge thresholds. |
 | Uploads | Dedicated transfer queue + timeline semaphore when the device exposes a transfer family different from graphics (RADV: family 1); resources use concurrent sharing so copies need no ownership transfer. The graphics submission waits on the batch timeline value (`FrameLoop.EndFrame`), so the copy engine overlaps the previous frame and the CPU never spins. No separate queue: copies fall back into the graphics command buffer. Model GPU building and staging run on workers (max 3); textures are finished on the render thread under a 4 ms/frame budget. |
 | GPU buffers | No UBOs by design: per-frame/per-draw constants go through push constants plus host-visible transient buffers read via buffer device addresses (the modern SSBO style). Persistent device-local buffers hold model vertices/indices, instance data, textures and the skinned streams; a small host-visible `GpuRenderSettings` storage buffer (set 0 binding 3) holds user tuning and is written only on changes. Compute writes/reads (skinning, palette, culling) use the same BDA path. Indirect buffers are host-visible storage buffers with `Indirect` usage. Storage images/RW buffers and acceleration structures are still reserved for OIT, GI/RT. |
-| BLAS/TLAS hierarchy | **One small model/LOD BLAS shared by all block/tree instances; one TLAS instance per block/tree.** This is the "many instances, low triangle count" case from the BLAS/TLAS guidelines, and it measured faster than the per-actor merged BLAS (15.0 vs 12.0 ms in the cruiser view). Batch only **unique static meshes**, not instanced block models: merging identical instanced geometry duplicates it and loses shared-BLAS cache/traversal. TLAS culling with visibility-age hysteresis is a ~0.2 ms optional experiment, default off. |
+| BLAS/TLAS hierarchy | **One small model/LOD BLAS shared by all block/tree instances; one TLAS instance per block/tree.** This is the "many instances, low triangle count" case from the BLAS/TLAS guidelines, and it measured faster than the per-actor merged BLAS (15.0 vs 12.0 ms in the cruiser view). Batch only **unique static meshes**, not instanced block models: merging identical instanced geometry duplicates it and loses shared-BLAS cache/traversal. BLASes are **built on demand for actors inside the RT/prefetch range and evicted when unseen** (`VULKAN_RT_BLAS_AGE` / `VULKAN_RT_BLAS_PREFETCH`), and terrain/model BLASes are compacted; the cruiser view dropped 918→385 BLAS and 648→331 MB. TLAS culling with visibility-age hysteresis is a ~0.2 ms optional experiment, default off. |
 | Bloom | **Historical (superseded 2026-10-30/31 by the stock bright pass, BloomMult and quarter-res blur; slider default is 1.0 = vanilla).** First version: half-resolution HDR bright pass (threshold 1.0, soft knee), separable 9-tap Gaussian blur, added in `Composite.slang` with a user `BloomScale` (default 0.2). Stock's multi-scale prefilter/cascaded blur and exposure-aware strength are not matched yet. |
 | GPU-driven opaque draws | Opaque, non-skinned actors (including instanced cubes and **static groups**) use a **persistent** `GpuScenePart` buffer (material + vertex/index BDAs + index range, built on actor/model/material changes), persistent per-LOD ranges, and a persistent per-actor LOD-state buffer. Per frame the CPU uploads only actor world/colour/bounds/instance state; `Scene/Culling.slang` runs one thread per actor, selects the LOD with the stock distance formula + 10% hysteresis, sphere-tests 5 normalized planes + `MaxViewDistance`, then appends one command + 184-byte draw data per part to a cull/no-cull bucket: `[counter u32][commands @64, 16 B]` followed by draw data. Static groups are expanded into one actor record per local matrix sharing the same ranges. The indirect command is **non-indexed** (`vertexCount=indexCount`); the vertex shader fetches the model index from the draw data's index buffer BDA and then the vertex. `SV_DrawIndex` selects the draw data; the fragment gets the same material through a flat draw-index varying. `push.drawData == 0` selects the direct push path, so one `Model.slang`/pipeline serves both. |
 | Per-actor GPU state | Opaque actor state is cached as **absolute** `GpuSceneActor` records (transposed world, bounding sphere, origin, LOD distances, instance address/range, flags/visible) built once per part-cache rebuild and updated only for dirty actors. `SceneActors` tracks dirty actors (world/visibility/instance range/local AABB), marks a parent's subtree on transforms, caches resolved world matrices per `transformRevision`, and keeps small `Skinned`/`VisibilityUpdates` lists. Per frame the render thread copies the record array to transient GPU memory (camera movement costs nothing) and `Scene/Culling.slang` subtracts the camera position for distance/frustum/draw data. This removed the previous per-frame loop over all ~9.6k actors (prepare 5.4 ms -> 0.2-1.0 ms; frame ~8.9 ms -> ~1.8-2.9 ms). |
 | Asset preload | `PreloadTextures`/`PreloadModel(s)`/`PreloadMaterials` start background decodes/parses immediately (mapping TextureType to the sampling kind), so GPU buffers/images are created during the loading screen rather than on first draw. Model texture dependencies also start when each model is parsed. `UnloadTextures` frees matching entries/slots (in-flight decodes are discarded) and `DeprioritizeTextures` is a no-op (no streaming priorities). `AddRuntimeModel` builds a one-LOD GPU mesh from `MyModelData`, resolves section material names through the model-material table, and registers the name (plus a `ReplacedModel` alias). |
 | Exposure / emissive | **2026-10-30: the world's `UpdatePostprocessSettings` is now actually used (it was cached but ignored) and exposure is a compute port of stock histogram eye adaptation - see the session log; the text below is historical.** `UpdatePostprocessSettings` is cached. `Post/Exposure.slang` samples the HDR scene on a sparse grid, averages log-luminance, applies the shipped `CalculateExposure` (`LuminanceKeyValueCendos`) and writes a 1x1 R32F exposure texture; the composite samples it and applies Hable with the world's `WhitePoint`. The 0.025 calibration was removed (it made the world ~40x too dark); a user `ExposureScale` multiplier is applied and clamped to [0.02, 4]. Default is now 1.0 (vanilla match, 2026-10-30). Emissive radiance is `albedo * extras.y * Emissivity * BloomEmissiveness` (albedo already includes `1-metalness`); the test world uses `BloomEmissiveness=120`, which is what makes battery LEDs read in shadow. Full histogram eye adaptation, temporal smoothing and stock multi-scale bloom are still missing. |
 | LCD budget | Linux's platform renderer reports no generated-texture memory budget. `LcdMemoryBudgetPatch` sets `MySessionComponentPanels.m_memoryBudget` to 1 GiB after init; otherwise the panel manager's visible counter never reaches its threshold, `IsInRange` stays false, and every powered LCD keeps the default "Online" texture. |
-| Dynamic lights | `CreateRenderLight`/`UpdateRenderLight` are cached per ID. Light positions, point offsets and spot directions are **block-local**, so `SetParentCullObject` supplies the parent cull object and the parent world matrix is applied before upload; this is the stock owner-world transform. Each frame the 64 nearest point/spot lights (by camera distance) are uploaded camera-relative (`GpuLight`, 64 B) through the transient allocator; `FrameConstants` carries the pointer/count. Per-light color (intensity already multiplied), range, falloff, gloss factor, diffuse factor and spot aperture are honored; the stock hard/diffuse attenuation and hard spot clip are applied, with the gloss factor feeding roughness and material AO. Never populated/zero-intensity lights contribute nothing. Shadows, glare/flares and stock tiled light culling are not implemented. |
+| Dynamic lights | `CreateRenderLight`/`UpdateRenderLight` are cached per ID. Light positions, point offsets and spot directions are **block-local**, so `SetParentCullObject` supplies the parent cull object and the parent world matrix is applied before upload; this is the stock owner-world transform. Each frame up to 1024 lights are uploaded camera-relative (`GpuLight`, 80 B) in **two tiers** (2026-12-17, `SceneLights`), ordered by distance / range, with lights that cannot reach the view ranked 3x farther: the first 64 keep stable slots and everything stored as 64 light bits (ray-traced shadows, per-draw masks, volumetrics, reflections); the rest are shaded through the light clusters only (second table of 32 words per cluster, word 0 = words in use), unshadowed, and dropped when they cannot reach the view. `VULKAN_MAX_LIGHTS=64` = primary tier only (A/B); `FrameConstants` carries the pointer/count. Per-light color (intensity already multiplied), range, falloff, gloss factor, diffuse factor and spot aperture are honored; the stock hard/diffuse attenuation and hard spot clip are applied, with the gloss factor feeding roughness and material AO. Never populated/zero-intensity lights contribute nothing. Shadows, glare/flares and stock tiled light culling are not implemented. |
 | Particles | All stock effects (2026-10-31; before: `WM_*` weather only), stock lifecycle + `ParticleEffectRemoved` output. The game's `CreateParticleEffect` / `UpdateParticleEffect` state and `FillDataComplete`/`FillData` feed stable emitter slots; a compute ring pool (409,600) emits/simulates and a forward post pass samples the stock particle atlas through bindless textures. Current model: world-fixed positions (camera-relative storage with stock camera-delta subtraction), emitter rotation and gravity rebuilt from local planet gravity (`MyGravityProviderSystem.CalculateTotalGravityInPoint` + `MatrixD.CreateFromDir`), the sprite basis is the stock camera up (planet-up made the texture spin on pitch). The view-projection rows uploaded to the particle shaders must be the **transposed** row-vector matrix (fixed 2026-10-29; the untransposed rows warped particles with camera rotation). Orientation fix verified by the user (2026-10-29). Pool: stock-style GPU dead list + ping-ponged alive lists; state/emitter/texture tables live in per-frame transient memory (no CPU overwrite of in-flight data). Particles are depth-tested soft particles by default (stock `CalcSoftParticle` + camera fade against the resolved depth; `VULKAN_SOFT_PARTICLES=0` disables). Weather fog is scaled by the **Weather fog** slider (default 0 = off, user request). **Sky occlusion:** `SkyOcclusionMap` renders voxels depth-only into a 1024² camera-relative reverse-Z orthographic map along planet up (256 m square, ±300 m, texel-snapped, only while effects exist); `simulateMain` kills particles with an occluder more than 1 m above them (`IsSkyOccluded`). Grids are in the map too (probe-bucket cull via `DispatchProbe` with the orthographic camera, trees excluded, drawn with the always-built cull-none `sky-occlusion-models` shadow-style pipeline). The particle compute must bind the bindless set for the compute bind point. Planned: stock weather (base-game weather definition + unmodified stock `WM_*` effect, fingerprinted against `Particles_Weather.sbc`) renders with our own procedural shader rain/snow; modded or altered effects keep this stock-data path. Particles composite in the weighted OIT targets like stock (2026-10-31, `fragmentOit`); stock hue variation and emit motion interpolation are ported, and motion-interpolated trails are densified beyond stock. |
 | Text / UI | **GPU text is implemented for the main target**: font atlas pages stay in the bindless array; a GPU font buffer holds codepoint→glyph metrics (cmap, advances, page/rect, kerning) uploaded once at font creation. `TextLayout.slang` shapes/lays out text from strings + style parameters into glyph `SpriteInstance` records (newlines, alignment, kerning; wrapping is not yet in the shader) and the sprite pipeline draws them. The CPU uploads run descriptions and strings each frame (per-frame caching is not implemented yet). HUD, chat, notifications and the diagnostics overlay all use this path; the diagnostics panel/graph rectangles and 60 s history sampling are CPU-side, its text is GPU. Offscreen LCD text keeps the CPU `RenderFont.DrawString` fallback; complex-script shaping is out of scope. |
+| Thruster flames | (2026-12-17) Procedural volumetric exhaust (`ThrusterPass`, `Shaders/Scene/Thruster.slang`) instead of the stock stretched sprites: one bounding quad per jet + nozzle-glow disc, ray clipped to the jet and the scene depth. **Hydrogen / atmospheric / other** (`integratePlume`): front-to-back march of a domain-warped, noise-eroded flame with a tip-body-core colour ramp, standing shock diamonds, idle sway (straight from 70 % thrust). **Ion** (`integrateBeam`): smooth plasma beam (thin core + blue sheath), no flame noise; touching nozzles of one thruster merge into one wide sheet (`BuildJets`). Noise scroll is integrated per thruster on the CPU. Weighted OIT in the main view, additive in the probe. Glow at stock's level (also at zero thrust); light at the flame with stock's intensity. Glare (`FlameFlare`) still open. |
+| AMD FSR bridge | (2026-12-17) The bridge ABI passes **VkFormat** (the SDK translates it); the SDK backend never uses AMD coherent/uncached memory; history reprojection uses the exact Lanczos (type 0: the LUT blurred on Linux, the type 2 polynomial is 16 % less steady in motion); velocity factor 0; glass = transparency & composition mask, particles/billboards = reactive (glass-only revealage target in the glass OIT pass). Verify any change with `Tools/TemporalTest` and the validation layer. |
 | Git | The user does all git operations. Sessions never run git commands. |
 
 ## Our code map
@@ -272,6 +369,8 @@ Pulsar client plugin, that:
 |------|---------|
 | `ClientPlugin/Preloader.cs` | Global-namespace `Preloader` (Pulsar finds it by name). `Finish()` applies the `VulkanEarly` Harmony category. No Cecil patches. |
 | `ClientPlugin/Plugin.cs` | `IPlugin`; `PatchAllUncategorized` only (renderer patches are early). Config dialog. |
+| `ClientPlugin/Render/Scene/ThrusterPass.cs`, `Shaders/Scene/Thruster.slang` | Procedural thruster plumes (2026-12-17): instances from `ThrusterEffects`, bounding quads, ray-clipped volumetric integration, OIT / probe variants. |
+| `Tools/TemporalTest/` | Consecutive-frame capture runner + motion-compensated shimmer/sharpness metric (TAA/FSR/shadow stability). |
 | `ClientPlugin/Config.cs` | `RendererKind Renderer` (Vulkan/DirectX11), `bool Validation`, read-only `[Info]` status properties (getter-only, so `XmlSerializer` skips them). Template `SettingsGenerator` UI. |
 | `ClientPlugin/Gui/GraphicsOptionsPatch.cs` | Postfix on `MyGuiScreenOptionsGraphics.RecreateControls`: "Vulkan Renderer" button (found by control names `GraphicsPreset` / `EnableDamageEffects`). |
 | `ClientPlugin/Testing/AutoLoadMainMenu.cs` | Harmony postfix on the main menu input: `VULKAN_AUTOLOAD=<seconds>` presses Continue Game for automated tests. |
@@ -336,7 +435,7 @@ Pulsar client plugin, that:
 | `Render/Scene/ProbePass.cs`, `BillboardPass.cs`, `ThrusterEffects.cs` | Dynamic reflection probe (stock `Forward` lodding); billboards in all stock blend buckets (Standard OIT, AdditiveBottom/Top into the HDR scene, LDR/PostPP after FXAA) + persistent billboards, soft particles, thruster nozzle-glow occlusion; the stock thruster flame animator. |
 | `Render/Scene/ModelPass.cs` (+ partials `ModelCubeCull.cs`, `ModelTreeCull.cs`, `ModelTransparentGpu.cs`) | GPU-driven scene: actor/part records relative to the double-precision **render origin** (`RenderOrigin`, re-centred every 8 km), two-phase occlusion; per-block (`CubeCull.slang`) and per-tree (`InstanceCull.slang` pass 2) occlusion through per-actor index lists; GPU-driven transparent parts (records + LOD ranges, four indirect buckets). |
 | `Render/Scene/GpuSceneDraws.cs` | Wire-format structs for persistent parts/LOD ranges/actor state; cull dispatches (`Culling.slang`): buckets, `CullParams` (LOD modes 0 main / 2 coarsest / 3 stock per-pass shift; far-cascade shadow LOD shifts; tree/transparent lists). |
-| `Render/Scene/LightClusters.cs`, `SceneLights.cs` | Clustered lights (32x18x24); light list incl. stock spot reflector masks and the Suit lamps scale. |
+| `Render/Scene/LightClusters.cs`, `SceneLights.cs` | Clustered lights (32x18x48, two-tier masks); light list incl. stock spot reflector masks and the Suit lamps scale. |
 | `Render/Scene/ExposurePass.cs`, `BloomPass.cs`, `TaaPass.cs` | Stock histogram eye adaptation; stock bloom bright pass (BloomLumaThreshold, BloomMult in the composite; quarter-res blur targets, resize/slot lifetime); TAA + temporal upscaling. |
 | `Render/Scene/VoxelArena.cs`, `VoxelGpuDraws.cs` | GPU-driven voxel terrain (shared geometry arena, `VoxelCull.slang`, high/low split positions). |
 | `Render/Models/ModelIndexPool.cs` | 256 MB shared index buffer for the indexed GPU-driven draws (first-fit, deferred frees). |
@@ -464,6 +563,31 @@ out in the UI with a reason.
 
 Things for the user to verify in-game after unattended sessions (newest first). Remove items once confirmed.
 
+- [ ] **2026-12-17 session:** (1) **AMD FSR** (Upscaler = AMD FSR) at Upscaling Off (native AA) and Quality on a
+      grid, still and while turning: should be sharper and calmer than before and at least as clean as TAA (glass
+      edges included). Upscaling modes now apply FSR's own sharpening at 0.8 by default (new slider "FSR upscaling
+      sharpening" on the Quality tab); native AA uses the Sharpening slider (0.2-0.3 if you want it crisper).
+    - LCD screens / skinned blocks in ray-traced reflections (2026-12-17: their RT materials are no longer
+      re-resolved every 20 frames once loaded): an LCD whose text a script changes, or a block repainted with a new
+      skin, should still show the new texture in reflections.
+    - Sun shadows of changing grids (2026-12-17 fix): build or grind a block, close a door, let a turret stop - its
+      shadow should update at once (before, cached cascades kept the old shadow until you moved far). Spot-light
+      shadows (reflectors more than 50 m away) are now cached: a rotating turret in a reflector beam must still move
+      its shadow. (2) **Fireworks** close to
+      the character (also at night): the whole screen should no longer wash out; nearby surfaces are still lit by the
+      bursts like vanilla. (3) **Shadows**: ray-traced shadow edges on hulls should no longer crawl when standing
+      still; check close contact shadows (no gaps) and far hull/terrain slopes (no acne). (4) **Thrusters**:
+      hydrogen flames liked (2026-12-17); check the reworked ion beam, the wide ion thruster as one jet, and the light
+      they cast, in motion; `VULKAN_THRUSTER_SCALE=<x>` tests brightness. (5) Volumetric light shafts and RT GI look unchanged (both got
+      cheaper).
+- [ ] **FSR grids (2026-12-12):** set Upscaler = **AMD FSR**, Upscaling = **Off (Native AA)** and then
+      **Quality (67 %)**, and look at a grid (ship/station) while moving the camera **slowly** (a few degrees) or
+      while the grid itself moves. Before the fix, block seams and glass edges shimmered every frame under FSR
+      while TAA was clean; after the 0.25 px motion deadzone they should be as stable as TAA. Check moving
+      rotors/ships for ghosting/trailing (the hull currently uses depth reprojection in the motion debug view, so
+      a moving grid is the remaining risk). `VULKAN_FSR_MOTION_DEADZONE=<px>` (default 0.25) tunes it; `0` turns
+      the deadzone off, `VULKAN_FSR_DEBUG=1` shows FSR's debug view, `VULKAN_FSR_DEBUG_CHECK=1` logs contract
+      warnings.
 - [ ] **Contact shadows (2026-11-01):** Graphics > Vulkan Renderer > Quality > Shadows > *Contact shadows* (default 1,
       0 = off). Fine screen-space shadows from small detail; on grass it darkens by ~11 % (blade depth, closer to stock),
       on hulls it changes almost nothing. Look for noise/shimmer on grass and foliage edges while moving (TAA averages
@@ -924,13 +1048,16 @@ Rule: a feature starts only when everything it consumes exists. Items inside a p
 **Phase A - baseline speed (nothing else depends on being slow; everything benefits).**
 - A1 (**done 2026-11-03**; final status in the session log): device-local host buffers, persistent actor array + delta uploads, draw-bucket right-sizing, probe min-angular culling, TLAS parallel emit (per-actor plan + per-chunk indirect emit; GPU emit 0.98 -> 0.40 ms, TLAS section 1.6 -> ~0.85 ms), .NET 10 hot paths where profiled, spirv-opt closed (unusable on the BDA-pointer shaders). Final status: complete except probe face LOD (deferred to A3) and the bucket/array right-sizing watch; cull-skip for still scenes and per-instance TLAS plan-pass parallelization are optional micro-optimizations (see *Optional micro-optimizations* in *Start here*), not A1 blockers.
 - A2: per-grid merged BLAS (**first slice 2026-12-12, experimental, default off**). Implemented per-actor merged BLAS with one geometry per (block, opaque part) and per-block `transformData`: 670 actors merged, TLAS block instances 80.6k -> 10.4k, visually correct, but **slower** (GPU 15.0 vs 12.0 ms; max-64 cap 13.9 vs 12.0; RT GI 3.54 vs 1.79, SSAO 0.86 vs 0.57, shadow mask 0.74 vs 0.42, reflections 0.41 vs 0.23). The per-block TLAS wins because its model BLAS is shared and small; merging duplicates geometry per actor. TLAS instance culling was then made stable with a 30-frame visibility-age hysteresis: 80.6k -> 45.7k instances for ~0.2 ms, 8-frame RT series stable; default off pending user verification. **Next lever:** A3/RT proxies (cheap block proxies) or ray budget/denoiser tuning; only revisit pre-transformed merged vertices / spatial clusters if a stable, measured win exists. Still needs stable identity/change tracking, build budget and compaction. Required before RT GI probes (D3) only if this design works.
-- A3: opaque-pass triangle reduction (6.3M triangles / 8.4 ms in the dense ship view): meshoptimizer-style clusters, hierarchical/cluster culling, interior-block hiding; visibility buffer later. Needs A1's dirty tracking. Also feeds RT proxies for A2.
+- A3: opaque-pass triangle reduction (6.3M triangles / 8.4 ms in the dense ship view): meshoptimizer-style clusters, hierarchical/cluster culling, interior-block hiding; visibility buffer later. Needs A1's dirty tracking. Also feeds RT proxies for A2. **Started 2026-12-17:** depth pre-pass (colour-pass fragments 12.6M -> 2.1M), tighter depth-pyramid occlusion test = interior-block hiding by HiZ (18.0M -> 11.4M triangles, -1.1 ms), per-block LOD for grid cells, Tipsify triangle order. Diagnostics: pipeline statistics (`VULKAN_GPU_PROFILE=1`, `VULKAN_STATS_PASS=voxels`), `Main triangles` split, `VULKAN_TRI_REPORT=1`. Next: cluster (meshlet) cone/occlusion culling for the remaining individually rendered blocks (geometry cost ~0.15 ms per million triangles), and depth for glass-backed interiors. **Design for the meshlet step** (RX 7900 XTX/RADV exposes `VK_EXT_mesh_shader` with task shaders; `DeviceCapabilities.MeshShader`): (1) at model load (background task, after `VertexCacheOptimizer`) split every part's index range into meshlets of <= 64 vertices / <= 124 triangles (greedy, locality order), store per meshlet {vertex offset/count, triangle offset/count, bounding sphere, normal cone axis + cutoff} plus a uint vertex-index list and packed u8x3 triangles in a shared pool; (2) the cull dispatch keeps emitting one record per (actor, part) but as `vkCmdDrawMeshTasksIndirectCountEXT` commands (group count = ceil(meshlets / 32) x instances); (3) task shader: per meshlet frustum + cone (camera in object space; per instance for cube/generic instancing) + the shared `hizOccluded` test, compacted payload; (4) mesh shader: Model.slang vertexMain logic (cube/generic instance decode, world/prev-world, dither/hologram flags) for one meshlet, same `VertexOutput`, so the existing fragment shaders and buckets stay; (5) first only the depth pre-pass + opaque colour pass behind `VULKAN_MESHLETS=1`, vertex path kept as fallback (shadows/probe later). Expected: back-facing/hidden clusters of the 11.9M triangles removed before setup (estimate 0.6-0.9 ms at the user's settings); measure the task-shader overhead on RADV first with a pass-through prototype. **Prototype 2026-12-17 (`VULKAN_MESHLETS=1`, default off, depth pre-pass only) - NOT SAFE TO ENABLE: the task-stage version hung the GPU on RADV (Mesa 26.0.8, kernel 7.0.0-42); the last hang crashed GNOME Shell and with it the whole desktop session. Not retried on Mesa 26.2.4 / kernel 7.0.0-48 (installed 2026-12-17 11:29).** Built: `Models/MeshletBuilder.cs` (load time, triangles grouped by the dominant axis of their outward normal, then greedy <= 64 vertices / <= 124 triangles in cache order; bounding sphere + normal cone; second shared pool `ModelCache.MeshletPool`, part `pad0/pad1` -> `MeshletStart/Count`, part meshlet count in the first descriptor's [3]); `Culling.slang` `meshletMode` writes a `VkDrawMeshTasksIndirectCommandEXT` per draw slot after the draw data (`GpuSceneDraws.MeshCommandOffset`); `Model.slang` `vertexMain` body extracted into `modelVertex(vertexId, instanceId, drawIndex)` shared with `meshMain`/`taskMain`, compiled into a separate `ModelMesh` module (`MESHLETS` define) so non-mesh GPUs never load mesh SPIR-V; `GraphicsPipelineBuilder.MeshStage`/`TaskEntry`; mesh/task device features only under the env var; debug view 97 culls every meshlet (launch-cost probe). Measured (4K cruiser view, user settings, vertex pre-pass 0.67 ms): mesh-only, no culling 0.91 ms; + per-workgroup frustum/cone culling 0.95 ms (45-triangle meshlets span several box faces: no usable cone); + dominant-axis grouping (99.7 % usable cones, 38 triangles/meshlet, 200k meshlets, 81 MB) 1.00 ms; every meshlet culled (view 97) 1.57 ms, inflated by the then empty depth buffer, but it suggests that the per-mesh-workgroup launch cost dominates. Images equal to the vertex path within noise (mean 0.32-0.34). Task stage (32 meshlets per task workgroup, compacted payload) -> `ErrorDeviceLost` on both runs (gfx and a compute ring time out; RADV runs task shaders on the latter); core validation printed nothing before the hang; the real indirect dispatch sizes were **not** measured against the limits (65535 task groups per dimension, 4194304 total) - check them first. Not yet isolated. Leads: (a) the draw-data/indirect barriers name `VertexShader|DrawIndirect` only - spec-correct reads in task/mesh shaders need `TASK_SHADER_BIT_EXT|MESH_SHADER_BIT_EXT` dst stages (RADV's gang barrier does key on DRAW_INDIRECT, so probably not the cause); (b) `SV_DrawIndex` in the mesh stage behind a task stage (confirmed as a fault, see the review below); (c) Slang's lowering of the groupshared payload in `DispatchMesh`. Rule: only debug this with the user present (a hang can take the desktop down), with `AMD_DEBUG=hang` / `RADV_DEBUG=hang` dumps, never unattended. **Review 2026-12-17 (afternoon), two shader faults found without touching the GPU:** (1) `SV_DrawIndex` was read in the mesh stage although a task stage precedes it: undefined by the Vulkan spec ("only the first active stage will have proper access ... poison"; VUID-VkGraphicsPipelineCreateInfo-pStages-09631), so it indexed `drawData` with garbage = wild GPU addresses; the most likely cause of the hang (not proven on the GPU). Now passed in the task payload. The validation layer still prints 09631 because `taskMain` in the same module uses the built-in: false alarm, checked in the SPIR-V. (2) `if (instanceIndices != nullptr) x = instanceIndices[i]` segfaulted on lavapipe in the mesh stage: the address is uniform per workgroup and was loaded despite the branch. `visibleInstance()` never forms an unreadable address (whether RADV did the same is unknown). Also fixed: barriers named only `VertexShader` -> `VulkanDevice.GeometryStages` (adds task/mesh when enabled), and the cube-cull lists were overwritten without waiting for the previous frame's readers. **Method (keep): `Tools/VulkanSmokeTest --meshlets`** draws a scene through the vertex and the task+mesh pre-pass with the shipped shaders and compares the depth bit for bit; run it on the software driver first (command in `MeshletTest.cs`), also with the validation layer + `VULKAN_VALIDATION_GPU=1` (fine there, not in the game). Result: identical with 3000 draws incl. instancing. **Guards in the game:** `MeshletBuilder.Validate` per uploaded block, pool bounds checks in both stages, group counts clamped to the device limits in `Culling.slang`, the first 240 frames only generate and CPU-check the commands (`GpuSceneDraws.CheckMeshCommands`), any problem turns the path off; `VULKAN_MESHLETS_DRAWS=<n>` (0 = check only; the vertex path still draws everything), `VULKAN_MESHLETS_FRAMES=<n>`. Next, with the user present: smoke test on the real GPU, then game with DRAWS=0, 1, 100, all. Verdict so far: mesh shading costs more than it saves on RADV for this workload unless the task stage works; the portable alternative is compute cluster culling (per-meshlet frustum/cone/HiZ in the existing cull dispatch, compacted index ranges for the vertex path), which also works on GPUs without mesh shaders.
 - A4: async compute queue + frame graph (resource aliasing, overlap of RT/cull/skinning with raster). Required by frame generation (C) and useful for D.
 
 **Phase B - upscaling (needs a clean input contract first).**
-- B1 contract (no upscaler works without it): audit pass order so the upscaler sees HDR linear colour *before* tonemap/bloom/CA as vendors expect (today TAA sits after the composite); depth, per-object motion vectors (exist), exposure texture, reactive/transparency mask (OIT, particles, glass), camera jitter with the vendor's sequence and mip/LOD bias; **GUI/HUD rendered into its own target** composited after upscaling (also required by frame generation); render-resolution vs display-resolution resources (exist for the own TAAU).
-- B2 `IUpscaler` abstraction + capability query + settings rows greyed with a reason (needs B1). Implementation 0 = own TAAU.
-- B3 FSR upscaling + native-AA mode (testable on the dev AMD GPU) via the FidelityFX SDK; verify the Vulkan backend of the current SDK first, otherwise port from the MIT sources.
+- B1 contract (**done 2026-12-12**): pass order is now `scene HDR → resolve (IBL/SSR, SSAO, contact shadows, fog,
+  volumetric, OIT) → TAA/upscaler on linear HDR → bloom/exposure/tonemap/grading → FXAA → GUI`. Depth, per-object
+  motion vectors, exposure, reactive/transparency mask (OIT, particles, glass), camera jitter and mip/LOD bias exist;
+  own TAAU is implementation 0. Remaining for frame generation only: HUD in its own target and present/pacing (C0).
+- B2 `IUpscaler` abstraction (**done 2026-12-12**): `TaaPass` and `AmdFsrUpscaler` implement the same HDR/jitter contract; the settings dropdown offers Built-in TAAU / AMD FSR and `VULKAN_UPSCALER=fsr` overrides for tests. A missing native runtime logs a reason and falls back to TAAU.
+- B3 FSR upscaling + native-AA mode (**Linux done 2026-12-12**, Windows loader pending). Linux: the MIT FSR 3.1.6 provider is built from FidelityFX SDK 1.1.4 (`Tools/Fsr3Vk`), with native AA / Quality / Balanced / Performance; it runs at ~1 ms at Balanced 4K with no faults. Windows: use the unified AMD FSR 2.4 loader (`amd_fidelityfx_loader_vk.dll`) behind the same bridge ABI so the provider selects FSR 4.1 on supported GPUs or falls back to FSR 3.1.6; label the option **AMD FSR**, not "FSR 4". Linux FSR 4 remains unavailable until AMD distributes a Linux loader/provider. 
 - B4 DLSS Super Resolution + DLAA (DLAA = DLSS at 100 % render scale, free once SR works): NGX/Streamline Vulkan, NVIDIA GPUs only, Linux needs the driver's NGX library; needs an NVIDIA test machine. DLSS Ray Reconstruction later (needs denoiser inputs: albedo, normals, roughness, hit distance from the G-buffer; would replace our own GI/AO/reflection filters).
 - B5 XeSS Super Resolution (Intel licence is closed-source; low priority, Vulkan supports SR only).
 
@@ -986,8 +1113,9 @@ keep this section current. Status: [x] done, [~] in progress, [ ] open.
 - [x] TAA (user: edges must be clean at 4K; MSAA 4x + FXAA still shows jaggies/specular aliasing): `Post/Taa.slang`,
   `TaaPass` (0.5 ms at 4K). Replaces MSAA while on (restart). Open: optional sharpening (CAS), reactive mask for
   transparents/particles if they ghost.
-- [x] Temporal upscaling (2026-10-31): own TAAU in `Taa.slang` (Upscaling Quality/Balanced/Performance) + CAS
-  sharpening; FSR 3 itself (native FidelityFX library) stays optional/open, as does dynamic resolution.
+- [x] Temporal upscaling: own TAAU in `Taa.slang` (Upscaling Quality/Balanced/Performance) + CAS sharpening, and
+  **AMD FSR 3.1.6 Vulkan** (native AA/Quality/Balanced/Performance) integrated 2026-12-12 via `Tools/Fsr3Vk`;
+  FSR 4 on Linux waits for an AMD loader/provider, dynamic resolution stays open.
 - [ ] Async compute queue (cull/SSAO/particles/grass generation overlapping shadows/depth); vendor-specific workgroup sizes
 **Step 3 - beyond stock (ray query, behind settings)**
 - [ ] Acceleration structures (BLAS per model LOD shared by instances, per voxel cell, incremental TLAS)
@@ -1058,7 +1186,7 @@ strength/application (power 2, fully in sunlight like stock), forward-pass ambie
 "Vanilla lamps at the fixture" option was built and removed at the user's request (light-block Offset is the
 player's setting). Open from the comparisons: grass ~15% brighter than stock by day; night ambient/probe reflection
 brighter than stock (probe ambient). Still open in the plan: GI, emissive lights, virtual geometry, async compute,
-FSR 3 FG, video playback (decoder decision), Windows test (user).
+FSR frame generation, video playback (decoder decision), Windows test (user).
 
 **Session handoff (2026-10-31, fireworks):** User-reported fireworks issues, details in the newest session-log entry.
 (1) Particle emitter slots were assigned after the per-frame emitter table was sized, so every new effect threw
@@ -1093,7 +1221,7 @@ fixes (sky-occlusion coarsest LOD, stock per-cascade shadow LODs, stock probe `F
 the under-ship view), render-thread CPU 3.9 -> 2.5 ms (billboard texture cache, **GPU-driven transparent parts**,
 per-range part uploads), and the **render origin** fix for vibrating blocks on moving grids (GPU actor records were
 absolute floats, 3 cm steps at 280 km). Next candidates: user feedback on the check list, spot-light shadows,
-triangle billboards, near-cascade static shadow re-render cost (4.1 ms spike), FSR 3, async compute.
+triangle billboards, near-cascade static shadow re-render cost (4.1 ms spike), FSR 4/loader on Linux, async compute.
 
 **Session handoff (2026-10-29):** Weather particles: the root cause of “looking around changes the
 direction of the particles” was found and fixed; **the user confirmed the fix while watching the test run**. `ParticlePass.Row()` built the
@@ -1333,6 +1461,347 @@ Temporary lighting diagnostics and the flip env flags were removed. No shadow wo
 
 ## Session log
 
+- **2026-12-17 (noon, user present: thrusters, mesh-shader review)** — **Thrusters** (user: "i see nothing", then "ball or
+  cone of color which repeats the same 3 phases", gave a sample GLSL flame and the idle-sway idea; "hydrogen flames are
+  nice but the ion jets look like a blue version", wide ion should be one jet, no light). Causes: (1) the first version was
+  tuned only with `VULKAN_THRUSTERS_FORCE=1`; parked ships send thrust 0, where the glow was ~10x dimmer than stock and an
+  opaque disc = flat beige plates. **Always check a look at the values the game really sends.** (2) The noise offset
+  `time x speed / (1 + flare x u)` grew with the run time, so the turbulence was compressed far below a pixel = smooth
+  cone; the flicker was two sines (0.6 s loop); updates ran every second frame above 80 fps. (3) The white ball in
+  hydrogen nozzles is the model's own emissive plate; the disc now covers it. (4) `FlameData.LightPosition` is relative to
+  the grid, not the block: every thruster light was misplaced. Rework: see "Thruster flames" in the feature table
+  (techniques from the user's sample, own 3D implementation). `VULKAN_THRUSTERS_FORCE` now takes 0..1. GPU cost of
+  transparent+billboards at the cruiser: 0.81 ms idle, 1.70 at 30 %, 3.09 with all 246 thrusters at full (before the ion
+  change). **Mesh shaders:** review + software-driver test found two shader faults, guards added; see A3. Not run on the
+  GPU yet. **Sun shadow restore by dirty tiles** (`VULKAN_SHADOW_FULL_COPY=1` = old): only 128-texel tiles touched by
+  dynamic casters are copied back; cascades 2/3 0.33 -> 0.15 ms, total 10.09 -> 10.03 ms. Cascades 0/1 still restore
+  nearly all tiles because generic instance groups have huge bounds (a bush group: 2154 m radius): next, use per-instance
+  bounds or treat static foliage as static casters. Motion not tested yet.
+  **Flames behind the camera were full-screen quads** (`projectSphere` failed -> "camera inside the volume"): 20.9 ms of
+  transparent+billboards inside the ship with all thrusters burning, i.e. the normal cockpit view in flight. The vertex
+  shader now drops flames outside the view (`outsideView`): 0.02 ms, same picture. **Light limit** (user: "very noticeable
+  when some thrusters don't emit light", warships have 400+): the test world has ~565 lights in range, 528 of them thrusters;
+  raised from the 64 nearest to 1024 in two tiers (feature table "Dynamic lights"). 64 -> 256 lights measured +0.11 ms
+  parked (9.73 -> 9.84) and +0.12 ms at full thrust (12.35 -> 12.47). Far view (~100 m) with ~555 lights, all engines at full thrust:
+  9.63 -> 10.89 ms; with the range tests on a packed position array (`SceneLights.Upload`, after the light records) and
+  48 instead of 24 depth slices: 9.68 -> 10.32 ms (opaque-models 1.93 -> 2.49, light-clusters 0.05). Ray-traced light
+  shadows (rt-shadow-mask 0.42 parked, 1.5 ms at full thrust) stay limited to the first 64. Open: the second tier is
+  unshadowed, so light of far engines can leak through thin hull; the remaining +0.6 ms.
+- **2026-12-17 (unattended, long session; FSR root causes)** — User: FSR still worse than TAA (soft, shimmering
+  grids), finish it; then shadows, firework wash-out, optimisation, thruster look. **Method (new, keep):**
+  `VULKAN_SCREENSHOT_INTERVAL=0` with `VULKAN_SCREENSHOT_COUNT=n` captures n *consecutive* frames (read-backs kept in
+  flight, PNGs written in parallel at the end); `VULKAN_TEST_PAN=2,200` (2 deg/s yaw, ~2 px/frame at 4K) or
+  `VULKAN_TEST_PAN=0,200` (static spectator); a scratch Python metric estimates each tile's sub-pixel shift by phase
+  correlation, Fourier-shifts frame i onto i+1 and reports the residual (shimmer + aliasing), the residual on strong
+  edges and the gradient energy (sharpness) of the grid region; run-to-run noise ~10 %, so verdicts use 32-frame
+  repeats. `VULKAN_FSR_DEBUG=1` now bypasses exposure/bloom/tonemap (exact mask values); `VULKAN_TAA_DEBUG=3` shows
+  signed motion in pixels (r/g = 0.5 + px/8, b = model velocity). **Findings:** SDK defaults made FSR shimmer 2.4x
+  more than TAA in motion (residual 5.41 vs 2.24); velocity factor 0 alone did little (5.31). The legible debug
+  view showed FSR's dilated MVs saturated +x/+y everywhere while our MVs were correct (grid -1.6 px x, ~0 y) and
+  validation showed why: FSR created views of our images with wrong formats (C# FfxSurfaceFormat constants off by
+  one: 17/24/27 = R10G10B10A2/R16_SNORM/R8G8_UINT instead of R16G16_FLOAT/R8_UNORM/R32_FLOAT). After that fix
+  (and TRANSFER_DST on the shim's shared images, compute-stage barriers, rgba16f luma history, no uncached memory)
+  validation is clean and motion residual fell to 2.60; at rest FSR was still very soft (gradient 1.57 vs TAA 2.63,
+  2x2 block look) even with jitter off -> the Lanczos-LUT history reprojection (type 1) was the blur (reference
+  type 0: 3.19; approximation type 2: 2.95 with jitter). Velocity factor sweep in motion (factor 1 / 0.3 / 0):
+  2.99 / 2.87 / 2.02; light RCAS 0.25 makes FSR sharper than TAA but costs the stability gain (kept at the user's
+  Sharpening); shading-change scale 0.5: no gain. Final defaults (32-frame repeats, 4K grid view): at rest FSR
+  residual 0.03 / sharpness 2.95 vs TAA 0.12 / 2.63; pan FSR 2.17 / 8.19 vs TAA 2.00 / 7.81. GPU: FSR native
+  1.40 ms (was ~2.8). Bridge build: `GLSLANG=<glslangValidator> Tools/Fsr3Vk/build.sh` (glslang-tools can be
+  extracted locally with `apt-get download glslang-tools` + `dpkg-deb -x`; without glslang the script reuses the
+  generated blobs). Also in this session (Fable sub-agents, read-only reviews): shadow review, firework wash-out
+  root cause, thruster redesign; implemented as follows.
+  **FSR at Quality upscaling** (24-frame pan): TAAU residual 1.58 / sharpness 7.87, FSR 1.79 / 7.48 (extra LOD
+  bias -0.5/-1 via the new `VULKAN_LOD_BIAS_EXTRA`: no clear gain); at rest FSR Q 0.029 / 2.52 vs TAAU 0.055 / 2.41.
+  **Firework wash-out:** the agent's analysis (stock `Particles_B.sbc` firework light intensity 350-500, range
+  160 m, 2.5 s; stock renders its env probe in the forward pass without point lights) checked in code: probe faces
+  were shaded with the main light list and `ambientFloor()` samples the live probe's last mip, so one burst lifted
+  the ambient of every opaque pixel. Fix: `SceneLights.ProbeLights` (same slots, any light above
+  `ProbeLampMax` = 10 peak radiance clamped; copied only when needed), used by the probe faces
+  (`VULKAN_PROBE_FULL_LIGHTS=1` restores the old list, `VULKAN_DEBUG_LIGHTS=1` logs the clamp). Also
+  `Common/Oit.slang oitAverage()` (fp16 accumulation overflow -> Inf/Inf = NaN black blocks; used by resolve, bloom
+  and exposure), the exposure histogram samples scene + OIT like stock's post-transparency LBuffer, and volumetric
+  lamp in-scatter clamps a light's colour at 10. Not reproduced as a full-screen wash-out in automated captures:
+  `VULKAN_TEST_FIREWORKS=<period>,<distance>[,<lift>[,<1 = towards camera>[,<side m>]]]` (new parameters) bursts
+  150 m up only tint the ship; launches back towards the camera hit the ship. **User check needed.**
+  **Shadows** (Fable review, items verified in code before changing): (1) `rtSunShadowAndLights` computed a
+  bilinear depth-matched sun visibility only when lamp masks existed and then always overwrote it with the 3x3
+  nearest-depth tap -> the half-resolution RT mask was point-sampled (2 px stair-steps at 4K jumping with the
+  jitter); now bilinear always, 3x3 (then 4x tolerance) only as fallback. (2) last frame's RT mask / RT GI / denoiser
+  history were looked up with the unjittered `prevViewProj` although written at jittered positions -> new
+  `FrameConstants.prevJitterX/Y` (former pads) and `previousFrameUv()`. Static 12-frame residual on the ship:
+  TAA 0.561 -> 0.479, FSR 0.227 -> 0.152 (p99 3.40 -> 1.64). (3) Cascade bias was a constant 6-24 cm
+  (`5e-5` x 1200 m depth range): now `texelWorld x (1.5 + kernel radius x tan(theta))` with a sin-scaled normal
+  offset (1.4 cm on light-facing near-cascade receivers; larger only on grazing far receivers), `ShadowParams.y` =
+  1/1199.9 converts metres to depth units. (4) Spot shadow maps are not rendered for spots whose ray-traced shadow
+  is readable this frame (`SceneLights.RtLightShadowsActive` + read bit) - no change at the cruiser view (its 4
+  shadowed spots are > 50 m), saves map renders in interiors. (5) **Shadow blink when a moving object stops**
+  (doors, pistons, landed ships): demotion removed it from the dynamic list at once while its cascades are re-baked
+  one per frame -> new `GpuSceneActor.DemotePending` (bit 7): drawn into the static lists of cascades re-baked this
+  frame and into the dynamic lists of the others until every overlapped cascade was re-baked
+  (`ModelPass.demotePending`, `CascadeOverlapMask`, `Culling.slang` per-cascade kind); validation clean;
+  `VULKAN_SHADOW_STATS=1` logs the pending count. (6) Contact-shadow dither now varies per frame (jitter-seeded IGN).
+  (7) The long-range terrain shadow map no longer re-renders every 240 frames regardless: only when the voxel geometry
+  changed (`VoxelPass.StaticRevision`, at most every 240 frames) or after 1800 frames, and its sun threshold is ~0.1
+  degree (was 0.6: mountain shadows 5 km away jumped ~50 m). Open from the review: comparison-sampler PCF with fewer
+  taps, light RT shadow floor 0.15 m (needs the user's interior/tank scene to verify).
+  **Thrusters** (Fable design, integrated and tuned here): `ThrusterPass` + `Shaders/Scene/Thruster.slang` draw one
+  screen-space bounding quad per flame (and one for the nozzle glow disc) into the depth-less OIT scope; the
+  fragment shader clips the view ray to the plume's bounding cylinder and the scene depth and integrates 8
+  stratified samples of an analytic density (radial Gaussian, tapering radius, smooth fall-off to the tip, short
+  hot core, Mach cells for hydrogen, advected band-limited noise, pixel-footprint widening against sparkle).
+  `ThrusterEffects` classifies ion/hydrogen/atmospheric/other from the stock flame colour, smooths thrust (120 ms)
+  and replaces the 25 ms random re-rolls with smooth breathing; `BillboardPass` no longer draws thruster sprites
+  and the thruster "core desaturation" was removed from stock point billboards. In-game tuning: the first preset
+  values blew plumes out to white capsules, flaring radii read as round blobs -> intensities /3-/5, tapering
+  radius (flare < 0), `(1-u)^1.5` tail without end cap, sharper radial Gaussian, lower optical density. Test hooks:
+  `VULKAN_THRUSTERS_FORCE=1` (all at full thrust), `VULKAN_THRUSTER_SCALE=<x>`, `VULKAN_DEBUG_THRUSTERS=1` (bounding
+  quads + flame log with directions). Verified on the cruiser from a side and a 3/4 pose (camera poses derived from
+  the logged flame positions and the planet centre). **User check:** look at thrusters in normal play.
+  **Deterministic re-measurement** (new `VULKAN_SCREENSHOT_FROM_TEST=1`: the capture delay counts from the start of
+  `VULKAN_TEST_PAN`, so repeated runs see the same view; repeat spread now +-2 % instead of +-10-20 %; 8 s after the
+  pan start, crop `0.45,0.3,0.9,0.85`, 24 consecutive frames). FSR's history reprojection kernel switched to the
+  **exact Lanczos (type 0)**: Quality pan residual 0.635 vs 0.76 with the polynomial type 2 at equal sharpness, +0.03
+  ms. Results: **native** FSR 0.873 / edges 2.86 / sharpness 7.56 vs TAA 0.996 / 3.02 / 7.76 (FSR steadier at -3 %
+  sharpness, with a larger per-frame shift); **Quality** FSR 0.635 / 2.12 / 6.65 vs TAAU 0.717 / 2.13 / 7.39 (FSR
+  steadier, TAAU ~10 % sharper in motion; RCAS 0.2/0.5 adds only 2.5/4 % sharpness, extra LOD bias -1 nothing). At
+  rest FSR remains clearly ahead in both modes. GPU: FSR native 1.43 ms, Quality 0.86 ms (frame 14.1 ms).
+  RCAS 0.8 at Quality: residual 0.70 / edges 2.12 / sharpness 7.21 vs TAAU 0.71 / 2.13 / 7.39 (equal stability, -2.4 %
+  sharpness) -> new setting **FSR upscaling sharpening** (`Config.FsrSharpening`, default 0.8, Quality tab) applied
+  when FSR upscales (the larger of it and Sharpening); native FSR keeps the general Sharpening setting.
+  **Optimisation pass** (4K, user config RT GI/AO/reflections Medium, volumetric Medium, FSR native, cruiser view,
+  `VULKAN_GPU_PROFILE=1 VULKAN_NO_GOVERNOR=1`; new profiler split `rt-gi-trace`/`rt-gi-denoise`,
+  `ssao-trace`/`ssao-denoise`): total **23.32 -> 21.61 ms**. RT GI trace 3.65 -> 2.60 ms: GI rays end at 250 m (the
+  TLAS holds blocks within 250 m; misses keep the probe) and the sun visibility at a GI hit comes from the cascades
+  inside their range instead of a second ray (`hitSunVisibility`, reflections still trace). Volumetric 1.74 -> 1.16
+  ms: one bilinear cascade/terrain tap per march step (`volumeSunVisibility`) instead of the 5-16 tap surface PCF.
+  Resolve 0.71 -> 0.65: no screen-space contact-shadow march when RT sun shadows are Medium/High (double darkening).
+  Measured but no gain (kept, harmless): RT-mask-first sun visibility with the cascade PCF only where the mask is lit
+  (cascade lookups were not the opaque cost), loading only a light's `positionRange` before the range test.
+  Opaque-pass anatomy (debug view 98 = material sampling only, new cost probe; view 21 = no dynamic lights):
+  6.2 ms total = 2.3 raster/material + 1.5 dynamic lights + ~2.4 sun/ambient/IBL/GI/specular, multiplied by
+  overdraw. **Overdraw measured** (new pipeline-statistics query around the phase-1 opaque model pass, logged under
+  `VULKAN_GPU_PROFILE=1` as "Opaque pass statistics"; device feature `pipelineStatisticsQuery` enabled when
+  supported): 12.5M fragment invocations = 1.5 x the 4K render pixels from 18M input triangles, i.e. ~3x on the
+  ship's ~45 % of the screen plus quad overhead of small triangles. **Next optimisation (designed, not started): depth
+  pre-pass** -> **implemented the same day**: `ModelPass.RecordDepthPrepass` draws the phase-1 GPU buckets depth-only
+  (`Model.slang fragmentDepth` = exactly the colour pass's discards: dither/hologram screen-door and alpha mask) in its
+  own rendering scope; the colour pass then draws those buckets with `model-after-depth` pipelines (GreaterOrEqual, no
+  depth write, constant depth bias 2 so rounding cannot reject the visible surface; vertex position math is `precise`).
+  Phase-2 occlusion draws and the CPU direct path keep the normal pipelines. Single-sample (TAA) only;
+  `VULKAN_DEPTH_PREPASS=0` disables. Result (4K cruiser view, FSR native): opaque 6.29 -> 3.29 ms + pre-pass 1.14 ms
+  = -1.86 ms; frame 21.60 -> 19.68 ms; colour-pass fragment invocations 12.6M -> 2.1M. Image diff against the
+  pre-pass-off run: only a turret that turned between runs; validation clean. **Two-layer cascades tried and
+  reverted:** the static->sampled copies measured 0.50 ms (shadow0-3 0.76 -> 0.26 ms without them), but sampling the
+  cached static layer and a fast-cleared dynamic layer with max() added 0.62 ms across the shading passes (opaque
+  +0.24, volumetric +0.21, GI hits +0.09, voxels +0.08): net loss, the copy stays. **Checkerboard RT GI:** the GI
+  pass traces every other half-resolution texel per frame (alternating; skipped texels write alpha 0.5) and the SVGF
+  temporal pass carries their reprojected history (fresh texels take the mean of the traced axial neighbours):
+  rt-gi-trace 2.56 -> 2.01 ms, frame 19.66 -> 19.11 ms; GI-only debug view (46) in a deterministic pan: residual
+  0.416 vs 0.425 full, edge residual 6.89 vs 6.50 (8x8-block alternation 1.93 ms but 7.40 - rejected).
+  `VULKAN_GI_CHECKER=0` traces every texel. The same for ray-traced AO saved only 0.09 ms and raised its edge noise
+  in motion by 72 % (debug view 43): opt-in only (`VULKAN_AO_CHECKER=1`). Voxel terrain (1.8 ms) measured with
+  `VULKAN_STATS_PASS=voxels`: 5.6M fragment invocations = 0.68 x the render pixels from 0.53M triangles, i.e. ~1.1-1.2x
+  overdraw on its ~60 % of the screen - a terrain pre-pass would not pay; its cost is per-pixel shading (triplanar).
+  RT shadow mask: the facet estimate (4 depth reconstructions) and lamp rays now run only for texels whose cluster
+  holds a traced lamp (0.75 -> 0.72 ms outdoors). Session total at the cruiser view: **23.3 -> ~19.0 ms**.
+  Remaining sub-ms passes (resolve 0.65, transparent 0.53, TLAS 0.5, RT reflections 0.51, tonemap 0.42) have no
+  measured waste left; the next large levers are the plan items (async compute overlap A4, cluster culling A3).
+  **Geometry (A3 start).** After the pre-pass the opaque pass shaded only 2.07M fragments but took 18.0M triangles
+  (pipeline statistics now also log vertex invocations and clipping in/out: 1.58 VS invocations per triangle, 17.7M of
+  18.0M triangles survive frustum clipping, i.e. the instance frustum culling already works). `VULKAN_MODEL_DETAIL=<x>`
+  (test override, never saved) showed ~0.15 ms per million triangles (Model detail 1.0: 8.4M triangles, 17.66 ms).
+  (1) `VertexCacheOptimizer` (Tipsify, at model load, per part/section segment; `VULKAN_VCACHE=0` off): 1.58 -> 1.40
+  VS invocations per triangle, ~-0.07 ms (the pass is not VS-bound). (2) **Per-block LOD** (`VULKAN_BLOCK_LOD=0`
+  off): grid render cells have 40-100 m bounding radii (97 % of 153.7k blocks), so the per-actor LOD drew every block
+  of a nearby cell at LOD0; Scene/CubeCull.slang now picks each block's LOD (stock rule + hysteresis, per-block state
+  buffer) and writes 4 LOD sub-lists per phase; Culling.slang emits one draw set per non-empty sub-list. Small here:
+  the new split log (`Main triangles: grid-cell blocks ... other actors ...`) showed grid cells (and tree lists) at
+  only 263k triangles - the 17.4M were individually rendered blocks. (3) `VULKAN_TRI_REPORT=1` (top models by
+  triangles among actors seen last frame) named them: **interior blocks** (gyroscopes 3.1M from 422 actors, SciFiWall
+  2.2M, refineries, beds, desks, cockpits, conveyors). Root cause: the depth-pyramid test took the nearest depth from
+  the corners of the sphere's bounding box (up to sqrt(3) x radius too near: a large block behind a 2.5 m hull
+  reached in front of it) and read 2x2 texels one mip above the footprint (up to 256x256 px, sky/terrain at hull
+  edges). New shared `hizOccluded` (Culling, CubeCull, InstanceCull): nearest depth from the sphere point nearest the
+  camera plane, up to 4x4 texels at the finest mip where the rectangle spans <= 4 texels - still conservative.
+  **Result: triangles 17.67M -> 11.37M, pre-pass 1.10 -> 0.73 ms, opaque 3.17 -> 2.44 ms, frame 18.95 -> 17.85 ms
+  (4K FSR native); at the user's TAAU Quality 12.53 -> 11.28 ms.** Fragments unchanged (2.07M); static image diff
+  within run noise; pan residual equal to the no-occlusion run. Core validation clean; GPU-AV now loses the device in
+  this scene even with `VULKAN_NO_OCCLUSION=1` (instrumented shaders too slow here - use core validation, or GPU-AV
+  in a light scene). Session total at the cruiser view: **23.3 -> ~17.9 ms**. Remaining triangle sources: windows
+  (glass writes no depth, so interiors behind it pass) and the user's Model detail 2.0 (Ultra preset).
+  **Tonemap:** with ACES/AgX the shader recomputed the mid-grey calibration (AgX: a 16-step bisection, each step a full
+  AgX curve) for every output pixel although it depends only on the white point; the CPU now computes it when the
+  white point changes (`VulkanRender.UpdateTonemapInputScale`, `renderSettings.post2.z`; 0 = old per-pixel path).
+  User settings (AgX, HDR, TAAU Quality, 4K output): tonemap 0.48 -> 0.11 ms, frame 11.28 -> **10.92 ms**; image
+  equal within run noise.
+  **Spot shadow map cache** (`SpotShadowMaps`, `VULKAN_SPOT_CACHE=0` off): a spot map is depth from the light, so it
+  is reused while the light's world pose, `ModelPass.StaticSceneVersion` (new; bumped by every static-shadow
+  invalidation), `VoxelPass.StaticRevision` and the actors inside the light **cone** are unchanged
+  (`ModelPass.DynamicChangedInCone`: dynamic actors moved since the map was rendered, plus skinned ones; environment
+  models skipped like the depth views - the camera-following 438 km `ShadowHelperSphere` "moved" in every cone);
+  age refresh every 30 frames, at most one per frame. `VULKAN_SHADOW_STATS=1` logs skip/re-render reasons. User view:
+  4 maps, spot-shadows 0.31 -> 0.13 ms (remaining re-renders: a heavy-calibre turret rotating inside a cone); image
+  equal within run noise; frame 10.71 ms.
+  **Shadow bug fixed (cached cascades):** `ModelPass.CascadeOverlapMask` / `InvalidateStaticShadows(bounds)`
+  subtracted the absolute camera position from origin-relative actor bounds (records are relative to `renderOrigin`
+  since the rebase change), so away from the world origin - every planet scene - no cascade ever matched: a block
+  built or ground, an actor that changed or stopped moving (demotion) did not re-bake the static cascade layers
+  (stale or missing sun shadows until the camera moved past the cache margin; demote-pending was always 0). Not
+  exercised by the static test view - user check.
+  **Volumetric lamps:** the lamp in-scatter was 0.40 of the volumetric pass's 0.58 ms (every march step: light-cluster
+  lookup + loop over its lamps). Now the view ray is intersected once with each lamp's range sphere and the chord
+  is integrated with 6 jittered samples (`Post/Volumetric.slang lampRayInscatter`, same light model): volumetric
+  0.58 -> 0.33 ms; in-scatter debug view (44) mean difference 0.25/255. Tried and reverted: incremental
+  (affine) cascade transforms along the march ray - no measurable gain; TLAS build over the live instance count only
+  (81k of 132k slots) - no gain, RADV skips inactive instances cheaply. **User settings now 12.53 -> 10.39 ms**
+  (cruiser view; top: opaque 2.01, RT GI 1.04, voxels 0.98, pre-pass 0.65, TLAS 0.47, RT mask 0.44). 4K native FSR:
+  17.85 -> **16.96 ms** (volumetric 1.16 -> 0.68, tonemap 0.42 -> 0.18, spot shadows 0.33 -> 0.19); session start 23.3.
+  Per-draw overhead measured with `VULKAN_DEBUG_ONE_TRIANGLE=2` (every forward draw with 0 instances, 55k draws):
+  pre-pass 0.23 ms, opaque 0.32 ms = ~5 ns per draw, i.e. ~0.2 ms of the 23k normal draws - merging identical
+  blocks into instanced draws is not worth its complexity; the opaque pass is real vertex/fragment work
+  (`=1`: one triangle per draw).
+  Shadow close-up review (`VULKAN_TEST_MOVE=45,25`, 4K, user settings): turret/deck shadows clean; a blotchy dark
+  blob on the hull is the first-person character's own shadow (debug view 6 shows body and legs; stock casts it too).
+  **Render-thread CPU** (`VULKAN_CPU_PROFILE=1`, user view): frame 5.47 ms with spot-shadows 2.76 ms; the spot cache
+  took it to 4.24 / 1.52. The rest was terrain recording in the depth-only views (cascades, spot maps, terrain/sky
+  occlusion): ~86 cells but ~3300 draws per frame (one push + draw per material part, ~38 parts per cell). Depth-only
+  views now draw each cell's parts merged into contiguous index runs (`VoxelCell.DepthRuns`, one push per cell: the
+  occlusion pipeline has no fragment stage) and cell world bounds are cached per actor matrix version: terrain
+  recording ~1 ms -> 0.08 ms per frame (84 draws), spot-shadows CPU 1.5 -> 0.1 ms, **render-thread frame 4.24 -> 2.68
+  ms**; image equal within noise. `VULKAN_SHADOW_STATS=1` logs the spot/terrain CPU split and draw counts.
+  **tlas-inputs** (0.65 ms avg, 14-20 ms maxima = render-thread hitches every 20 frames): the RT material-variant
+  refresh re-resolved every actor with texture overrides (skins as well as screens) every 20 frames. Now only actors
+  whose override textures are still loading or are generated screens stay in `rtVariantActors` (material-dirty
+  actors with overrides re-enter it); the BLAS table goes to persistent per-slot buffers, rewritten only when its
+  version changes. tlas-inputs 0.12 ms avg / 1.4 ms max; **render-thread frame 2.68 -> 2.13 ms, maxima ~19 -> 4.5-6
+  ms**; image equal within noise. `VULKAN_CPU_PROFILE=1` also logs the TLAS-input split.
+  **frame-lights** 0.72 ms: `SceneLights.Build` gathered/sorted 995 lights in 0.11 ms, the other 0.6 ms was reading
+  its 64-light output back out of the mapped (device-local, write-combined) transient memory for the probe cap
+  check/copy. Now built in a stack buffer and copied once: 0.72 -> 0.18 ms. `VULKAN_CPU_PROFILE=1` logs the Build
+  split. **Render-thread frame (user view): 5.47 -> ~1.5 ms this session** (spot cache, terrain depth runs, RT
+  variant refresh, light upload); maxima ~19 -> 3-11 ms.
+  **GPU spikes** (profile "spikes (max)"): occlusion-draws reached 2.1 ms ~2x a second. Every removed or replaced
+  actor (effects, debris, helper models) set `cubeJobsDirty`: all ~5600 block jobs were rebuilt and every block's
+  visibility reset, so the next frame drew every visible block in occlusion phase 2 (`VULKAN_CUBE_CULL_DEBUG=1`: 10-12
+  rebuilds per 5 s with no new/range/lost cause). Now only removing an actor that owns a block job marks them dirty
+  (`ModelPass.HasBlockCubeJob`; a dead block actor's job is harmless until then - its record is not Visible):
+  0 rebuilds, occlusion-draws 0.07 -> 0.02 ms avg, no 2 ms spikes; image equal within noise. Remaining spikes: a
+  static sun cascade re-bake (1.2-2.4 ms, all four cascades about every 5 s as the sun moves; near cascades keep
+  LOD0 per the user's 2026-10-21 feedback) - amortising one cascade over several frames would need a second static
+  layer and per-chunk indirect counts (not done); probe faces ~1 ms.
+  **Opaque-pass split** (user settings, opaque-models 2.08 ms): debug view 20 (flat colour) 1.10 ms and view 98
+  (material only) 1.16 ms, so ~1.0 ms is geometry/raster and ~0.9 ms forward lighting; view 22 (no shadow sampling)
+  1.75 ms = cascade PCF 0.33 ms. A comparison-sampler PCF would save an estimated 0.15-0.2 ms but changes the
+  shadow softness: option, not applied. **Meshlet prototype (A3)**: see the A3 entry in the dependency-ordered plan
+  for the build and numbers - mesh-only pre-pass 0.91-1.00 ms vs 0.67 ms for the vertex path; the task stage
+  hangs RADV. **Incident (09:01, 2026-12-17):** a diagnostic run of the task path (draw index forced to 0 - a bad
+  experiment: it made the mesh stage read vertices of the wrong draw) caused GPU page faults and a ring timeout;
+  the GPU reset succeeded, but GNOME Shell lost its context and aborted (09:01:45), which ended the desktop session
+  and the unattended work in it. The reboot at 11:34 was a separate event: a system update (Mesa 26.0.8 -> 26.2.4,
+  kernel 7.0.0-42 -> -48) followed by the desktop's restart dialog; it wiped `/tmp`. Earlier hangs that day: 07:01/07:05 were
+  GPU-assisted validation runs (instrumentation timeout; plain and core-validation runs clean), 08:58/08:59 the
+  task-stage runs. **Recovery (new session, 11:36):** the diagnostic edit was still in `Model.slang`
+  (`push.drawData[0]` in `taskMain`; its backup was in the wiped `/tmp` scratchpad) -> restored to
+  `push.drawData[drawIndex]`, shaders regenerated, build clean; default path (no `VULKAN_MESHLETS`) re-checked in
+  game: renders correctly, user settings **10.13 ms** GPU (new driver baseline), no device loss. **RT AO split**
+  (one run each): `VULKAN_RTAO=0` ssao-trace 0.39 -> 0.12 and ssao-denoise 0.32 -> 0, so ray-traced AO costs 0.59 ms
+  over screen-space AO; no change made. Cascade re-bakes are already limited to one optional cascade per frame. Lesson: never test a GPU path that has
+  already hung once while unattended; GPU-hang experiments only with the user present.
+
+- **2026-12-12 (FSR Native AA live check FAILED; uncommitted, user present)** — The user tested FSR Native AA live
+  and it is **not acceptable**: softer/fuzzier than TAA, still shimmering on grid block and glass edges while
+  moving. The earlier static remote-camera test was not a valid quality gate; the 0.25 px deadzone only hides
+  stationary sub-pixel motion noise. `VULKAN_TAA_DEBUG=2` (raw: r = motion/64, g = model velocity written,
+  b = depth) shows the grid hull **does** write model velocity (g = 1) with ~0 motion at rest, so the remaining
+  gap is **FSR 3.1 Native AA's reconstruction/accumulation** (Lanczos current-frame filter + a much higher
+  current-frame weight than TAA's 10 %) rather than missing grid motion vectors. The live FSR Native AA run also
+  crashed after ~4 minutes: `radv: GPUVM fault at address 0x0`, hard recovery, `ErrorDeviceLost - vkQueueSubmit2`.
+  The crash is not isolated (FSR vs RT/BLAS). FSR Native AA is therefore **not finished and not the default**;
+  the user's TAAU Quality config was restored. Next decision (user): keep TAA for native AA and FSR for
+  upscaling only, invest in a shader-level FSR native reconstruction (no longer stock FSR usage), or wait for
+  FSR 4 on Linux.
+- **2026-12-12 (FSR native grid shimmer + correct FSR usage; uncommitted, user present)** — The user reported that
+  grids (block ships/stations) shimmer under AMD FSR while TAA looks clean. Method: a **static remote camera**
+  (`VULKAN_TEST_POSE` + `VULKAN_TEST_POSE_AWAY`) and 0.2 s screenshot bursts; mean |frame N - N+1| in the grid
+  region. TAA native 0.44-0.50/255; FSR native 2.7-3.7/255 (different only on high-contrast edges: the amplified
+  diff runs along every block seam and glass edge). Controls isolated it: `VULKAN_FSR_NO_JITTER=1` -> 0.12/255 and
+  forcing FSR's motion scale to zero -> 0.89/255, so the shimmer is **sub-pixel motion-vector noise** feeding
+  FSR's motion divergence/history rejection, not lighting, RT/probe noise or depth. Fix: a **0.25 px motion
+  deadzone** in `MotionFill.slang` (and the same in TAAU's `Taa.slang` history reprojection). Result: FSR native
+  0.8-0.9/255, FSR Quality 0.7/255, TAAU Quality 0.4/255; a small +/-2 deg camera sweep shows clean grid edges
+  without ghosting. The integration was also corrected to AMD's sample contract: **one FSR context** at the
+  backbuffer max sizes reused with dynamic render sizes (removed the per-preset context rebuild/drains; a test
+  matrix changed FSR Native/Quality/Balanced/Performance with one context and no GPUVM/device-loss), **UV motion**
+  (`previousUV - currentUV`, `motionVectorScale` = render size), the real vertical FOV, `cameraNear = FLT_MAX` /
+  `cameraFar = near` for the infinite reversed depth, the real frame delta, and SDK **debug checking**
+  (`VULKAN_FSR_DEBUG_CHECK=1`; clean on all modes). FSR native now skips FXAA (the pass still applies chromatic
+  aberration/vignette); TAAU's current weight floor is 0.5 (was 0.15). Build: `Tools/Fsr3Vk/build.sh` (glslang
+  from a local `glslang-tools` extraction; the FidelityFX SDK 1.1.4 cache is in `Tools/Fsr3Vk/.cache`).
+  **Open:** TAA's motion debug view shows the grid hull on the depth fallback rather than model velocity; a moving
+  grid (rotors/moving ships) still needs an in-game check. The user should compare FSR Native and FSR Quality
+  against TAA on a grid while moving the camera slowly.
+- **2026-12-12 (FSR stability/quality pass; uncommitted)** — Fixed two real integration bugs found by the first
+  user comparison. (1) The dispatch jitter was the **negative** of the camera jitter. FSR samples the input at
+  `uv + jitter/renderSize`, so the dispatch value must equal the pixel shift the camera jitter applies; the
+  corrected sign removes the far-field shimmer that made FSR native look worse than TAA. (2) Switching upscaling
+  presets resized the scene targets while previous frames were still executing, producing GPUVM faults at
+  `vkQueueSubmit2`; the renderer now drains the GPU before resizing and FSR rebuilds its context per preset. The
+  FSR 3.1.6 dynamic-resolution path was tried (one context at output size, per-dispatch render sizes), but it
+  GPUVM-faults on RADV after a mid-context render-size change, so the per-preset context is kept. The test banner
+  now prints measured **fps / frame ms / GPU ms** (the matrix scene is GPU-bound: ~43 fps and 22.3 ms GPU at native
+  TAA, ~15.2 ms at FSR Quality). `VULKAN_FSR_DEBUG=1` selects FSR's internal debug view (motion, protected areas,
+  depth, disocclusion, shading change, reactive mask). Added the **FP16 shader permutation** alongside the verified
+  32-bit blobs; the bridge selects by the SDK permutation key and the device enables `shaderFloat16` when the GPU
+  supports it (FP16 measurement pending).
+- **2026-12-12 (AMD FSR 3.1 Vulkan on Linux; uncommitted)** — Implemented the B2 `IUpscaler` contract (TAA and FSR
+  share the same linear-HDR input, jitter sequence, reactive/exposure handles and output) and a native FSR 3.1.6
+  bridge from the MIT FidelityFX SDK 1.1.4 sources. `Tools/Fsr3Vk` builds the SDK's Vulkan backend and 10 FSR shader
+  passes with glslang into fixed SPIR-V blobs (the SDK's own shader compiler is Windows-only), patches GCC/Linux
+  portability issues, and exports a small `fsr3_create`/`fsr3_dispatch`/`fsr3_destroy` C ABI. `AmdFsrUpscaler` feeds
+  the HDR resolve, reverse-Z depth, render-resolution motion vectors (NDC × ±½ render size), 1×1 exposure and the
+  OIT reactive mask; FSR's jitter helper drives the camera jitter. The new **Upscaler** dropdown selects Built-in
+  TAAU / AMD FSR; `VULKAN_UPSCALER=fsr|taau` overrides for tests, with a logged fallback if the `.so` is missing.
+  Results on the 4K cruiser view (FSR stage / total GPU): native AA 1.96/23.72, Quality 1.13/14.83, Balanced
+  1.00/13.30, Performance 0.85/11.60 ms vs 12.5–21.5 ms for the built-in TAAU; Balanced edge energy 5.61 (TAAU 4.73,
+  native 7.93). A 2-shot pan test and validation run were clean (no GPUVM/device/validation errors). Key Linux
+  issues fixed: SDK effect-context setup is miscompiled by GCC 15 at -O3 (host built -O0; shaders stay
+  driver-optimized), `vkGetBufferMemoryRequirements2KHR` must fall back to the core Vulkan 1.1 name, and the
+  Windows-only UTF-16 conversion was replaced with ASCII (resource names are ASCII). AMD's current unified FSR 2.4
+  loader/FSR 4 provider is Windows-only; the same bridge ABI will load it on Windows later. Also fixed the
+  `VULKAN_TEST_PAN` hook (1 m planet-up lift + the local avatar moved 2 km out of view). Follow-up fixes after the
+  first user test: FSR now consumes a dedicated full-screen **motion-fill** texture (camera reprojection for
+  static geometry/sky; the `-100` sentinel made mountains smear), the context enables **DEPTH_INFINITE**, the
+  **dispatch jitter** matches the camera's actual pixel shift (the inverted sign caused far-field shimmer), the
+  component uses the **LUT/wave32** shader permutations, and FSR's **RCAS** handles Sharpening. The in-game matrix
+  (`VULKAN_TEST_UPSCALERS`) shows the banner and hides the stats overlay during the test.
+- **2026-12-12 (B1 HDR split + TAAU Catmull-Rom; uncommitted)** — `CompositePass` was split into two fragment
+  entries: `resolveMain` writes scene-linear HDR (IBL/SSR, SSAO, contact shadows, fog, volumetric, OIT) plus an
+  R8 OIT reactive mask; `tonemapMain` applies bloom, exposure, Hable/ACES/AgX, stock grading and HDR output
+  expansion. `TaaPass` now resolves the HDR target before tonemapping (history is linear RGBA16F), with
+  exposure-tonemapped luminance weighting (bright HDR highlights no longer freeze the history), reactive-mask
+  history fade for glass/particles, and debug-view passthrough via the resolve alpha flag. Measured 4K at the
+  cruiser view: resolve 0.69, TAA 0.25, tonemap 0.42 ms (old composite+TAA ~1.35 ms), frame total ~21.5 ms; SDR,
+  HDR10, TAA-off, Balanced/Performance and debug view 43 all captured clean, no validation/device faults. TAAU:
+  the 3×3 Gaussian current-frame reconstruction was replaced with a 4×4 Catmull-Rom filter (16 taps); Balanced
+  edge energy 7.98 → 9.16 (native 11.78), TAA pass 0.21 → 0.26 ms, Performance total 7.55 ms in the pan test.
+  Added `VULKAN_TEST_PAN=<deg/s>[,<s>]` (fixed spectator camera, lifted 2.5 m along planet up to clear the avatar
+  head) and `VULKAN_TAA_WEIGHT=<0.01..0.5>` test hooks. Next: B2 `IUpscaler` abstraction (contract added, own TAAU is
+  implementation 0) and B3 AMD FSR. The current SDK's unified loader is Windows-only (signed DLLs, no Linux `.so`),
+  so the FSR4/3.1 provider routing is blocked on Linux; the MIT 3.1.6 provider can be built for Linux separately.
+- **2026-12-12 (BLAS streaming, terrain compaction, TAA clamp; uncommitted)** — The RT memory audit found the real
+  waste: 29 used models against **918 built BLASes / 647 MB** at the cruiser view, because `ModelCache.Published`
+  eagerly built every preloaded model. `ModelPass` now enqueues a model's LOD0 BLAS only when an actor is within
+  `BlasPrefetchRange` (1.5× `InstanceRange`, `VULKAN_RT_BLAS_PREFETCH`), touches built BLASes for near actors, and
+  `AccelerationStructures.PruneUnused` releases model BLASes unseen for `VULKAN_RT_BLAS_AGE` frames (default 240),
+  removing the model from the build queue so it can rebuild on demand. Result: **918→385 BLAS, 648→331 MB**; a
+  teleport to another grid left **5 model BLAS / 76 MB** with the terrain set; no GPUVM/validation errors. Terrain
+  cell BLASes now join the delayed compaction query path (`CompactionEntry` model-LOD/terrain-key) and saved a further
+  **34 MB** (682→648 MB before the on-demand change). Negative, reverted: per-instance RT LOD (1829 BLAS/985 MB,
+  no RT-pass win, `tlas-inputs` 0.52→0.83 ms), TLAS update mode (tlas 0.41→0.49 ms), persistent TLAS input table
+  (no CPU win). TAA: replaced loose mean±σ variance clipping with a 3×3 YCoCg min/max neighborhood clamp; the
+  clean-vs-TAA image delta improved (off↔old 1.96, off↔clamp 1.86; old↔clamp 0.55). TAAU remains frozen (Balanced
+  59% was the major artifact source; native TAA is the fallback). Next: B1/FSR input contract.
 - **2026-12-12 (A2 first slice: merged BLAS, experimental; user present)** — Implemented the first A2 slice behind
   `VULKAN_RT_MERGED=1`: a per-actor merged BLAS for cube-instance block actors. It uses one geometry per
   (block, opaque part), a per-block `VkTransformMatrixKHR` via `VkAccelerationStructureGeometryTrianglesDataKHR::

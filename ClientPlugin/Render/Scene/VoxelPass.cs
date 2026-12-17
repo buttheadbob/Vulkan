@@ -84,9 +84,67 @@ internal sealed unsafe partial class VoxelPass : IDisposable
 
         public Vector3D Offset { get; }
         public int Lod { get; }
-        public BoundingBox Bounds { get; private set; } = BoundingBox.CreateInvalid();
+        public BoundingBox Bounds
+        {
+            get => bounds;
+            private set
+            {
+                bounds = value;
+                WorldBoundsVersion = -1; // recomputed by VoxelPass.CellWorldBounds
+            }
+        }
+        private BoundingBox bounds = BoundingBox.CreateInvalid();
+        // Absolute world AABB of Bounds under the actor matrix with version WorldBoundsVersion (-1 = stale).
+        public BoundingBoxD WorldBounds;
+        public long WorldBoundsVersion = -1;
         public bool Visible => visible;
         public IReadOnlyList<VoxelPart> Parts => parts;
+
+        // Depth-only views (shadow cascades, spot maps, terrain/sky occlusion): the parts' index ranges merged into
+        // contiguous runs - one draw per run instead of one per material part (2026-12-17: 86 cells drew ~3300 parts
+        // per frame in the spot maps, ~1 ms of render-thread CPU). Rebuilt lazily when the parts change.
+        private readonly List<(uint Start, uint Count)> depthRuns = new();
+        private int depthRunsPartsVersion = -1;
+        private int partsVersion;
+
+        public List<(uint Start, uint Count)> DepthRuns
+        {
+            get
+            {
+                // Parts are replaced wholesale on every mesh update, which bumps partsVersion; a changed count also
+                // catches any path that edits the list directly.
+                var version = partsVersion ^ (parts.Count << 20);
+                if (version == depthRunsPartsVersion)
+                    return depthRuns;
+                depthRunsPartsVersion = version;
+                depthRuns.Clear();
+                if (parts.Count == 0)
+                    return depthRuns;
+                var sorted = new List<(uint Start, uint End)>(parts.Count);
+                foreach (var part in parts)
+                {
+                    if (part.IndexCount != 0)
+                        sorted.Add((part.StartIndex, part.StartIndex + part.IndexCount));
+                }
+                sorted.Sort((a, b) => a.Start.CompareTo(b.Start));
+                foreach (var (start, end) in sorted)
+                {
+                    if (depthRuns.Count > 0)
+                    {
+                        var last = depthRuns[^1];
+                        var lastEnd = last.Start + last.Count;
+                        if (start <= lastEnd)
+                        {
+                            if (end > lastEnd)
+                                depthRuns[^1] = (last.Start, end - last.Start);
+                            continue;
+                        }
+                    }
+                    depthRuns.Add((start, end - start));
+                }
+                return depthRuns;
+            }
+        }
         public uint IndexCount => indexCount;
         public ulong GeometryVertexAddress => geometry.IsValid ? geometry.VertexAddress : 0;
         public ulong GeometryIndexAddress => geometry.IsValid ? geometry.IndexAddress : 0;
@@ -117,6 +175,7 @@ internal sealed unsafe partial class VoxelPass : IDisposable
                 pass.arena.Free(geometry);
                 geometry = default;
                 parts.Clear();
+                partsVersion++;
                 pass.RemoveBytes(allocatedBytes);
                 allocatedBytes = 0;
                 return;
@@ -222,6 +281,7 @@ internal sealed unsafe partial class VoxelPass : IDisposable
             pass.RayTracing?.ReleaseGeometry(this);
             pass.arena.Free(geometry);
             parts.Clear();
+            partsVersion++;
             pass.RemoveBytes(allocatedBytes);
             pass.RetireFoliage(this);
             pass.BumpRevision();
@@ -323,6 +383,7 @@ internal sealed unsafe partial class VoxelPass : IDisposable
             pass.arena.Free(geometry);
             geometry = default;
             parts.Clear();
+            partsVersion++;
             pass.RemoveBytes(allocatedBytes);
             allocatedBytes = 0;
         }
@@ -335,7 +396,18 @@ internal sealed unsafe partial class VoxelPass : IDisposable
         private readonly List<(VoxelCell Cell, bool Visible)> pendingVisibility = new();
         private readonly List<VoxelCell> pendingDeletion = new();
         public IMyLodController Clipmap { get; }
-        public MatrixD WorldMatrix { get; private set; }
+        public MatrixD WorldMatrix
+        {
+            get => worldMatrix;
+            private set
+            {
+                worldMatrix = value;
+                MatrixVersion++;
+            }
+        }
+        private MatrixD worldMatrix;
+        // Bumped whenever WorldMatrix changes (cached cell world bounds compare against it).
+        public long MatrixVersion { get; private set; }
         public bool Visible { get; set; } = true;
         // Stock "spherical effect for planet from the distance" (VertexTemplateBase.hlsli): radius and centre of the planet.
         public float? SpherizeRadius { get; }
@@ -1011,30 +1083,35 @@ internal sealed unsafe partial class VoxelPass : IDisposable
                 if (!cell.Visible || cell.Parts.Count == 0)
                     continue;
                 var lodScale = 1 << cell.Lod;
-                var cellWorld = actorMatrix;
-                cellWorld.Translation = actorMatrix.Translation +
-                                        Vector3D.TransformNormal(cell.Offset, actorMatrix);
-                // The mesher emits coordinates in Lod0 voxels; scale the cell basis by its LOD.
-                cellWorld.M11 *= lodScale; cellWorld.M12 *= lodScale; cellWorld.M13 *= lodScale;
-                cellWorld.M21 *= lodScale; cellWorld.M22 *= lodScale; cellWorld.M23 *= lodScale;
-                cellWorld.M31 *= lodScale; cellWorld.M32 *= lodScale; cellWorld.M33 *= lodScale;
-                cellWorld.Translation -= cameraPosition;
 
                 var boundsValid = cell.Bounds.Min.X <= cell.Bounds.Max.X &&
                                   cell.Bounds.Min.Y <= cell.Bounds.Max.Y &&
                                   cell.Bounds.Min.Z <= cell.Bounds.Max.Z;
                 if (boundsValid)
                 {
-                    var worldBounds = cell.Bounds.Transform((Matrix)cellWorld);
-                    // Cell worlds are camera-relative; test the box's closest point to the camera
-                    // rather than its center/min corner, which culls long far cells that still
-                    // reach into range (terrain pops at the clip boundary as the camera moves).
+                    // Cached absolute bounds (2026-12-17): building the cell matrix and transforming the box for every
+                    // cell on every call cost ~0.5 ms CPU per shadow/spot view (731 cells); now only cells that pass.
+                    if (cell.WorldBoundsVersion != actor.MatrixVersion)
+                    {
+                        cell.WorldBounds = new BoundingBoxD(cell.Bounds.Min, cell.Bounds.Max)
+                            .TransformFast(CellWorld(actorMatrix, cell.Offset, lodScale));
+                        cell.WorldBoundsVersion = actor.MatrixVersion;
+                    }
+                    // Camera-relative; test the box's closest point to the camera rather than its center/min corner,
+                    // which culls long far cells that still reach into range (terrain pops at the clip boundary).
+                    var worldBounds = new BoundingBox((Vector3)(cell.WorldBounds.Min - cameraPosition),
+                        (Vector3)(cell.WorldBounds.Max - cameraPosition));
                     var closest = Vector3.Clamp(Vector3.Zero, worldBounds.Min, worldBounds.Max);
                     if (closest.LengthSquared() > maxDistanceSq)
                         continue;
                     if (!frustum.Intersects(worldBounds))
                         continue;
                 }
+
+                var cellWorld = CellWorld(actorMatrix, cell.Offset, lodScale);
+                cellWorld.Translation -= cameraPosition;
+                if (!countStats)
+                    ShadowCellsPassed++;
 
                 var first = cell.Parts[0];
                 if (!first.Geometry.IsValid)
@@ -1051,6 +1128,44 @@ internal sealed unsafe partial class VoxelPass : IDisposable
                     ulong vertexOffset = 0;
                     api.vkCmdBindVertexBuffers(commands, 0, 1, &vertexBuffer, &vertexOffset);
                     api.vkCmdBindIndexBuffer(commands, block.Indices.Handle, 0, VkIndexType.Uint32);
+                }
+                if (boundPipeline == occlusionPipeline)
+                {
+                    // Depth only (no fragment stage; positions do not depend on the part): one push per cell and one
+                    // draw per merged index run (all parts of a cell share its geometry allocation).
+                    var depthPush = new PushConstants
+                    {
+                        Frame = frameConstants,
+                        Materials = materialBuffer.DeviceAddress,
+                        World0 = new Vector4(world.M11, world.M12, world.M13, world.M14),
+                        World1 = new Vector4(world.M21, world.M22, world.M23, world.M24),
+                        World2 = new Vector4(world.M31, world.M32, world.M33, world.M34),
+                        World3 = new Vector4(world.M41, world.M42, world.M43, world.M44),
+                        MultiMaterial = 0u,
+                        VoxelOffset = new Vector3((float)cell.Offset.X, (float)cell.Offset.Y, (float)cell.Offset.Z),
+                        VoxelScale = (float)lodScale,
+                    };
+                    api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout,
+                        VkShaderStageFlags.All, 0, (uint)sizeof(PushConstants), &depthPush);
+                    foreach (var (runStart, runCount) in cell.DepthRuns)
+                    {
+                        api.vkCmdDrawIndexed(commands, runCount, 1, first.Geometry.IndexBase + runStart,
+                            (int)first.Geometry.VertexBase, 0);
+                        if (countStats)
+                            DrawnCellCount++;
+                        else
+                            ShadowDraws++;
+                        if (++drawCount >= MaxDrawsPerFrame)
+                        {
+                            drawCapHitsSinceLog++;
+                            maxDrawCountSinceLog = Math.Max(maxDrawCountSinceLog, drawCount);
+                            lastFrameDrawCount = drawCount;
+                            RenderLog.Warning($"Voxel draw cap hit: {drawCount} draws; remaining cells skipped");
+                            LogStats(drawCount);
+                            return;
+                        }
+                    }
+                    continue;
                 }
                 foreach (var part in cell.Parts)
                 {
@@ -1075,6 +1190,8 @@ internal sealed unsafe partial class VoxelPass : IDisposable
                         (int)part.Geometry.VertexBase, 0);
                     if (countStats)
                         DrawnCellCount++;
+                    else
+                        ShadowDraws++;
                     if (++drawCount >= MaxDrawsPerFrame)
                     {
                         drawCapHitsSinceLog++;
@@ -1092,6 +1209,21 @@ internal sealed unsafe partial class VoxelPass : IDisposable
         lastFrameDrawCount = drawCount;
         maxDrawCountSinceLog = Math.Max(maxDrawCountSinceLog, drawCount);
         LogStats(drawCount);
+    }
+
+    // Diagnostics (VULKAN_SHADOW_STATS): cells passing the cull / draws recorded by the shadow-type views.
+    public long ShadowCellsPassed, ShadowDraws;
+
+    // Absolute cell matrix: the actor matrix moved to the cell offset, basis scaled by the cell's LOD (the mesher emits
+    // coordinates in Lod0 voxels).
+    private static MatrixD CellWorld(in MatrixD actorMatrix, Vector3D offset, int lodScale)
+    {
+        var cellWorld = actorMatrix;
+        cellWorld.Translation = actorMatrix.Translation + Vector3D.TransformNormal(offset, actorMatrix);
+        cellWorld.M11 *= lodScale; cellWorld.M12 *= lodScale; cellWorld.M13 *= lodScale;
+        cellWorld.M21 *= lodScale; cellWorld.M22 *= lodScale; cellWorld.M23 *= lodScale;
+        cellWorld.M31 *= lodScale; cellWorld.M32 *= lodScale; cellWorld.M33 *= lodScale;
+        return cellWorld;
     }
 
     private void LogStats(int drawCount)
