@@ -307,12 +307,12 @@ internal sealed unsafe class BindlessDescriptors : IDisposable
         });
     }
 
-    public void WriteTexture(uint slot, VkImageView view)
+    public void WriteTexture(uint slot, VkImageView view, VkImageLayout layout = VkImageLayout.ShaderReadOnlyOptimal)
     {
         var imageInfo = new VkDescriptorImageInfo
         {
             imageView = view,
-            imageLayout = VkImageLayout.ShaderReadOnlyOptimal,
+            imageLayout = layout,
         };
         var write = new VkWriteDescriptorSet
         {

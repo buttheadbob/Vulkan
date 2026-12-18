@@ -7,6 +7,11 @@ namespace ClientPlugin.Render.Vulkan;
 // Frames in flight: per-frame command buffer, fence and acquire semaphore, swapchain image
 // acquisition, submission and presentation. IMyRender splits a frame into Draw and Present,
 // so recording/submission and presentation are separate calls here too.
+//
+// Async compute: BeginAsyncCompute() splits the frame. What was recorded before it (part 0) runs first, then the returned
+// command buffer on the compute queue, while the graphics queue goes on with part 1; WaitForAsyncCompute() starts part 2,
+// which waits for the compute queue. Everything is submitted in EndFrame, so host memory written while recording is still
+// complete before the GPU starts.
 internal sealed unsafe class FrameLoop : IDisposable
 {
     public const int FramesInFlight = 2;
@@ -14,13 +19,21 @@ internal sealed unsafe class FrameLoop : IDisposable
     private struct Frame
     {
         public VkCommandPool Pool;
-        public VkCommandBuffer Commands;
+        public VkCommandBuffer[] Commands; // one per part
+        public VkCommandPool AsyncPool;
+        public VkCommandBuffer AsyncCommands;
         public VkFence Fence;
         public VkSemaphore ImageAvailable;
     }
 
+    private const int MaxParts = 3;
+
     private readonly VulkanDevice device;
     private readonly VulkanSwapchain swapchain;
+    private readonly VkSemaphore asyncTimeline;
+    private ulong asyncValue;
+    private int part;
+    private bool asyncOpen;
     private readonly Frame[] frames = new Frame[FramesInFlight];
 
     private int frameIndex;
@@ -31,7 +44,10 @@ internal sealed unsafe class FrameLoop : IDisposable
     // Set when the swapchain no longer matches the surface (resize, mode change)
     public bool SwapchainOutdated { get; private set; }
 
-    public VkCommandBuffer Commands => frames[frameIndex].Commands;
+    // The part being recorded: fetch it again after BeginAsyncCompute and WaitForAsyncCompute.
+    public VkCommandBuffer Commands => frames[frameIndex].Commands[part];
+    public bool AsyncComputeAvailable => device.HasAsyncCompute;
+    public bool AsyncComputeOpen => asyncOpen && part == 1; // started, nothing has waited for it yet
     public int FrameSlot => frameIndex;
     // HDR output: the frame renders into this linear display image (the "backbuffer" for every pass, capture and
     // screenshot); HdrOutputPass then PQ-encodes it into the swapchain image. Null: render into the swapchain.
@@ -61,11 +77,32 @@ internal sealed unsafe class FrameLoop : IDisposable
             {
                 commandPool = frames[i].Pool,
                 level = VkCommandBufferLevel.Primary,
-                commandBufferCount = 1,
+                commandBufferCount = MaxParts,
             };
-            VkCommandBuffer commands;
-            device.Api.vkAllocateCommandBuffers(&allocInfo, &commands).CheckResult("vkAllocateCommandBuffers");
-            frames[i].Commands = commands;
+            frames[i].Commands = new VkCommandBuffer[MaxParts];
+            fixed (VkCommandBuffer* commands = frames[i].Commands)
+                device.Api.vkAllocateCommandBuffers(&allocInfo, commands).CheckResult("vkAllocateCommandBuffers");
+
+            if (device.HasAsyncCompute)
+            {
+                var asyncPoolInfo = new VkCommandPoolCreateInfo
+                {
+                    flags = VkCommandPoolCreateFlags.Transient,
+                    queueFamilyIndex = device.TransferQueueFamily,
+                };
+                device.Api.vkCreateCommandPool(&asyncPoolInfo, null, out frames[i].AsyncPool)
+                    .CheckResult("vkCreateCommandPool (async compute)");
+                var asyncAllocInfo = new VkCommandBufferAllocateInfo
+                {
+                    commandPool = frames[i].AsyncPool,
+                    level = VkCommandBufferLevel.Primary,
+                    commandBufferCount = 1,
+                };
+                VkCommandBuffer asyncCommands;
+                device.Api.vkAllocateCommandBuffers(&asyncAllocInfo, &asyncCommands)
+                    .CheckResult("vkAllocateCommandBuffers (async compute)");
+                frames[i].AsyncCommands = asyncCommands;
+            }
 
             var fenceInfo = new VkFenceCreateInfo { flags = VkFenceCreateFlags.Signaled };
             device.Api.vkCreateFence(&fenceInfo, null, out frames[i].Fence).CheckResult("vkCreateFence");
@@ -73,6 +110,47 @@ internal sealed unsafe class FrameLoop : IDisposable
             var semaphoreInfo = new VkSemaphoreCreateInfo();
             device.Api.vkCreateSemaphore(&semaphoreInfo, null, out frames[i].ImageAvailable).CheckResult("vkCreateSemaphore");
         }
+
+        if (device.HasAsyncCompute)
+        {
+            var typeInfo = new VkSemaphoreTypeCreateInfo { semaphoreType = VkSemaphoreType.Timeline, initialValue = 0 };
+            var timelineInfo = new VkSemaphoreCreateInfo { pNext = &typeInfo };
+            device.Api.vkCreateSemaphore(&timelineInfo, null, out asyncTimeline)
+                .CheckResult("vkCreateSemaphore (async compute timeline)");
+        }
+    }
+
+    private void BeginCommands(VkCommandBuffer commands)
+    {
+        var beginInfo = new VkCommandBufferBeginInfo { flags = VkCommandBufferUsageFlags.OneTimeSubmit };
+        device.Api.vkBeginCommandBuffer(commands, &beginInfo).CheckResult("vkBeginCommandBuffer");
+    }
+
+    // Outside rendering scopes and queries. Once per frame; returns the compute queue's command buffer. The new graphics
+    // part starts without any bound state.
+    public VkCommandBuffer BeginAsyncCompute()
+    {
+        if (!recording || part != 0 || !device.HasAsyncCompute)
+            throw new InvalidOperationException("Async compute can start once per recorded frame");
+        ref var frame = ref frames[frameIndex];
+        device.Api.vkEndCommandBuffer(frame.Commands[part]).CheckResult("vkEndCommandBuffer");
+        device.Api.vkResetCommandPool(frame.AsyncPool, VkCommandPoolResetFlags.None).CheckResult("vkResetCommandPool (async compute)");
+        BeginCommands(frame.AsyncCommands);
+        part = 1;
+        BeginCommands(frame.Commands[part]);
+        asyncOpen = true;
+        return frame.AsyncCommands;
+    }
+
+    // Everything recorded from here on waits for the compute queue's work of this frame.
+    public void WaitForAsyncCompute()
+    {
+        if (!asyncOpen || part != 1)
+            return;
+        ref var frame = ref frames[frameIndex];
+        device.Api.vkEndCommandBuffer(frame.Commands[part]).CheckResult("vkEndCommandBuffer");
+        part = 2;
+        BeginCommands(frame.Commands[part]);
     }
 
     // Waits for the frame slot, acquires a backbuffer image and starts recording.
@@ -103,8 +181,9 @@ internal sealed unsafe class FrameLoop : IDisposable
         device.Api.vkResetFences(1, &fence).CheckResult("vkResetFences");
         device.Api.vkResetCommandPool(frame.Pool, VkCommandPoolResetFlags.None).CheckResult("vkResetCommandPool");
 
-        var beginInfo = new VkCommandBufferBeginInfo { flags = VkCommandBufferUsageFlags.OneTimeSubmit };
-        device.Api.vkBeginCommandBuffer(frame.Commands, &beginInfo).CheckResult("vkBeginCommandBuffer");
+        part = 0;
+        asyncOpen = false;
+        BeginCommands(frame.Commands[0]);
 
         recording = true;
         return true;
@@ -120,7 +199,14 @@ internal sealed unsafe class FrameLoop : IDisposable
 
         recording = false;
         ref var frame = ref frames[frameIndex];
-        device.Api.vkEndCommandBuffer(frame.Commands).CheckResult("vkEndCommandBuffer");
+        device.Api.vkEndCommandBuffer(frame.Commands[part]).CheckResult("vkEndCommandBuffer");
+        if (asyncOpen)
+        {
+            device.Api.vkEndCommandBuffer(frame.AsyncCommands).CheckResult("vkEndCommandBuffer (async compute)");
+            SubmitAsyncFrame(ref frame, transferValue, transferTimeline);
+            submitted = true;
+            return;
+        }
 
         var waits = stackalloc VkSemaphoreSubmitInfo[2];
         waits[0] = new VkSemaphoreSubmitInfo
@@ -148,7 +234,7 @@ internal sealed unsafe class FrameLoop : IDisposable
             semaphore = swapchain.RenderFinished[imageIndex],
             stageMask = VkPipelineStageFlags2.AllCommands,
         };
-        var commands = new VkCommandBufferSubmitInfo { commandBuffer = frame.Commands };
+        var commands = new VkCommandBufferSubmitInfo { commandBuffer = frame.Commands[0] };
         var submit = new VkSubmitInfo2
         {
             waitSemaphoreInfoCount = waitCount,
@@ -168,6 +254,71 @@ internal sealed unsafe class FrameLoop : IDisposable
         }
 
         submitted = true;
+    }
+
+    // Part 0 -> compute queue -> last part; the part in between only follows part 0 in queue order. The signal after part 0
+    // also covers all earlier frames on the graphics queue (their last readers of what the compute work overwrites), and the
+    // last part's wait covers everything submitted after it, so the next frame cannot overwrite the compute work's inputs.
+    private void SubmitAsyncFrame(ref Frame frame, ulong transferValue, VkSemaphore transferTimeline)
+    {
+        var partsDone = ++asyncValue;
+        var asyncDone = ++asyncValue;
+        VkSemaphoreSubmitInfo Semaphore(VkSemaphore semaphore, ulong value) => new()
+        {
+            semaphore = semaphore,
+            value = value,
+            stageMask = VkPipelineStageFlags2.AllCommands,
+        };
+        var transferWait = Semaphore(transferTimeline, transferValue);
+        var firstSignal = Semaphore(asyncTimeline, partsDone);
+        var asyncSignal = Semaphore(asyncTimeline, asyncDone);
+        var lastWaits = stackalloc VkSemaphoreSubmitInfo[2] { Semaphore(frame.ImageAvailable, 0), asyncSignal };
+        var lastSignal = Semaphore(swapchain.RenderFinished[imageIndex], 0);
+
+        var commandInfos = stackalloc VkCommandBufferSubmitInfo[MaxParts];
+        for (var i = 0; i <= part; i++)
+            commandInfos[i] = new VkCommandBufferSubmitInfo { commandBuffer = frame.Commands[i] };
+        var asyncInfo = new VkCommandBufferSubmitInfo { commandBuffer = frame.AsyncCommands };
+
+        // Graphics submissions: part 0 signals, the last part waits. Everything but the last part goes in before the compute
+        // work, so the graphics queue never runs dry between the parts while the CPU is still submitting.
+        var graphics = stackalloc VkSubmitInfo2[MaxParts];
+        for (var i = 0; i <= part; i++)
+        {
+            var last = i == part;
+            graphics[i] = new VkSubmitInfo2
+            {
+                waitSemaphoreInfoCount = last ? 2u : i == 0 && transferValue > 0 ? 1u : 0u,
+                pWaitSemaphoreInfos = last ? lastWaits : &transferWait,
+                commandBufferInfoCount = 1,
+                pCommandBufferInfos = &commandInfos[i],
+                signalSemaphoreInfoCount = last || i == 0 ? 1u : 0u,
+                pSignalSemaphoreInfos = last ? &lastSignal : &firstSignal,
+            };
+        }
+        var async = new VkSubmitInfo2
+        {
+            waitSemaphoreInfoCount = 1,
+            pWaitSemaphoreInfos = &firstSignal,
+            commandBufferInfoCount = 1,
+            pCommandBufferInfos = &asyncInfo,
+            signalSemaphoreInfoCount = 1,
+            pSignalSemaphoreInfos = &asyncSignal,
+        };
+
+        lock (device.QueueLock)
+        {
+            CheckSubmit(device.Api.vkQueueSubmit2(device.Queue, (uint)part, graphics, VkFence.Null));
+            CheckSubmit(device.Api.vkQueueSubmit2(device.AsyncComputeQueue, 1, &async, VkFence.Null));
+            CheckSubmit(device.Api.vkQueueSubmit2(device.Queue, 1, &graphics[part], frame.Fence));
+        }
+    }
+
+    private void CheckSubmit(VkResult result)
+    {
+        if (result == VkResult.ErrorDeviceLost)
+            device.LogDeviceFault();
+        result.CheckResult("vkQueueSubmit2");
     }
 
     public void Present()
@@ -227,6 +378,20 @@ internal sealed unsafe class FrameLoop : IDisposable
             VkPipelineStageFlags2.None, VkAccessFlags2.None, VkImageLayout.PresentSrcKHR);
     }
 
+    public void MemoryBarrier(VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkPipelineStageFlags2 dstStage,
+        VkAccessFlags2 dstAccess)
+    {
+        var barrier = new VkMemoryBarrier2
+        {
+            srcStageMask = srcStage,
+            srcAccessMask = srcAccess,
+            dstStageMask = dstStage,
+            dstAccessMask = dstAccess,
+        };
+        var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
+        device.Api.vkCmdPipelineBarrier2(Commands, &dependency);
+    }
+
     public void Barrier(
         VkImage image, VkImageSubresourceRange range,
         VkPipelineStageFlags2 srcStage, VkAccessFlags2 srcAccess, VkImageLayout oldLayout,
@@ -260,10 +425,14 @@ internal sealed unsafe class FrameLoop : IDisposable
         {
             if (frame.Pool.IsNotNull)
                 device.Api.vkDestroyCommandPool(frame.Pool, null);
+            if (frame.AsyncPool.IsNotNull)
+                device.Api.vkDestroyCommandPool(frame.AsyncPool, null);
             if (frame.Fence.IsNotNull)
                 device.Api.vkDestroyFence(frame.Fence, null);
             if (frame.ImageAvailable.IsNotNull)
                 device.Api.vkDestroySemaphore(frame.ImageAvailable, null);
         }
+        if (asyncTimeline.IsNotNull)
+            device.Api.vkDestroySemaphore(asyncTimeline, null);
     }
 }

@@ -1,7 +1,8 @@
 // Phase 6 ray-traced sun shadow mask: one ray per visible pixel (fullscreen pass after the opaque scene), instead of
 // one per shaded fragment in the forward pass (overdraw made that cost ~14 ms at 4K). The NEXT frame's forward pass
 // reprojects its fragments into this mask (TAA previous-frame clip) and uses the stored visibility where the stored
-// view depth matches; disocclusions trace inline. r: sun visibility (1 lit, 0 blocked), g: view depth (m).
+// view depth matches; disocclusions trace inline. r: sun visibility (1 lit, 0 blocked, -1 not traced: the surface is
+// turned away from the sun), g: view depth (m).
 // Only compiled with RAY_TRACING (shaders.json) and only used on ray-tracing devices.
 
 import Common.Bindless;
@@ -44,7 +45,7 @@ struct MaskOutput
 // Short shadow rays from the surface to every shadow-casting dynamic light that reaches it (frame->rtLightsTrace bits,
 // intersected with the light cluster of the pixel; range, facing and spot cone are tested first so only lights that can
 // light the pixel cost a ray). Output: the 64 light bits (1 = lit or not traced), 16 per channel (RGBA16 unorm).
-float4 traceLights(FrameConstants* frame, float3 position, float3 normal, float bias)
+float4 traceLights(FrameConstants* frame, float3 position, float3 normal, float bias, float2 pixel)
 {
     uint2 visible = uint2(0xffffffffu, 0xffffffffu);
     uint2 trace = frame->rtLightsTrace.xy;
@@ -60,7 +61,7 @@ float4 traceLights(FrameConstants* frame, float3 position, float3 normal, float 
     else if (lightCount < 64u)
         mask.y &= (1u << (lightCount - 32u)) - 1u;
     GpuLight* lights = frame->lights;
-    float4* spheres = (float4*)(lights + frame->lightCount); // SceneLights.Upload
+    LightTests tests = lightTests(frame);
     for (uint word = 0; word < 2; word++)
     {
         uint bits = word == 0 ? mask.x : mask.y;
@@ -69,27 +70,40 @@ float4 traceLights(FrameConstants* frame, float3 position, float3 normal, float 
             uint bit = firstbitlow(bits);
             bits &= bits - 1u;
             uint i = word * 32u + bit;
-            float4 positionRange = spheres[i]; // range test before loading the 80-byte record
+            float4 positionRange = tests.spheres[i];
             float3 toLight = positionRange.xyz - position;
             float distanceToLight = length(toLight);
             if (distanceToLight >= positionRange.w || distanceToLight < 0.05)
                 continue;
-            GpuLight light = lights[i];
             float3 direction = toLight / distanceToLight;
             if (dot(normal, direction) <= 0.0)
                 continue;
-            if (light.params.w > 0.5)
-            {
-                float directionLength = length(light.direction.xyz);
-                if (directionLength > 1e-5 && -dot(direction, light.direction.xyz / directionLength) < light.params.z)
-                    continue; // outside the spot cone: unlit anyway
-            }
+            float4 cone = tests.cones[i];
+            if (cone.w >= -1.0 && -dot(direction, cone.xyz) < cone.w)
+                continue; // outside the spot cone: unlit anyway
             RayDesc ray;
             float offset = bias + length(position) * 2e-4;
             ray.Origin = position + normal * offset;
+            float stopShort = 0.1; // stop short of the lamp's own geometry
+            if (cone.w < -1.0)
+            {
+                // Point light with an emitter shape (light block, Config.LightEmitters = Fixture): the ray goes to a random
+                // point of the emitter, a new one every frame - the temporal filter turns that into a penumbra.
+                GpuLight light = lights[i];
+                if (dot(light.direction.xyz, light.direction.xyz) > 1e-8)
+                {
+                    float2 seed = pixel + frame->jitter.xy * 4096.0 + float(i) * 7.31;
+                    float noiseA = frac(52.9829189 * frac(dot(seed, float2(0.06711056, 0.00583715))));
+                    float noiseB = frac(52.9829189 * frac(dot(seed + 17.0, float2(0.00583715, 0.06711056))));
+                    toLight += light.direction.xyz * (noiseA * 2.0 - 1.0) + light.mask.xyz * (noiseB * 2.0 - 1.0);
+                    distanceToLight = length(toLight);
+                    direction = toLight / max(distanceToLight, 1e-4);
+                }
+                stopShort = max(stopShort, max(light.mask.w + 0.05, light.direction.w));
+            }
             ray.Direction = direction;
             ray.TMin = 0.0;
-            ray.TMax = max(distanceToLight - offset - 0.1, 0.0); // stop short of the lamp's own geometry
+            ray.TMax = max(distanceToLight - offset - stopShort, 0.0);
             if (rtOccludedSkipSelf(frame, ray, position, normal))
             {
                 if (word == 0)
@@ -165,12 +179,14 @@ float4 fragmentSun(VertexOutput input, out float4 lights)
     float deviation = saturate(1.0 - dot(facet, normal));
     deviation = (deviation == deviation) ? deviation : 0.0;
     float lightBias = clamp(0.15 + 25.0 * deviation, 0.15, 0.3);
-    lights = traceLights(frame, position, normal, lightBias);
+    lights = traceLights(frame, position, normal, lightBias, float2(pixel));
     }
     float3 toSun = -normalize(frame->sunDirection.xyz);
-    // Faces turned away from the sun get no direct light anyway; planet-occluded sun: nothing to trace.
+    // Faces turned away from the sun get no direct light anyway; planet-occluded sun: nothing to trace. -1, not "lit": at an
+    // inside corner the sunlit-side face next to it finds this texel at the same depth, and a stored 1 let the sun
+    // through there (dashed bright lines along corners, flecks at normal-mapped grooves; fixed 2026-12-18).
     if (dot(normal, toSun) <= 0.0 || planetSunOcclusion(frame, position, toSun) <= 0.0)
-        return float4(1.0, viewDepth, 0.0, 0.0);
+        return float4(-1.0, viewDepth, 0.0, 0.0);
     float visibility = push.soft != 0
         ? rayTracedSunShadowSoft(frame, position, normal, toSun, float2(pixel))
         : rayTracedSunVisibility(frame, position, normal, toSun);

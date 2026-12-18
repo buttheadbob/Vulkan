@@ -23,6 +23,11 @@ internal sealed unsafe class VulkanDevice : IDisposable
     public bool HasDedicatedTransfer { get; private set; }
     public uint TransferQueueFamily { get; private set; }
     public VkQueue TransferQueue { get; private set; }
+
+    // Second queue of the transfer family when that family can also compute (AMD: family 1 has several). Same family as the
+    // transfer queue on purpose: buffers are already shared between the graphics and the transfer family (GpuContext).
+    public bool HasAsyncCompute { get; private set; }
+    public VkQueue AsyncComputeQueue { get; private set; }
     public bool DeviceFaultEnabled { get; private set; }
     // Hardware ray tracing (VK_KHR_acceleration_structure + VK_KHR_ray_query), enabled when the GPU supports it
     // (Phase 6). VULKAN_NO_RT=1 leaves it off.
@@ -150,8 +155,15 @@ internal sealed unsafe class VulkanDevice : IDisposable
         features2.features.drawIndirectFirstInstance = selected.DrawIndirectFirstInstance;
         // Optional: fragment-shader invocation counts for the VULKAN_GPU_PROFILE overdraw log.
         features2.features.pipelineStatisticsQuery = selected.PipelineStatisticsQuery;
+        // Exact sample counts for the culling check (VULKAN_STATS_PASS=occlusion, VulkanRender.StatsOcclusion).
+        features2.features.occlusionQueryPrecise = Environment.GetEnvironmentVariable("VULKAN_STATS_PASS") == "occlusion";
 
+        var asyncCompute = transferFamily.HasValue && HasSpareComputeQueue(instance, physicalDevice, transferFamily.Value);
+        RenderLog.Info(asyncCompute
+            ? $"Async compute queue: family {transferFamily.Value}, queue 1"
+            : "No async compute queue; everything runs on the graphics queue");
         var priority = 1f;
+        var transferPriorities = stackalloc float[2] { 1f, 1f };
         var queueInfos = new VkDeviceQueueCreateInfo[transferFamily.HasValue ? 2 : 1];
         queueInfos[0] = new VkDeviceQueueCreateInfo
         {
@@ -164,8 +176,8 @@ internal sealed unsafe class VulkanDevice : IDisposable
             queueInfos[1] = new VkDeviceQueueCreateInfo
             {
                 queueFamilyIndex = transferFamily.Value,
-                queueCount = 1,
-                pQueuePriorities = &priority,
+                queueCount = asyncCompute ? 2u : 1u,
+                pQueuePriorities = transferPriorities,
             };
         }
 
@@ -190,6 +202,9 @@ internal sealed unsafe class VulkanDevice : IDisposable
             VkQueue transferQueue = VkQueue.Null;
             if (transferFamily.HasValue)
                 api.vkGetDeviceQueue(transferFamily.Value, 0, &transferQueue);
+            VkQueue asyncQueue = VkQueue.Null;
+            if (asyncCompute)
+                api.vkGetDeviceQueue(transferFamily.Value, 1, &asyncQueue);
 
             return new VulkanDevice
             {
@@ -202,6 +217,8 @@ internal sealed unsafe class VulkanDevice : IDisposable
                 HasDedicatedTransfer = transferFamily.HasValue,
                 TransferQueueFamily = transferFamily ?? queueFamily,
                 TransferQueue = transferQueue,
+                HasAsyncCompute = asyncCompute,
+                AsyncComputeQueue = asyncQueue,
                 DeviceFaultEnabled = faultEnabled,
                 RayTracing = rayTracing,
                 MeshShaders = meshShaders,
@@ -216,6 +233,16 @@ internal sealed unsafe class VulkanDevice : IDisposable
         var features2 = new VkPhysicalDeviceFeatures2 { pNext = &acceleration };
         instance.Api.vkGetPhysicalDeviceFeatures2(device, &features2);
         return acceleration.accelerationStructure && rayQuery.rayQuery;
+    }
+
+    private static bool HasSpareComputeQueue(VulkanInstance instance, VkPhysicalDevice device, uint family)
+    {
+        uint count;
+        instance.Api.vkGetPhysicalDeviceQueueFamilyProperties(device, &count, null);
+        var families = new VkQueueFamilyProperties[count];
+        fixed (VkQueueFamilyProperties* p = families)
+            instance.Api.vkGetPhysicalDeviceQueueFamilyProperties(device, &count, p);
+        return (families[family].queueFlags & VkQueueFlags.Compute) != 0 && families[family].queueCount >= 2;
     }
 
     // Prefers a queue family that only does transfers (a real copy engine). Falls back to any

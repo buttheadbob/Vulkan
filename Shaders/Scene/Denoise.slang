@@ -19,6 +19,7 @@ import Common.Environment;
 struct PushConstants
 {
     FrameConstants* frame;
+    uint2* rawBuffer;       // temporal: the estimate as a buffer (four half floats per texel) instead of rawTexture
     uint rawTexture;        // temporal: this frame's noisy estimate (rgb)
     uint inputTexture;      // atrous: previous iteration (rgb, a = variance)
     uint historyTexture;    // temporal: accumulated colour of the previous frame (0 = none)
@@ -29,7 +30,8 @@ struct PushConstants
     uint step;              // full-resolution pixels per texel
     uint iteration;         // atrous: 0, 1, 2 (sample distance 1, 2, 4 texels)
     uint finalPass;         // atrous: write the view depth into alpha for the consumer
-    uint pad;
+    uint rawWidth;          // size of the estimate
+    uint rawHeight;
     float alphaMin;         // lowest blend weight of a new sample (longest averaging window)
     float sigmaLuma;        // luminance edge-stopping tolerance in standard deviations
     float maxRadiance;      // clamp of a raw sample without usable history
@@ -57,6 +59,14 @@ VertexOutput vertexMain(uint vertexId : SV_VertexID)
 float lumaOf(float3 c)
 {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
+}
+
+float4 loadRaw(int2 texel)
+{
+    if (push.rawBuffer == nullptr)
+        return textures[NonUniformResourceIndex(push.rawTexture)].Load(int3(texel, 0));
+    uint2 p = push.rawBuffer[uint(texel.y) * push.rawWidth + uint(texel.x)];
+    return float4(f16tof32(p.x & 0xffffu), f16tof32(p.x >> 16), f16tof32(p.y & 0xffffu), f16tof32(p.y >> 16));
 }
 
 struct TemporalOutput
@@ -97,7 +107,7 @@ TemporalOutput temporalMain(VertexOutput input)
         normal = -normal;
     result.guide = float4(normal, viewDepth);
 
-    float4 rawSample = textures[NonUniformResourceIndex(push.rawTexture)].Load(int3(texel, 0));
+    float4 rawSample = loadRaw(texel);
     float3 raw = rawSample.rgb;
     // Checkerboard tracing (Scene/RtGi.slang): alpha 0.5 = not traced this frame. The history carries the texel; a
     // fresh texel (no history) takes the mean of its traced axial neighbours.
@@ -165,16 +175,14 @@ TemporalOutput temporalMain(VertexOutput input)
             result.moments = float4(m1History, m2History, lengthHistory, 0.0);
             return result;
         }
-        uint rawWidth, rawHeight;
-        textures[NonUniformResourceIndex(push.rawTexture)].GetDimensions(rawWidth, rawHeight);
         float3 neighbourSum = 0.0;
         float neighbourCount = 0.0;
         const int2 axial[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
         [unroll]
         for (int n = 0; n < 4; n++)
         {
-            int2 tap = clamp(texel + axial[n], int2(0, 0), int2(rawWidth - 1, rawHeight - 1));
-            float4 neighbour = textures[NonUniformResourceIndex(push.rawTexture)].Load(int3(tap, 0));
+            int2 tap = clamp(texel + axial[n], int2(0, 0), int2(push.rawWidth - 1, push.rawHeight - 1));
+            float4 neighbour = loadRaw(tap);
             if (neighbour.a > 0.75)
             {
                 neighbourSum += neighbour.rgb;
@@ -210,8 +218,6 @@ TemporalOutput temporalMain(VertexOutput input)
     else
     {
         // Fresh pixel: spatial estimate from the raw samples around it (5x5).
-        uint width, height;
-        textures[NonUniformResourceIndex(push.rawTexture)].GetDimensions(width, height);
         float sum = 0.0;
         float sumSquares = 0.0;
         float count = 0.0;
@@ -219,8 +225,8 @@ TemporalOutput temporalMain(VertexOutput input)
         {
             for (int dx = -2; dx <= 2; dx++)
             {
-                int2 tap = clamp(texel + int2(dx, dy), int2(0, 0), int2(width - 1, height - 1));
-                float lt = lumaOf(textures[NonUniformResourceIndex(push.rawTexture)].Load(int3(tap, 0)).rgb);
+                int2 tap = clamp(texel + int2(dx, dy), int2(0, 0), int2(push.rawWidth - 1, push.rawHeight - 1));
+                float lt = lumaOf(loadRaw(tap).rgb);
                 sum += lt;
                 sumSquares += lt * lt;
                 count += 1.0;
@@ -247,34 +253,35 @@ float4 atrousMain(VertexOutput input) : SV_Target0
     if (guide.a <= 0.0)
         return float4(center.rgb, 0.0); // sky / no surface: view depth 0 never matches a fragment
 
-    // Standard deviation at the centre from the 3x3 gaussian-filtered variance (SVGF): a single noisy variance estimate
-    // would make the luminance tolerance itself noisy.
-    float varianceSum = 0.0;
-    float varianceWeight = 0.0;
+    // Standard deviation at the centre from the variance filtered with its four neighbours (SVGF uses 3x3): a single noisy
+    // variance estimate would make the luminance tolerance itself noisy.
+    const int2 axial[4] = { int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };
+    float varianceSum = center.a * 4.0;
     [unroll]
-    for (int vy = -1; vy <= 1; vy++)
+    for (int n = 0; n < 4; n++)
     {
-        [unroll]
-        for (int vx = -1; vx <= 1; vx++)
-        {
-            int2 tap = clamp(texel + int2(vx, vy), int2(0, 0), int2(width - 1, height - 1));
-            float w = (vx == 0 ? 2.0 : 1.0) * (vy == 0 ? 2.0 : 1.0);
-            varianceSum += textures[NonUniformResourceIndex(push.inputTexture)].Load(int3(tap, 0)).a * w;
-            varianceWeight += w;
-        }
+        int2 tap = clamp(texel + axial[n], int2(0, 0), int2(width - 1, height - 1));
+        varianceSum += textures[NonUniformResourceIndex(push.inputTexture)].Load(int3(tap, 0)).a * 2.0;
     }
-    float sigma = sqrt(max(varianceSum / varianceWeight, 0.0));
+    float sigma = sqrt(max(varianceSum / 12.0, 0.0));
     float centerLuma = lumaOf(center.rgb);
 
     const float kernel[5] = { 1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0 };
     int stride = 1 << push.iteration;
-    float3 colorSum = float3(0.0, 0.0, 0.0);
-    float varianceOut = 0.0;
-    float weightSum = 0.0;
+    // The centre is loaded already (all its edge weights are 1). The four corners are left out: 1.6 % of the kernel's weight
+    // for 8 of the fetches, and this pass is limited by its fetches.
+    float centerWeight = kernel[2] * kernel[2];
+    float3 colorSum = center.rgb * centerWeight;
+    float varianceOut = center.a * centerWeight * centerWeight;
+    float weightSum = centerWeight;
+    [unroll]
     for (int dy = -2; dy <= 2; dy++)
     {
+        [unroll]
         for (int dx = -2; dx <= 2; dx++)
         {
+            if ((dx == 0 && dy == 0) || abs(dx) + abs(dy) == 4)
+                continue;
             int2 tap = texel + int2(dx, dy) * stride;
             if (any(tap < int2(0, 0)) || any(tap >= int2(width, height)))
                 continue;
@@ -292,8 +299,6 @@ float4 atrousMain(VertexOutput input) : SV_Target0
             weightSum += w;
         }
     }
-    if (weightSum <= 1e-6)
-        return float4(center.rgb, push.finalPass != 0u ? guide.a : center.a);
     float3 color = colorSum / weightSum;
     float variance = varianceOut / (weightSum * weightSum);
     return float4(color, push.finalPass != 0u ? guide.a : variance);

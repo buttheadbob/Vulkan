@@ -517,6 +517,14 @@ ResolveOutput resolveMain(VertexOutput input) : SV_Target0
         push.frame.rtReflections != 0)
         color = sampleTexture(push.frame.rtReflections, SamplerSlot.LinearClamp, input.uv).rgb;
 
+    // Debug view 77: which pixels cast rays. Red: reflection ray, green: faces the sun (shadow mask ray), blue: surface.
+    if (primaryRtView == 77)
+        return resolveResult(float3(
+            push.frame.rtReflections != 0 && sampleTexture(push.frame.rtReflections, SamplerSlot.PointClamp, input.uv).a > 0.5
+                ? 1.0 : 0.0,
+            depth > 0.0 && dot(gbuffer.xyz * 2.0 - 1.0, -push.frame.sunDirection.xyz) > 0.0 ? 1.0 : 0.0,
+            depth > 0.0 ? 1.0 : 0.0), 0.0, 0.0);
+
     // Sky pixels: the Fog.sky haze is applied to the skybox itself (Scene/Skybox.slang), before the atmosphere.
     if (depth > 0.00001)
     {

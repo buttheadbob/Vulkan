@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using ClientPlugin.Render.Textures;
 using VRage.Utils;
@@ -86,6 +87,12 @@ internal sealed class SceneActor
 
     // Per-frame GPU actor record needs a refresh (world, visibility, instance range, local bounds)
     public bool StateDirty;
+    // Nothing but the transform changed since the last record update (ModelPass.MoveRecords instead of a rebuild).
+    public bool OnlyMoved;
+    // Moved, but has other changes too: if those are postponed, it must still be moved in this frame.
+    public bool AlsoMoved;
+    // On SceneActors.MovedRoots.
+    public bool SubtreeMoved;
 
     // Cached parts/material records need a refresh (colour, emissive, flags, texture changes)
     public bool MaterialDirty;
@@ -211,30 +218,122 @@ internal sealed class SceneActors
     // Changes that require a full part-cache rebuild rather than an incremental append.
     public long FullRevision => fullRevision;
 
-    private void MarkDirty(SceneActor actor)
+    private void MarkDirty(SceneActor actor, bool onlyMoved = false)
     {
         if (actor.StateDirty)
+        {
+            actor.OnlyMoved &= onlyMoved;
+            actor.AlsoMoved |= onlyMoved;
             return;
+        }
 
         actor.StateDirty = true;
+        actor.OnlyMoved = actor.AlsoMoved = onlyMoved;
         dirtyActors.Add(actor);
+    }
+
+    // Large parents (ships) are only noted when they move; ModelPass.MoveSubtrees walks their thousands of blocks in parallel.
+    private const int ParallelMoveChildren = 64;
+    private readonly List<SceneActor> movedRoots = new();
+    public List<SceneActor> MovedRoots => movedRoots;
+    public List<uint> ChildIds(uint id) => children.GetValueOrDefault(id);
+
+    private void MarkMoved(SceneActor actor)
+    {
+        if (!children.TryGetValue(actor.Id, out var childIds) || childIds.Count < ParallelMoveChildren)
+        {
+            MarkDirtyTree(actor, onlyMoved: true);
+            return;
+        }
+        if (actor.SubtreeMoved)
+            return;
+        actor.SubtreeMoved = true;
+        movedRoots.Add(actor);
+    }
+
+    public bool AncestorMoved(SceneActor actor)
+    {
+        for (var depth = 0; depth < 8 && actor.ParentId != 0 && actors.TryGetValue(actor.ParentId, out actor); depth++)
+        {
+            if (actor.SubtreeMoved)
+                return true;
+        }
+        return false;
+    }
+
+    public void ClearMovedRoots()
+    {
+        foreach (var actor in movedRoots)
+            actor.SubtreeMoved = false;
+        movedRoots.Clear();
+    }
+
+    // Takes everything off the dirty list except the given actors (postponed to the next frame, still marked).
+    public void KeepDirty(List<SceneActor> postponed)
+    {
+        foreach (var actor in dirtyActors)
+            actor.StateDirty = false;
+        dirtyActors.Clear();
+        foreach (var actor in postponed)
+        {
+            actor.StateDirty = true;
+            actor.OnlyMoved = actor.AlsoMoved = false;
+            dirtyActors.Add(actor);
+        }
     }
 
     // A parent transform moves its whole subtree; cached world matrices are invalidated globally by
     // transformRevision, but every descendant needs its GPU actor record refreshed.
-    private void MarkDirtyTree(SceneActor actor, int depth = 0)
+    private void MarkDirtyTree(SceneActor actor, int depth = 0, bool onlyMoved = false)
     {
         if (depth > 8)
             return;
 
-        MarkDirty(actor);
+        MarkDirty(actor, onlyMoved);
         if (!children.TryGetValue(actor.Id, out var childIds))
             return;
 
         foreach (var childId in childIds)
         {
             if (actors.TryGetValue(childId, out var child))
-                MarkDirtyTree(child, depth + 1);
+                MarkDirtyTree(child, depth + 1, onlyMoved);
+        }
+    }
+
+    // VULKAN_TEST_FLIGHT_REST=<seconds>: 4 s of flight, then this long at rest, repeated (shadow state after landing).
+    private static readonly double testFlightPause = double.TryParse(Environment.GetEnvironmentVariable("VULKAN_TEST_FLIGHT_REST"),
+        System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var pause) ? pause : 0.0;
+    // VULKAN_TEST_FLIGHT=<metres> (measurement only): every large grid swings to and fro by this distance, one period in 4 s,
+    // in the renderer only (the game and the save know nothing of it). As in real flight, all its blocks move every frame.
+    private static readonly double testFlight = double.TryParse(Environment.GetEnvironmentVariable("VULKAN_TEST_FLIGHT"),
+        System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var metres) ? metres : 0.0;
+    private readonly Dictionary<uint, MatrixD> testFlightRest = new();
+    private long testFlightStart;
+    private bool testFlightResting;
+    public static bool TestFlight => testFlight > 0.0;
+
+    public void SimulateFlight()
+    {
+        if (testFlightStart == 0)
+            testFlightStart = Stopwatch.GetTimestamp();
+        var time = Stopwatch.GetElapsedTime(testFlightStart).TotalSeconds;
+        var resting = testFlightPause > 0.0 && (time %= 4.0 + testFlightPause) > 4.0;
+        if (resting && testFlightResting)
+            return;
+        testFlightResting = resting;
+        // The first frame at rest puts everything back exactly where it was.
+        var offset = resting ? 0.0 : testFlight * Math.Sin(time * Math.PI / 2.0);
+        foreach (var (id, list) in children)
+        {
+            if (list.Count < 100 || !actors.TryGetValue(id, out var root) || root.ParentId != 0)
+                continue;
+            if (!testFlightRest.TryGetValue(id, out var rest))
+                testFlightRest[id] = rest = root.WorldMatrix;
+            var moved = rest;
+            moved.Translation += rest.Up * offset;
+            root.WorldMatrix = moved;
+            transformRevision++;
+            MarkMoved(root);
         }
     }
 
@@ -543,7 +642,7 @@ internal sealed class SceneActors
             {
                 actor.WorldMatrix = message.Data.WorldMatrix;
                 transformRevision++;
-                MarkDirtyTree(actor);
+                MarkMoved(actor);
             }
         }
         if (message.Data.HasLocalMatrix)
@@ -555,7 +654,7 @@ internal sealed class SceneActors
             {
                 actor.LocalMatrix = message.Data.LocalMatrix;
                 transformRevision++;
-                MarkDirtyTree(actor);
+                MarkMoved(actor);
             }
         }
         if (message.Data.HasLocalAABB)
@@ -971,6 +1070,11 @@ internal sealed class SceneActors
             removed.StateDirty = false;
             dirtyActors.Remove(removed);
         }
+        if (removed.SubtreeMoved)
+        {
+            removed.SubtreeMoved = false;
+            movedRoots.Remove(removed);
+        }
         if (removed.MaterialDirty)
         {
             removed.MaterialDirty = false;
@@ -1012,6 +1116,7 @@ internal sealed class SceneActors
         removedActorIds.Clear();
         recreatedActors.Clear();
         children.Clear();
+        movedRoots.Clear();
         revRemove++;
         revision++;
         fullRevision++;

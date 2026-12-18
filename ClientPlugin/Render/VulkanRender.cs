@@ -338,6 +338,7 @@ public sealed class VulkanRender : IMyRender
             skyboxPass = new SkyboxPass(gpu, sceneSamples);
             billboards = new BillboardPass(gpu, textures);
             sceneLights.Textures = textures;
+            sceneLights.Models = models;
             actors.Textures = textures;
             billboards.ActorRecord = id => modelPass?.RecordIndexOf(id) ?? -1;
             thrusters = new ThrusterPass(gpu);
@@ -575,6 +576,35 @@ public sealed class VulkanRender : IMyRender
     {
         var value = Environment.GetEnvironmentVariable(name);
         return float.TryParse(value, out var result) && result > 0f ? result : fallback;
+    }
+
+    // VULKAN_SERIAL_PASSES=1: the side-by-side passes run one after the other (true per-pass times). =ab: both orders in turn,
+    // 120 frames each, with one GPU profile label per order for the whole group (the time stamps between the passes keep the
+    // GPU from overlapping them, so the single passes have no label then).
+    private static readonly string SerialPasses = Environment.GetEnvironmentVariable("VULKAN_SERIAL_PASSES");
+    private static readonly bool SerialPassesAb = SerialPasses == "ab";
+    private uint serialPassesFrame;
+    private bool serialPassesNow = SerialPasses == "1";
+
+    private void MarkGrouped(string name)
+    {
+        if (!SerialPassesAb)
+            ProfileMark(name);
+    }
+
+    private unsafe void SerialPassBarrier(VkCommandBuffer commands)
+    {
+        if (!serialPassesNow)
+            return;
+        var barrier = new VkMemoryBarrier2
+        {
+            srcStageMask = VkPipelineStageFlags2.AllCommands,
+            srcAccessMask = VkAccessFlags2.MemoryWrite,
+            dstStageMask = VkPipelineStageFlags2.AllCommands,
+            dstAccessMask = VkAccessFlags2.MemoryRead | VkAccessFlags2.MemoryWrite,
+        };
+        var dependency = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &barrier };
+        device.Api.vkCmdPipelineBarrier2(commands, &dependency);
     }
 
     private unsafe void RecordGlassDepth(VkCommandBuffer commands)
@@ -1015,6 +1045,7 @@ public sealed class VulkanRender : IMyRender
         ProfileMark("offscreen");
         if (drawScene)
             RecordScene(commands);
+        commands = frameLoop.Commands; // RecordScene may have split the frame (async compute)
         if (drawScene)
         {
             // The world's postprocess settings (UpdatePostprocessSettings), not the shipped defaults.
@@ -1266,6 +1297,13 @@ public sealed class VulkanRender : IMyRender
     // VULKAN_GPU_PROFILE=1 (device with pipelineStatisticsQuery): fragment-shader invocations and input primitives of
     // the opaque model pass (phase 1), logged every 5 s as an overdraw estimate (invocations / render pixels).
     private static readonly bool StatsVoxels = Environment.GetEnvironmentVariable("VULKAN_STATS_PASS") == "voxels";
+    // VULKAN_STATS_PASS=transparent: the pass statistics count the glass pass instead.
+    private static readonly bool StatsTransparent = Environment.GetEnvironmentVariable("VULKAN_STATS_PASS") == "transparent";
+    // VULKAN_STATS_PASS=shadow: the sun cascades.
+    private static readonly bool StatsShadow = Environment.GetEnvironmentVariable("VULKAN_STATS_PASS") == "shadow";
+    // VULKAN_STATS_PASS=occlusion: samples that pass the depth test in the second occlusion phase (see
+    // CullParams.ActorBoxMode). An occlusion query: shader invocations also count fragments the late depth test rejects.
+    private static readonly bool StatsOcclusion = Environment.GetEnvironmentVariable("VULKAN_STATS_PASS") == "occlusion";
     private static readonly bool SpotStats = Environment.GetEnvironmentVariable("VULKAN_SHADOW_STATS") == "1";
     private long spotStatsLog;
     private static readonly bool DepthPrepassEnabled = Environment.GetEnvironmentVariable("VULKAN_DEPTH_PREPASS") != "0";
@@ -1286,9 +1324,9 @@ public sealed class VulkanRender : IMyRender
         {
             var info = new VkQueryPoolCreateInfo
             {
-                queryType = VkQueryType.PipelineStatistics,
+                queryType = StatsOcclusion ? VkQueryType.Occlusion : VkQueryType.PipelineStatistics,
                 queryCount = (uint)FrameLoop.FramesInFlight,
-                pipelineStatistics = VkQueryPipelineStatisticFlags.FragmentShaderInvocations |
+                pipelineStatistics = StatsOcclusion ? VkQueryPipelineStatisticFlags.None : VkQueryPipelineStatisticFlags.FragmentShaderInvocations |
                                      VkQueryPipelineStatisticFlags.InputAssemblyPrimitives |
                                      VkQueryPipelineStatisticFlags.VertexShaderInvocations |
                                      VkQueryPipelineStatisticFlags.ClippingInvocations |
@@ -1307,6 +1345,11 @@ public sealed class VulkanRender : IMyRender
             if (api.vkGetQueryPoolResults(opaqueStatsPool, slotIndex, 1, 40, results, 40,
                     VkQueryResultFlags.Bit64) == VkResult.Success)
             {
+                if (StatsOcclusion)
+                {
+                    results[4] = results[0];
+                    results[0] = 0;
+                }
                 // Statistics are reported in bit order: input-assembly primitives, vertex-shader invocations,
                 // clipping invocations, clipping primitives, fragment invocations.
                 opaqueStatsPrimitives += results[0];
@@ -1321,7 +1364,7 @@ public sealed class VulkanRender : IMyRender
         {
             opaqueStatsLog = Environment.TickCount64;
             var pixels = (double)sceneTargets.Extent.width * sceneTargets.Extent.height;
-            RenderLog.Info($"Opaque pass statistics ({opaqueStatsSamples} frames): {opaqueStatsFragments / opaqueStatsSamples / 1e6:F2}M " +
+            RenderLog.Info($"{(StatsOcclusion ? "Occlusion phase 2" : StatsTransparent ? "Glass" : StatsShadow ? "Shadow" : StatsVoxels ? "Voxel" : "Opaque")} pass statistics ({opaqueStatsSamples} frames): {opaqueStatsFragments / opaqueStatsSamples / 1e6:F6}M " +
                            $"fragment invocations = {opaqueStatsFragments / opaqueStatsSamples / pixels:F2} x the render pixels, " +
                            $"{opaqueStatsPrimitives / opaqueStatsSamples / 1e6:F2}M input primitives, " +
                            $"{opaqueStatsVertices / opaqueStatsSamples / 1e6:F2}M vertex invocations " +
@@ -1331,7 +1374,8 @@ public sealed class VulkanRender : IMyRender
             opaqueStatsSamples = 0;
         }
         api.vkCmdResetQueryPool(commands, opaqueStatsPool, slotIndex, 1);
-        api.vkCmdBeginQuery(commands, opaqueStatsPool, slotIndex, 0);
+        api.vkCmdBeginQuery(commands, opaqueStatsPool, slotIndex,
+            StatsOcclusion ? VkQueryControlFlags.Precise : VkQueryControlFlags.None);
         switch (slotIndex)
         {
             case 0: opaqueStatsWritten0 = true; break;
@@ -1418,6 +1462,31 @@ public sealed class VulkanRender : IMyRender
         1 => 256,
         _ => 512,
     };
+
+    // The TLAS is filled and built on the compute queue while the graphics queue draws shadows, the depth pre-pass and the
+    // opaque scene (roadmap A4; 0.2 ms less per frame). VULKAN_ASYNC_TLAS=0 keeps it on the graphics queue, "ab" alternates every 120 frames inside one run and reports the frame
+    // time of both variants (the profiler's total mixes them).
+    private static readonly string asyncTlasMode = Environment.GetEnvironmentVariable("VULKAN_ASYNC_TLAS");
+    private long asyncTlasFrame;
+    private bool AsyncTlasNow()
+    {
+        if (asyncTlasMode == "0" || !frameLoop.AsyncComputeAvailable)
+            return false;
+        var now = asyncTlasMode != "ab" || asyncTlasFrame++ / 120 % 2 == 0;
+        if (asyncTlasMode == "ab")
+            gpuProfiler?.Variant(now ? "async" : "graphics-queue");
+        return now;
+    }
+
+    // A new graphics command buffer starts without state: bind the descriptor sets again.
+    private VkCommandBuffer ContinueFrame()
+    {
+        var commands = frameLoop.Commands;
+        gpu.Bindless.Bind(commands, VkPipelineBindPoint.Graphics);
+        gpu.Bindless.Bind(commands, VkPipelineBindPoint.Compute);
+        gpuProfiler?.Continue(commands);
+        return commands;
+    }
 
     private unsafe void RecordScene(VkCommandBuffer commands)
     {
@@ -1578,13 +1647,26 @@ public sealed class VulkanRender : IMyRender
                     accelerationStructures.ExtraInstances.Count > 0))
             {
                 cpuProfiler?.Mark("tlas-inputs");
-                accelerationStructures.RecordTlas(commands, frameLoop.FrameSlot, tlasActors, tlasActorCount, tlasTable,
+                var tlasAsync = AsyncTlasNow() && modelPass.CubeAgeAddress == 0; // block ages are written later this frame
+                var tlasCommands = commands;
+                if (tlasAsync)
+                {
+                    tlasCommands = frameLoop.BeginAsyncCompute();
+                    commands = ContinueFrame();
+                    gpuProfiler?.BeginAsync(tlasCommands, "async-tlas");
+                }
+                accelerationStructures.RecordTlas(tlasCommands, frameLoop.FrameSlot, tlasActors, tlasActorCount, tlasTable,
                     tlasCapacity, (Vector3)(camera.Position - modelPass.RenderOrigin),
-                    modelPass.CubeAgeAddress, ModelPass.RtCullAge);
+                    modelPass.CubeAgeAddress, ModelPass.RtCullAge, tlasAsync);
+                if (tlasAsync)
+                    gpuProfiler?.EndAsync(tlasCommands);
                 ProfileMark("tlas");
             }
+            var shadowStats = StatsShadow && BeginOpaqueStatistics(commands);
             modelPass.RecordShadow(commands, camera, gpuProfiler != null || cpuProfiler != null ? ProfileMark : null,
                 voxelPass == null ? null : RecordVoxelShadowCasters);
+            if (shadowStats)
+                device.Api.vkCmdEndQuery(commands, opaqueStatsPool, (uint)frameLoop.FrameSlot);
             // Long-range voxel terrain shadows (mountains over valleys at low sun), voxels only.
             if (modelPass.ShadowsReady && voxelPass != null && !noTerrainShadow)
             {
@@ -1682,21 +1764,21 @@ public sealed class VulkanRender : IMyRender
             api.vkCmdPipelineBarrier2(commands, &prepassDependency);
             depthAttachment.loadOp = VkAttachmentLoadOp.Load;
             modelPass.DepthPrepassActive = true;
-            ProfileMark("depth-prepass");
+            ProfileMark(modelPass.MeshletsThisFrame ? "depth-prepass-mesh" : "depth-prepass");
         }
         api.vkCmdBeginRendering(commands, &renderingInfo);
         if (sceneReady)
         {
             skyboxPass.Record(commands, sceneTargets, frameConstants);
             // VULKAN_STATS_PASS=voxels: the statistics query wraps the voxel pass instead of the opaque models.
-            var statsQuery = !StatsVoxels && BeginOpaqueStatistics(commands);
+            var statsQuery = !StatsVoxels && !StatsTransparent && !StatsOcclusion && !StatsShadow && BeginOpaqueStatistics(commands);
             lastDrawnActors = modelPass.Record(commands, sceneTargets, camera, loddingSettings, actors,
                 frameConstants, out lastCulledActors);
             modelPass.DepthPrepassActive = false;
             if (statsQuery)
                 api.vkCmdEndQuery(commands, opaqueStatsPool, (uint)frameLoop.FrameSlot);
             ProfileMark("opaque-models");
-            var voxelStats = StatsVoxels && BeginOpaqueStatistics(commands);
+            var voxelStats = StatsVoxels && !StatsTransparent && BeginOpaqueStatistics(commands);
             voxelPass?.Record(commands, sceneTargets, camera, frameConstants);
             if (voxelStats)
                 api.vkCmdEndQuery(commands, opaqueStatsPool, (uint)frameLoop.FrameSlot);
@@ -1749,7 +1831,10 @@ public sealed class VulkanRender : IMyRender
                 var colorDependencyInfo = new VkDependencyInfo { memoryBarrierCount = 1, pMemoryBarriers = &colorDependency };
                 api.vkCmdPipelineBarrier2(commands, &colorDependencyInfo);
                 api.vkCmdBeginRendering(commands, &renderingInfo);
+                var occlusionStats = StatsOcclusion && BeginOpaqueStatistics(commands);
                 modelPass.RecordOcclusionDraws(commands, sceneTargets, frameConstants);
+                if (occlusionStats)
+                    api.vkCmdEndQuery(commands, opaqueStatsPool, (uint)frameLoop.FrameSlot);
                 ProfileMark("occlusion-draws");
             }
             voxelPass?.RecordFoliage(commands, sceneTargets.Extent, frameConstants);
@@ -1800,21 +1885,45 @@ public sealed class VulkanRender : IMyRender
                 sceneTargets.VelocityLayout = VkImageLayout.ShaderReadOnlyOptimal;
             }
 
-            var depthBarrier = new VkImageMemoryBarrier2
+            // First TLAS readers: wait for the compute queue here.
+            if (frameLoop.AsyncComputeOpen)
             {
-                srcStageMask = VkPipelineStageFlags2.LateFragmentTests | VkPipelineStageFlags2.EarlyFragmentTests,
-                srcAccessMask = VkAccessFlags2.DepthStencilAttachmentWrite,
-                dstStageMask = VkPipelineStageFlags2.EarlyFragmentTests | VkPipelineStageFlags2.LateFragmentTests,
-                dstAccessMask = VkAccessFlags2.DepthStencilAttachmentRead | VkAccessFlags2.DepthStencilAttachmentWrite,
-                oldLayout = VkImageLayout.DepthAttachmentOptimal,
-                newLayout = VkImageLayout.DepthAttachmentOptimal,
-                image = sceneTargets.Depth.Handle,
-                subresourceRange = sceneTargets.Depth.FullRange,
-                srcQueueFamilyIndex = uint.MaxValue,
-                dstQueueFamilyIndex = uint.MaxValue,
-            };
-            var depthDependency = new VkDependencyInfo { imageMemoryBarrierCount = 1, pImageMemoryBarriers = &depthBarrier };
-            api.vkCmdPipelineBarrier2(commands, &depthDependency);
+                ProfileMark("before-async-wait");
+                frameLoop.WaitForAsyncCompute();
+                commands = ContinueFrame();
+                ProfileMark("async-wait");
+            }
+
+            if (SerialPassesAb)
+            {
+                serialPassesNow = serialPassesFrame++ / 120 % 2 == 0;
+                ProfileMark("before-group");
+            }
+            // Side-by-side passes: the glass, the ray-traced reflections, the sun/lamp mask and the GI trace only read the
+            // finished depth, G-buffer and TLAS and write their own targets. All barriers are recorded before and after the
+            // group, none inside, so the GPU overlaps them. One after the other, every pass waited for the last slow rays of
+            // the pass before it (1,000 glass pixels cost 0.3 ms). See SerialPasses for the A/B switch.
+            // DepthReadOnlyOptimal: depth test and shader reads at the same time.
+            frameLoop.Barrier(sceneTargets.Depth.Handle, sceneTargets.Depth.FullRange,
+                VkPipelineStageFlags2.LateFragmentTests | VkPipelineStageFlags2.EarlyFragmentTests,
+                VkAccessFlags2.DepthStencilAttachmentWrite, VkImageLayout.DepthAttachmentOptimal,
+                VkPipelineStageFlags2.EarlyFragmentTests | VkPipelineStageFlags2.LateFragmentTests |
+                VkPipelineStageFlags2.FragmentShader | VkPipelineStageFlags2.ComputeShader,
+                VkAccessFlags2.DepthStencilAttachmentRead | VkAccessFlags2.ShaderSampledRead,
+                VkImageLayout.DepthReadOnlyOptimal);
+            sceneTargets.DepthLayout = VkImageLayout.DepthReadOnlyOptimal;
+            var drawMask = sceneReady && rtShadowMask != null && rtShadowMask.Prepare(frameLoop, sceneTargets, frameConstants,
+                lastFrameConstantsData.Tlas != 0 ? lastFrameConstantsData.RtShadowQuality : 0u);
+            var drawReflections = sceneReady && rtReflections != null && lastFrameConstantsData.RtReflections != 0 &&
+                                  rtReflections.Prepare(frameLoop, sceneTargets, frameConstants, RtReflectionLevel);
+            var drawGi = sceneReady && rtGi != null && lastFrameConstantsData.Tlas != 0 &&
+                         rtGi.Prepare(frameLoop, sceneTargets, frameConstants, RtGiLevel);
+
+            // The GI rays are a compute dispatch (RtGiPass): the barriers of what they read (G-buffer, shadow maps, skinned
+            // vertices) name the fragment or geometry stages only.
+            if (drawGi)
+                frameLoop.MemoryBarrier(VkPipelineStageFlags2.AllCommands, VkAccessFlags2.MemoryWrite,
+                    VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.MemoryRead);
 
             frameLoop.Barrier(sceneTargets.OitAccum.Handle, sceneTargets.OitAccum.FullRange,
                 sceneTargets.OitAccumLayout == VkImageLayout.Undefined ? VkPipelineStageFlags2.None : VkPipelineStageFlags2.FragmentShader,
@@ -1868,9 +1977,9 @@ public sealed class VulkanRender : IMyRender
             var oitDepth = new VkRenderingAttachmentInfo
             {
                 imageView = sceneTargets.Depth.View,
-                imageLayout = VkImageLayout.DepthAttachmentOptimal,
+                imageLayout = VkImageLayout.DepthReadOnlyOptimal,
                 loadOp = VkAttachmentLoadOp.Load,
-                storeOp = VkAttachmentStoreOp.Store,
+                storeOp = VkAttachmentStoreOp.None, // never written
             };
             var oitInfo = new VkRenderingInfo
             {
@@ -1883,44 +1992,77 @@ public sealed class VulkanRender : IMyRender
 
             // Decals are collected before the transparent pass: visible glass decals need the glass depth layer.
             decalPass?.Prepare(camera, actors, frameConstants);
+            var transparentStats = StatsTransparent && BeginOpaqueStatistics(commands);
             api.vkCmdBeginRendering(commands, &oitInfo);
             if (!debugNoTransparent)
                 lastDrawnActors += modelPass.RecordTransparent(commands, sceneTargets, frameConstants);
             api.vkCmdEndRendering(commands);
-            ProfileMark("transparent-models");
+            if (transparentStats)
+                api.vkCmdEndQuery(commands, opaqueStatsPool, (uint)frameLoop.FrameSlot);
+            MarkGrouped("transparent-models");
+            SerialPassBarrier(commands);
+            if (drawReflections)
+            {
+                rtReflections.Draw(commands, sceneTargets, frameConstants);
+                MarkGrouped("rt-reflections");
+                SerialPassBarrier(commands);
+            }
+            // Ray-traced sun and lamp mask for the next frame's forward pass (Medium/High).
+            if (drawMask)
+            {
+                rtShadowMask.Draw(commands, sceneTargets, frameConstants);
+                MarkGrouped("rt-shadow-mask");
+                SerialPassBarrier(commands);
+            }
+            if (CullParams.ActorBoxAb)
+                gpuProfiler?.Variant(CullParams.ActorBoxMode != 0 ? "box" : "sphere");
+            if (CullParams.ShadowTexelAb)
+                gpuProfiler?.Variant(CullParams.ShadowTexelFactor != 0f ? "texel-lod" : "view-lod");
+            if (RtGiPass.ComputeAb)
+                gpuProfiler?.Variant(drawGi && rtGi.Compute ? "gi-compute" : "gi-pixel");
+            if (drawGi)
+            {
+                rtGi.Draw(commands, sceneTargets, frameConstants);
+                rtGi.Dispatch(commands, frameLoop.FrameSlot, sceneTargets, frameConstants);
+                MarkGrouped("rt-gi-trace"); // the group's passes overlap: only the sum of its marks is meaningful
+            }
+            if (SerialPassesAb)
+                ProfileMark(serialPassesNow ? "group-serial" : "group-side-by-side");
+            if (drawReflections)
+                rtReflections.Finish(frameLoop, sceneTargets);
+            if (drawMask)
+                rtShadowMask.Finish(frameLoop, sceneTargets);
+            if (drawGi)
+                rtGi.Finish(frameLoop, sceneTargets);
+
+            // Billboards read the scene depth themselves (stock SOFT_PARTICLE: manual depth test + soft fade), so
+            // they draw into the OIT targets without a depth attachment.
+            frameLoop.Barrier(sceneTargets.Depth.Handle, sceneTargets.Depth.FullRange,
+                VkPipelineStageFlags2.EarlyFragmentTests | VkPipelineStageFlags2.LateFragmentTests |
+                VkPipelineStageFlags2.FragmentShader | VkPipelineStageFlags2.ComputeShader,
+                VkAccessFlags2.DepthStencilAttachmentRead | VkAccessFlags2.ShaderSampledRead,
+                VkImageLayout.DepthReadOnlyOptimal,
+                VkPipelineStageFlags2.FragmentShader | VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderSampledRead,
+                VkImageLayout.ShaderReadOnlyOptimal);
+            sceneTargets.DepthLayout = VkImageLayout.ShaderReadOnlyOptimal;
+            // The billboards below blend onto the glass in the same two targets.
+            foreach (var image in (ReadOnlySpan<GpuImage>)[sceneTargets.OitAccum, sceneTargets.OitReveal])
+                frameLoop.Barrier(image.Handle, image.FullRange,
+                    VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
+                    VkImageLayout.ColorAttachmentOptimal,
+                    VkPipelineStageFlags2.ColorAttachmentOutput,
+                    VkAccessFlags2.ColorAttachmentRead | VkAccessFlags2.ColorAttachmentWrite,
+                    VkImageLayout.ColorAttachmentOptimal);
 
             // Glass decals (bullet holes in windows): nearest-glass depth layer, only on frames that need it
             // (stock renders its "second layer" depth only when transparent decals are visible).
             if (!debugNoTransparent && decalPass is { HasGlassDecals: true })
                 RecordGlassDepth(commands);
-
-            // Billboards read the scene depth themselves (stock SOFT_PARTICLE: manual depth test + soft fade), so
-            // they draw into the OIT targets without a depth attachment once the depth is readable.
-            frameLoop.Barrier(sceneTargets.Depth.Handle, sceneTargets.Depth.FullRange,
-                VkPipelineStageFlags2.EarlyFragmentTests | VkPipelineStageFlags2.LateFragmentTests,
-                VkAccessFlags2.DepthStencilAttachmentRead | VkAccessFlags2.DepthStencilAttachmentWrite,
-                VkImageLayout.DepthAttachmentOptimal,
-                VkPipelineStageFlags2.FragmentShader | VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderSampledRead,
-                VkImageLayout.ShaderReadOnlyOptimal);
-            sceneTargets.DepthLayout = VkImageLayout.ShaderReadOnlyOptimal;
             if (sceneReady && !debugNoTransparent)
                 particlePass?.RecordCollide(commands);
-            // Ray-traced sun mask for the next frame's forward pass (Medium/High): depth + G-buffer are readable here.
-            if (sceneReady && rtShadowMask != null)
+            if (drawGi)
             {
-                rtShadowMask.Record(commands, frameLoop, sceneTargets, frameConstants,
-                    lastFrameConstantsData.Tlas != 0 ? lastFrameConstantsData.RtShadowQuality : 0u);
-                ProfileMark("rt-shadow-mask");
-            }
-            if (sceneReady && rtReflections != null && lastFrameConstantsData.RtReflections != 0)
-            {
-                rtReflections.Record(commands, frameLoop, sceneTargets, frameConstants, RtReflectionLevel);
-                ProfileMark("rt-reflections");
-            }
-            if (sceneReady && rtGi != null && lastFrameConstantsData.Tlas != 0)
-            {
-                rtGi.Record(commands, frameLoop, sceneTargets, frameConstants, RtGiLevel,
-                    gpuProfiler != null ? ProfileMark : null);
+                rtGi.Denoise(commands, frameLoop, sceneTargets, frameConstants);
                 ProfileMark("rt-gi-denoise");
             }
             oitAttachments[0].loadOp = VkAttachmentLoadOp.Load;
@@ -2321,6 +2463,7 @@ public sealed class VulkanRender : IMyRender
         }
         var constants = camera.BuildFrameConstants(environment, fog, skyboxSlot, iblSlot, brdfSlot, iblMips);
         // jitter.z: seconds (wrapped) for shader animation (hologram scanlines, Scene/Model.slang).
+        constants.PixelToNdc = new Vector2(2f / sceneTargets.Extent.width, 2f / sceneTargets.Extent.height);
         constants.Jitter.Z = (float)(animationClock.Elapsed.TotalSeconds % 3600.0);
         // Nearest planet (camera-relative centre, radius) for the planet's occlusion of a set sun.
         constants.PlanetCenter = Vector4.Zero;

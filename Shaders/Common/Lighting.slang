@@ -277,7 +277,8 @@ float3 ambientFloor(FrameConstants* frame, float3 n)
 // albedo by the caller); zero where there is no valid history (off-screen, disocclusion).
 float3 sampleRtGi(FrameConstants* frame, float4 previousClip)
 {
-    if (frame->rtGi == 0 || previousClip.w <= 1e-3)
+    // Debug view 72: no GI lookup (cost measurement).
+    if (frame->rtGi == 0 || previousClip.w <= 1e-3 || (int)frame->colorizeHsv.w == 72)
         return float3(0.0, 0.0, 0.0);
     float2 uv = previousFrameUv(*frame, previousClip);
     if (any(uv <= 0.0) || any(uv >= 1.0))
@@ -482,7 +483,7 @@ float3 dynamicLightsShadowed(FrameConstants* frame, float3 worldPosition, float3
         return dynamicLight;
 
     GpuLight* lights = frame.lights;
-    float4* spheres = (float4*)(lights + frame.lightCount); // SceneLights.Upload: positionRange of every light
+    LightTests tests = lightTests(frame);
     uint lightCount = min(frame.lightCount, 64u);
     bool hasClusters = clustered && frame.lightClusters != nullptr;
     uint cluster = hasClusters ? clusterIndex(frame, worldPosition) : 0u;
@@ -518,15 +519,31 @@ float3 dynamicLightsShadowed(FrameConstants* frame, float3 worldPosition, float3
         {
             uint i = word * 32u + firstbitlow(bits);
             bits &= bits - 1u;
-            // Range test on the packed spheres: most lights of a cluster do not reach this pixel, and the full 80-byte
-            // record is five loads through the light pointer.
-            float4 positionRange = spheres[i];
+            // Range and cone tests on the packed arrays: most lights of a cluster do not reach this pixel, and the full
+            // 80-byte record is five loads through the light pointer.
+            float4 positionRange = tests.spheres[i];
             float3 toLight = positionRange.xyz - worldPosition;
             float distanceToLight = length(toLight);
             float range = positionRange.w;
             if (distanceToLight >= range)
                 continue;
+            float4 cone = tests.cones[i];
+            if (cone.w >= -1.0 && -dot(toLight, cone.xyz) < cone.w * distanceToLight)
+                continue;
             GpuLight light = lights[i];
+            // A point light with an emitter shape (a light block's glowing part: tube / panel): lit from the emitter's
+            // point nearest to the surface.
+            float emitterUU = dot(light.direction.xyz, light.direction.xyz);
+            if (light.params.w <= 0.5 && emitterUU > 1e-8)
+            {
+                float3 fromCentre = -toLight;
+                float3 nearest = light.direction.xyz * clamp(dot(fromCentre, light.direction.xyz) / emitterUU, -1.0, 1.0);
+                float emitterVV = dot(light.mask.xyz, light.mask.xyz);
+                if (emitterVV > 1e-8)
+                    nearest += light.mask.xyz * clamp(dot(fromCentre, light.mask.xyz) / emitterVV, -1.0, 1.0);
+                toLight += nearest;
+                distanceToLight = max(length(toLight), light.mask.w);
+            }
 
             float3 L = toLight / max(distanceToLight, 1e-4);
             float d = distanceToLight / range;
@@ -736,6 +753,8 @@ float rtSunShadowAndLights(FrameConstants* frame, float3 position, float4 previo
 {
     lightSamples = noRtLightSamples();
     lightSamples.weights = float4(0.0);
+    if ((int)frame->colorizeHsv.w == 71) // debug view 71: no mask lookup (cost measurement)
+        return 1.0;
     uint quality = frame->rtShadowQuality;
     bool skipSun = !sunLit || (quality == 1 && frame->shadowEnabled != 0 && length(position) <= frame->shadowSplits.w);
     float rtShadow = -1.0;
@@ -773,8 +792,9 @@ float rtSunShadowAndLights(FrameConstants* frame, float3 position, float4 previo
                     else lightSamples.bitsB.zw = packed;
                     lightSamples.weights[t] = weight;
                 }
-                sunSum += m.r * weight;
-                sunWeight += weight;
+                float sunTap = m.r >= 0.0 ? weight : 0.0; // < 0: a face turned away from the sun, nothing was traced there
+                sunSum += m.r * sunTap;
+                sunWeight += sunTap;
             }
             if (sunWeight > 1e-4)
                 rtShadow = sunSum / sunWeight;
@@ -795,7 +815,7 @@ float rtSunShadowAndLights(FrameConstants* frame, float3 position, float4 previo
                         int2 tap = clamp(center + int2(dx, dy), int2(0, 0), int2(maskWidth - 1, maskHeight - 1));
                         float2 m = textures[NonUniformResourceIndex(frame->rtShadowMask)].Load(int3(tap, 0)).rg;
                         float error = abs(m.g - previousClip.w);
-                        if (error < bestError)
+                        if (error < bestError && m.r >= 0.0)
                         {
                             bestError = error;
                             rtShadow = m.r;

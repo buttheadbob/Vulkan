@@ -7,6 +7,8 @@
 // (rgb, signed): Scene/Denoise.slang accumulates and filters it (SvgfDenoiser) and the NEXT frame's forward pass reads that
 // (Common/Lighting.slang sampleRtGi). Directions come from a per-texel scrambled R2 low-discrepancy sequence advanced every frame
 // (much lower variance than hashed white noise). Only compiled with RAY_TRACING.
+// computeMain (default) writes the estimate to a buffer and leaves no thread idle with the checkerboard; fragmentMain is the
+// older version (VULKAN_GI_COMPUTE=0).
 
 import Common.Bindless;
 import Common.Environment;
@@ -22,8 +24,11 @@ struct PushConstants
     uint rays;              // rays per pixel
     uint frameIndex;
     float maxRadiance;      // fireflies are clamped to this per channel
-    float blend;            // weight of the new sample when the history is valid
+    float blend;            // unused
     uint step;              // full-resolution pixels per target texel (2 half, 4 quarter)
+    uint2* output;          // computeMain: width x height texels, four half floats each
+    uint width;
+    uint height;
 };
 
 [[vk::push_constant]] ConstantBuffer<PushConstants> push;
@@ -56,14 +61,12 @@ uint giHash(uint x)
     return x;
 }
 
-[shader("fragment")]
-float4 fragmentMain(VertexOutput input) : SV_Target0
+float4 traceTexel(int2 texel)
 {
     FrameConstants* frame = push.frame;
     uint width, height;
     textures[NonUniformResourceIndex(push.depthTexture)].GetDimensions(width, height);
     // The texel's centre pixel (the denoiser reads the same pixel's depth and normal).
-    int2 texel = int2(input.position.xy);
     int2 pixel = min(texel * int(push.step) + int(push.step / 2u), int2(width - 1, height - 1));
     float depth = textures[NonUniformResourceIndex(push.depthTexture)].Load(int3(pixel, 0)).r;
     if (depth <= 0.0 || frame->tlas == 0)
@@ -104,6 +107,8 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
         bool hit;
         // 250 m rays (the TLAS holds blocks within 250 m; farther hits are what the probe already shows) and cascade
         // sun visibility at the hit instead of a second ray (2026-12-17: trace 3.65 ms at 4K Medium before).
+        // Lamp light at the hits (one shadowed lamp per ray, chosen by importance) was measured 2026-12-18 at a lamp-lit
+        // interior: +3 % brightness for +1.4 ms of trace - not kept.
         float3 radiance = traceRadiance(frame, origin, direction, true, false, hit, normal, GiRayLength, true);
         if (!hit)
             continue; // the probe already holds the sky
@@ -115,4 +120,33 @@ float4 fragmentMain(VertexOutput input) : SV_Target0
         sum += radiance - expected;
     }
     return float4(sum / float(max(push.rays, 1u)), 1.0);
+}
+
+[shader("fragment")]
+float4 fragmentMain(VertexOutput input) : SV_Target0
+{
+    return traceTexel(int2(input.position.xy));
+}
+
+void writeTexel(uint2 texel, float4 value)
+{
+    if (texel.x < push.width && texel.y < push.height)
+        push.output[texel.y * push.width + texel.x] = uint2(f32tof16(value.x) | (f32tof16(value.y) << 16),
+                                                            f32tof16(value.z) | (f32tof16(value.w) << 16));
+}
+
+// With the checkerboard a thread stands for a pair of texels: it traces this frame's one, so no thread idles.
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void computeMain(uint3 id : SV_DispatchThreadID)
+{
+    uint2 texel = id.xy;
+    if (push.checkerboard != 0u)
+    {
+        uint odd = (id.y + push.frameIndex) & 1u;
+        texel.x = id.x * 2u + odd;
+        writeTexel(uint2(texel.x ^ 1u, texel.y), float4(0.0, 0.0, 0.0, 0.5)); // not traced: keep the history
+    }
+    if (texel.x < push.width && texel.y < push.height)
+        writeTexel(texel, traceTexel(int2(texel)));
 }

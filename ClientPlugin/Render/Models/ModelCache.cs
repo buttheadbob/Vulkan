@@ -61,7 +61,12 @@ internal sealed class GpuLod : IDisposable
     public ModelIndexPool MeshletPool;
     public ModelPart[] Parts;
     public Dictionary<string, (int IndexStart, int IndexCount)[]> Sections; // MWM sections (highlights), may be null
-    public BoundingBox Bounds;
+    public BoundingBox Bounds;         // as the model file states it
+    public BoundingBox GeometryBounds; // of the vertices (exact: occlusion tests)
+    // Bounds of the parts that glow as the block's lamp (materials "Emissive*", "LightPanel_Light": the block definitions'
+    // PointLightEmissiveMaterial / SpotLightEmissiveMaterial); null when the model has none. SceneLights shapes the light
+    // emitter of a light block from it (Config.LightEmitters).
+    public BoundingBox? LightEmitterBounds;
     public bool HasTangents;
     public bool Skinned;               // has a skinned input stream
     public bool HasSkinnedParts;       // at least one part uses a skinning technique
@@ -92,6 +97,23 @@ internal sealed class GpuModel : IDisposable
     public BoundingBox Bounds;   // union of all LOD bounds
 
     public int LodCount => Lods.Length;
+
+    private BoundingBox? geometryBounds;
+
+    // Union of the vertex bounds of all LODs.
+    public BoundingBox GeometryBounds
+    {
+        get
+        {
+            if (geometryBounds is { } known)
+                return known;
+            var bounds = Lods[0].GeometryBounds;
+            foreach (var lod in Lods)
+                bounds.Include(lod.GeometryBounds);
+            geometryBounds = bounds;
+            return bounds;
+        }
+    }
 
     private int twoSidedMasked = -1;
 
@@ -420,6 +442,35 @@ internal sealed class ModelCache : IDisposable
             uploads.Add(context.Transfer.PrepareBufferUpload(buffer, bytes, destinationOffset));
     }
 
+    private static BoundingBox? ComputeLightEmitterBounds(MwmMeshData data)
+    {
+        if (data.Parts == null || data.Positions == null || data.Indices == null)
+            return null;
+        var min = new Vector3(float.MaxValue);
+        var max = new Vector3(float.MinValue);
+        var any = false;
+        foreach (var part in data.Parts)
+        {
+            var name = part.MaterialName;
+            if (string.IsNullOrEmpty(name) ||
+                !(name.StartsWith("Emissive", StringComparison.OrdinalIgnoreCase) ||
+                  name.Equals("LightPanel_Light", StringComparison.OrdinalIgnoreCase)))
+                continue;
+            var end = Math.Min(part.IndexStart + part.IndexCount, data.Indices.Length);
+            for (var i = Math.Max(part.IndexStart, 0); i < end; i++)
+            {
+                var index = (int)data.Indices[i];
+                if ((uint)index >= (uint)data.Positions.Length)
+                    continue;
+                var p = new Vector3(data.Positions[index]);
+                min = Vector3.Min(min, p);
+                max = Vector3.Max(max, p);
+                any = true;
+            }
+        }
+        return any ? new BoundingBox(min, max) : null;
+    }
+
     private GpuLod CreateLod(string model, MwmMeshData data, List<TransferSystem.PendingBufferUpload> uploads = null)
     {
         if (data.Positions.Length == 0 || data.Indices.Length == 0)
@@ -632,6 +683,8 @@ internal sealed class ModelCache : IDisposable
             Parts = parts,
             Sections = data.Sections,
             Bounds = data.Bounds,
+            GeometryBounds = MwmLoader.ComputeBounds(data.Positions),
+            LightEmitterBounds = ComputeLightEmitterBounds(data),
             HasTangents = data.HasTangents,
             Skinned = skinned,
             HasSkinnedParts = hasSkinnedParts,

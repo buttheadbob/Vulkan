@@ -182,7 +182,7 @@ internal sealed unsafe partial class ModelPass
 
     // Draws the four transparent buckets (inside the caller's OIT rendering pass). Returns false when the GPU path
     // is not active this frame (the caller uses the direct path).
-    private bool RecordTransparentGpu(VkCommandBuffer commands, ulong frameConstants)
+    private bool RecordTransparentGpu(VkCommandBuffer commands, ulong frameConstants, uint depthTexture)
     {
         if (!TransparentOnGpu || !gpuDraws.TransparentActive)
             return false;
@@ -197,6 +197,7 @@ internal sealed unsafe partial class ModelPass
             var push = new TransparentPushConstants
             {
                 Frame = frameConstants,
+                DepthTexture = depthTexture,
                 Draws = gpuDraws.TransparentDrawsAddress(bucket),
             };
             api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0,

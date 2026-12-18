@@ -48,15 +48,16 @@ internal sealed unsafe class RtReflectionPass : IDisposable
     // After the opaque pass (depth + G-buffer readable). quality: 1 low (half resolution, gloss >= 0.85 only),
     // 2 medium (half resolution), 3 high (full resolution + a shadow ray at each hit). Measured at 4K: full
     // resolution 6.3 ms, so the default (Medium) traces a quarter of the rays.
-    public void Record(VkCommandBuffer commands, FrameLoop frameLoop, SceneTargets targets, ulong frameConstants,
-        int quality)
+    // Prepare / Draw / Finish: see RtShadowMaskPass.Prepare.
+    public bool Prepare(FrameLoop frameLoop, SceneTargets targets, ulong frameConstants, int level)
     {
-        if (quality <= 0 || frameConstants == 0 || targets.RtReflections == null ||
-            targets.DepthLayout != VkImageLayout.ShaderReadOnlyOptimal ||
-            targets.GBufferLayout != VkImageLayout.ShaderReadOnlyOptimal)
-            return;
-        var api = context.Device.Api;
-        var half = quality <= 2;
+        prepared = level > 0 && frameConstants != 0 && targets.RtReflections != null &&
+                   targets.DepthLayout == VkImageLayout.DepthReadOnlyOptimal &&
+                   targets.GBufferLayout == VkImageLayout.ShaderReadOnlyOptimal;
+        if (!prepared)
+            return false;
+        quality = level;
+        half = level <= 2;
         var image = half ? targets.RtReflectionsHalf : targets.RtReflections;
         var layout = half ? targets.RtReflectionsHalfLayout : targets.RtReflectionsLayout;
         var undefined = layout == VkImageLayout.Undefined;
@@ -66,6 +67,18 @@ internal sealed unsafe class RtReflectionPass : IDisposable
             layout,
             VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
             VkImageLayout.ColorAttachmentOptimal);
+        return true;
+    }
+
+    private bool prepared, half;
+    private int quality;
+
+    public void Draw(VkCommandBuffer commands, SceneTargets targets, ulong frameConstants)
+    {
+        if (!prepared)
+            return;
+        var api = context.Device.Api;
+        var image = half ? targets.RtReflectionsHalf : targets.RtReflections;
         var attachment = new VkRenderingAttachmentInfo
         {
             imageView = image.View,
@@ -91,7 +104,7 @@ internal sealed unsafe class RtReflectionPass : IDisposable
         var push = new Push
         {
             Frame = frameConstants,
-            DepthTexture = targets.DepthSlot,
+            DepthTexture = targets.DepthReadOnlySlot,
             GBufferTexture = targets.GBufferSlot,
             ShadowRays = quality >= 3 ? 1u : 0u,
             MinGloss = quality == 1 ? 0.85f : quality == 2 ? 0.78f : 0.72f,
@@ -100,6 +113,14 @@ internal sealed unsafe class RtReflectionPass : IDisposable
             (uint)sizeof(Push), &push);
         api.vkCmdDraw(commands, 3, 1, 0, 0);
         api.vkCmdEndRendering(commands);
+    }
+
+    public void Finish(FrameLoop frameLoop, SceneTargets targets)
+    {
+        if (!prepared)
+            return;
+        prepared = false;
+        var image = half ? targets.RtReflectionsHalf : targets.RtReflections;
         frameLoop.Barrier(image.Handle, image.FullRange,
             VkPipelineStageFlags2.ColorAttachmentOutput, VkAccessFlags2.ColorAttachmentWrite,
             VkImageLayout.ColorAttachmentOptimal,

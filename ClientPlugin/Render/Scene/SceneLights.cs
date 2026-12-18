@@ -47,6 +47,90 @@ internal sealed class SceneLights
     // Reflector masks of spot lights (set once the texture cache exists).
     public TextureCache Textures { get; set; }
 
+    // Light block models (the emitter shape of Config.LightEmitters = Fixture comes from their glowing parts).
+    public Models.ModelCache Models { get; set; }
+
+    // VULKAN_LIGHT_EMITTERS=fixture|game: overrides Config.LightEmitters (A/B).
+    private static readonly string EmitterOverride = Environment.GetEnvironmentVariable("VULKAN_LIGHT_EMITTERS");
+    private static bool FixtureEmitters => EmitterOverride switch
+    {
+        "fixture" => true,
+        "game" => false,
+        _ => Config.Current.LightEmitters == LightEmitterKind.Fixture,
+    };
+
+    // The emitter of a light block's point light, in the space of the light's parent (the grid): centre, two half-axes of
+    // the glowing part's box (the longest and the second; V may be ~0 for a tube) and its remaining half-thickness.
+    private struct Emitter
+    {
+        public Vector3D Key;      // the light's local position it was found for
+        public bool Found;
+        public long RetryAt;      // not found (model still loading, or no glowing part): look again then
+        public Vector3D Center;
+        public Vector3 U, V;
+        public float Radius;
+        public string Model;
+    }
+
+    private readonly Dictionary<uint, Emitter> emitters = new();
+    private const float FallbackEmitterRadius = 0.08f;
+    // VULKAN_EMITTER_CLEARANCE=<m>: fixture emitters' shadow rays stop this far from the emitter, so the lamp's own
+    // housing / the recess it is mounted in does not shadow the room (experiment; 0 = off).
+    private static readonly float EmitterClearance =
+        float.TryParse(Environment.GetEnvironmentVariable("VULKAN_EMITTER_CLEARANCE"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var clearance) ? clearance : 0f;
+    public int EmittersFound { get; private set; }
+    public int EmittersMissing { get; private set; }
+
+    private Emitter GetEmitter(in UpdateRenderLightData data, uint parentId, SceneActors actors)
+    {
+        var now = Environment.TickCount64;
+        if (emitters.TryGetValue(data.ID, out var emitter) && emitter.Key == data.Position &&
+            (emitter.Found || now < emitter.RetryAt))
+            return emitter;
+        emitter = new Emitter { Key = data.Position, Center = data.Position, Radius = FallbackEmitterRadius, RetryAt = now + 2000 };
+        var childIds = parentId != 0 ? actors.ChildIds(parentId) : null;
+        if (childIds != null && Models != null)
+        {
+            var position = (Vector3)data.Position;
+            var best = 0.4f; // the light's position (the model's light dummy) lies in or right at the glowing part
+            foreach (var childId in childIds)
+            {
+                var child = actors.Find(childId);
+                if (child == null || child.HasInstances || string.IsNullOrEmpty(child.Model))
+                    continue;
+                var local = child.LocalMatrix;
+                if (Vector3.DistanceSquared(local.Translation, position) > 36f)
+                    continue;
+                var bounds = Models.Get(child.Model)?.Lods?[0]?.LightEmitterBounds;
+                if (bounds is not { } box)
+                    continue;
+                var inModel = Vector3.Transform(position, Matrix.Invert(local));
+                var distance = (Vector3.Clamp(inModel, box.Min, box.Max) - inModel).Length();
+                var half = (box.Max - box.Min) * 0.5f;
+                if (distance >= best || MathF.Max(half.X, MathF.Max(half.Y, half.Z)) > 1.6f)
+                    continue;
+                best = distance;
+                // Half-axes sorted by length: U the longest, V the second, the shortest is the thickness.
+                Span<(float Half, Vector3 Axis)> axes =
+                [
+                    (half.X, local.Right), (half.Y, local.Up), (half.Z, local.Backward),
+                ];
+                if (axes[0].Half < axes[1].Half) (axes[0], axes[1]) = (axes[1], axes[0]);
+                if (axes[1].Half < axes[2].Half) (axes[1], axes[2]) = (axes[2], axes[1]);
+                if (axes[0].Half < axes[1].Half) (axes[0], axes[1]) = (axes[1], axes[0]);
+                emitter.Found = true;
+                emitter.Center = Vector3.Transform((box.Min + box.Max) * 0.5f, local);
+                emitter.U = Vector3.Normalize(axes[0].Axis) * axes[0].Half;
+                emitter.V = Vector3.Normalize(axes[1].Axis) * axes[1].Half;
+                emitter.Radius = MathF.Max(axes[2].Half, 0.01f);
+                emitter.Model = child.Model;
+            }
+        }
+        emitters[data.ID] = emitter;
+        return emitter;
+    }
+
     private List<LightCandidate> candidates = new();
     private List<LightCandidate> sortedScratch = new();
     private float[] sortKeys = new float[256];
@@ -68,6 +152,12 @@ internal sealed class SceneLights
     // Curved meshes self-shadow on their facets at grazing angles: RtShadowMask.slang skips hits in the surface's own tangent
     // plane (Lighting.slang rtOccludedSkipSelf). VULKAN_RT_POINT_SHADOWS=0 turns point-light shadows off for A/B.
     private static readonly bool PointLightShadows = Environment.GetEnvironmentVariable("VULKAN_RT_POINT_SHADOWS") != "0";
+    // VULKAN_POINT_OFFSET_SCALE=<f>: scales the light blocks' Offset (the game puts the point light that far in front of the
+    // fixture, default 0.5 m; 0 = at the fixture). A/B for the emitter position (user, 2026-12-18: shadows that do not start
+    // at the lamp look wrong).
+    private static readonly float PointOffsetScale =
+        float.TryParse(Environment.GetEnvironmentVariable("VULKAN_POINT_OFFSET_SCALE"), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out var offsetScale) ? offsetScale : 1f;
     public ulong RtTraceBits { get; private set; }
     public ulong RtReadBits { get; private set; }
     public int ShadowCastingCandidates { get; private set; }
@@ -85,6 +175,7 @@ internal sealed class SceneLights
 
     public void Remove(uint id)
     {
+        emitters.Remove(id);
         lights.Remove(id);
         parents.Remove(id);
     }
@@ -139,6 +230,8 @@ internal sealed class SceneLights
             }
         }
         var suitScale = Config.Current.SuitLightScale;
+        var fixtureEmitters = FixtureEmitters;
+        EmittersFound = EmittersMissing = 0;
         foreach (var data in lights.Values)
         {
             var forward = data.SpotLight.Direction;
@@ -159,7 +252,25 @@ internal sealed class SceneLights
                 }
             }
 
-            var pointLocal = data.Position + (Vector3D)forward * data.PointOffset;
+            var pointLocal = data.Position + (Vector3D)forward * (data.PointOffset * PointOffsetScale);
+            // Config.LightEmitters = Fixture: the glowing part of the lamp block is the emitter (found once per light).
+            var emitterU = Vector3.Zero;
+            var emitterV = Vector3.Zero;
+            var emitterRadius = 0f;
+            if (fixtureEmitters && data.PointLightOn)
+            {
+                var emitter = GetEmitter(data, hasParent ? parentId : 0u, actors);
+                pointLocal = emitter.Center;
+                emitterRadius = emitter.Radius;
+                if (emitter.Found)
+                {
+                    emitterU = hasParent ? Vector3.TransformNormal(emitter.U, parentWorld) : emitter.U;
+                    emitterV = hasParent ? Vector3.TransformNormal(emitter.V, parentWorld) : emitter.V;
+                    EmittersFound++;
+                }
+                else
+                    EmittersMissing++;
+            }
             var pointPosition = hasParent ? Vector3D.Transform(pointLocal, parentWorld) : pointLocal;
             var spotPosition = hasParent ? Vector3D.Transform(data.Position, parentWorld) : data.Position;
             var pointDistance = (float)(pointPosition - cameraPosition).Length();
@@ -181,7 +292,9 @@ internal sealed class SceneLights
                     PositionRange = new Vector4((Vector3)(pointPosition - cameraPosition), light.Range),
                     ColorFalloff = new Vector4(light.Color, ConvertFalloff(light.Falloff)),
                     Params = new Vector4(light.GlossFactor, light.DiffuseFactor, 0f, 0f),
-                    Direction = Vector4.Zero,
+                    // Point lights: the emitter's half-axes and thickness (zero: a point; Common/Environment.slang GpuLight).
+                    Direction = new Vector4(emitterU, fixtureEmitters ? EmitterClearance : 0f),
+                    Mask = new Vector4(emitterV, emitterRadius),
                 }, false, data.CastShadows && PointLightShadows, (ulong)data.ID * 2ul + 1ul));
             }
 
@@ -327,17 +440,49 @@ internal sealed class SceneLights
     // This frame's light list for the probe faces (same slots; effect lights clamped to ProbeLampMax).
     public (ulong Address, uint Count) ProbeLights { get; private set; }
 
-    // The light records, directly followed by their positionRange alone (Lighting.slang lightSpheres): the range tests of
-    // the clusters and of every shaded pixel read 16-byte entries instead of one cache line per light.
+    // The light records, directly followed by what the light loops test first (Common/Environment.slang LightTests), one
+    // array each: positionRange, spot cone, bounding sphere of the lit volume. The tests of the clusters and of every shaded
+    // pixel read 16-byte entries instead of one cache line per light.
     private static ulong Upload(GpuContext context, Span<GpuLight> source)
     {
         const int vectorsPerLight = 5; // sizeof(GpuLight) / 16
-        var allocation = context.Transient.Allocate<Vector4>(source.Length * (vectorsPerLight + 1));
-        var target = allocation.AsSpan<Vector4>(source.Length * (vectorsPerLight + 1));
+        var count = source.Length;
+        var allocation = context.Transient.Allocate<Vector4>(count * (vectorsPerLight + 3));
+        var target = allocation.AsSpan<Vector4>(count * (vectorsPerLight + 3));
         System.Runtime.InteropServices.MemoryMarshal.Cast<GpuLight, Vector4>(source).CopyTo(target);
-        for (var i = 0; i < source.Length; i++)
-            target[source.Length * vectorsPerLight + i] = source[i].PositionRange;
+        var spheres = target.Slice(count * vectorsPerLight, count);
+        var cones = target.Slice(count * (vectorsPerLight + 1), count);
+        var bounds = target.Slice(count * (vectorsPerLight + 2), count);
+        for (var i = 0; i < count; i++)
+        {
+            ref readonly var light = ref source[i];
+            spheres[i] = light.PositionRange;
+            var direction = new Vector3(light.Direction.X, light.Direction.Y, light.Direction.Z);
+            var length = direction.Length();
+            if (light.Params.W <= 0.5f || length < 1e-5f)
+            {
+                cones[i] = new Vector4(0f, 0f, 0f, -2f);
+                bounds[i] = light.PositionRange;
+                continue;
+            }
+            direction /= length;
+            var cos = light.Params.Z;
+            cones[i] = new Vector4(direction, cos);
+            bounds[i] = SpotBounds(light.PositionRange, direction, cos);
+        }
         return allocation.Address;
+    }
+
+    // Smallest sphere around a spot light's volume (the part of the range sphere inside the cone).
+    private static Vector4 SpotBounds(Vector4 positionRange, Vector3 direction, float cos)
+    {
+        var range = positionRange.W;
+        if (cos <= 0f || range <= 0f)
+            return positionRange; // 180 degrees or more
+        var offset = cos >= 0.70710678f ? range / (2f * cos) : range * cos;
+        var radius = cos >= 0.70710678f ? offset : range * MathF.Sqrt(MathF.Max(1f - cos * cos, 0f));
+        return new Vector4(positionRange.X + direction.X * offset, positionRange.Y + direction.Y * offset,
+            positionRange.Z + direction.Z * offset, radius * 1.001f);
     }
 
     private readonly GpuLight[] outputLights = new GpuLight[MaxLights];
@@ -421,6 +566,9 @@ internal sealed class SceneLights
                 parents.TryGetValue(id, out var parentId);
                 var parent = parentId != 0 ? lastActors?.Find(parentId) : null;
                 var parentWorld = parent != null ? lastActors.GetWorldMatrix(parent) : MatrixD.Identity;
+                if (emitters.TryGetValue(id, out var e) && FixtureEmitters)
+                    text.Append($"\n     emitter found {e.Found} model {e.Model} centre ({e.Center.X:F2},{e.Center.Y:F2},{e.Center.Z:F2}) " +
+                                $"U {e.U.Length():F3} V {e.V.Length():F3} radius {e.Radius:F3}");
                 text.Append($"\n     id {id} local ({data.Position.X:F2},{data.Position.Y:F2},{data.Position.Z:F2}) " +
                             $"offset {data.PointOffset:F2} dir ({data.SpotLight.Direction.X:F2}," +
                             $"{data.SpotLight.Direction.Y:F2},{data.SpotLight.Direction.Z:F2}) parent {parentId} " +

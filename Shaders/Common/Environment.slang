@@ -11,8 +11,9 @@ public struct GpuLight
     public float4 positionRange; // xyz: camera-relative position, w: range
     public float4 colorFalloff;  // rgb: linear color, w: falloff
     public float4 params;        // x: gloss factor, y: diffuse factor, z: aperture cos, w: 1 = spot
-    public float4 direction;     // xyz: spot direction
-    public float4 mask;          // xyz: spot up (reflector mask orientation), w: reflector texture slot + 1 (0: none)
+    public float4 direction;     // xyz: spot direction; point light: emitter half-axis U (zero: a point)
+    public float4 mask;          // xyz: spot up (reflector mask orientation), w: reflector texture slot + 1 (0: none);
+                                 // point light: xyz emitter half-axis V, w emitter half-thickness (SceneLights.GetEmitter)
 };
 
 // Phase 6: one entry per BLAS geometry (TLAS instance custom index = the BLAS's first entry, + geometry index).
@@ -198,8 +199,7 @@ public struct FrameConstants
     public uint64_t rtVoxelMaterials; // VoxelPass material buffer (VoxelMaterial, 152 bytes; colorFar3 at offset 64)
     public uint rtGi;              // bindless slot of the previous frame's ray-traced GI (rgb correction, a view depth), 0 = none
     public float rtGiStrength;
-    public uint rtGiPad0;
-    public uint rtGiPad1;
+    public float2 pixelToNdc;      // 2 / render size: NDC = SV_Position.xy * pixelToNdc - 1
 
     // User tuning lives in the persistent GPU settings buffer (Bindless.renderSettings).
 };
@@ -328,4 +328,22 @@ public float reflectionMipForDistance(FrameConstants frame, float gloss, float d
         mip += farFactor * max(frame.reflectionParams.z, 0.0);
     }
     return min(mip, maxMip);
+}
+
+// What the light loops test before they load an 80-byte light record. The arrays follow the records in memory, one float4 per
+// light each (Render/Scene/SceneLights.cs Upload).
+public struct LightTests
+{
+    public float4* spheres; // positionRange: camera-relative position, range
+    public float4* cones;   // spot lights: normalised direction, cosine of the half angle; w < -1: not a spot light
+    public float4* bounds;  // sphere around the lit volume (smaller than the range sphere for spot lights)
+};
+
+public LightTests lightTests(FrameConstants* frame)
+{
+    LightTests tests;
+    tests.spheres = (float4*)(frame.lights + frame.lightCount);
+    tests.cones = tests.spheres + frame.lightCount;
+    tests.bounds = tests.cones + frame.lightCount;
+    return tests;
 }

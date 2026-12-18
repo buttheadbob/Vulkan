@@ -186,8 +186,7 @@ internal struct FrameConstants
     public ulong RtVoxelMaterials; // VoxelPass material buffer (terrain colours for RT reflection hits)
     public uint RtGi;              // previous frame's ray-traced GI texture slot (Scene/RtGi.slang), 0 = none
     public float RtGiStrength;     // user strength multiplier
-    public uint RtGiPad0;
-    public uint RtGiPad1;
+    public Vector2 PixelToNdc; // 2 / render size
 }
 
 // Camera from MyRenderMessageSetCameraViewMatrix, plus the stock projection and camera-relative setup.

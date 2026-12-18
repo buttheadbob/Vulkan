@@ -42,7 +42,7 @@ internal struct GpuSceneActor
     public Vector4 World0;
     public Vector4 World1;
     public Vector4 World2;
-    public Vector4 World3;
+    public Vector4 BoxHalf;      // xyz: half size of the model's geometry box along its own axes, around Bounds; 0 = sphere only
     public Vector4 ColorMaskHsv;
     public Vector4 Bounds;       // xyz: absolute bounds center, w: radius
     public Vector4 Origin;       // xyz: absolute origin, w: scale
@@ -125,7 +125,14 @@ internal unsafe struct CullParams
     // Cascades whose static shadow layer is re-rendered this frame (bit per cascade). Static casters are only
     // listed for those; dynamic casters (moving, skinned, environment instances) are listed for every cascade.
     public uint StaticCascadeMask;
-    public uint CascadePad;
+    public uint ActorBox;        // bit 0: frustum and occlusion tests with the actor's box, bit 1: LOD distance to it
+
+    // VULKAN_ACTOR_BOX=<bits>: the box tests in use (default 3; 0 = only the bounding sphere). "ab": alternates 0 and 3
+    // every 120 frames. 7 with VULKAN_STATS_PASS=occlusion: correctness check, actors hidden by the occlusion test are
+    // drawn in the second phase; its fragment count must stay what it is with 3 (newly visible actors only).
+    private static readonly string ActorBoxSetting = Environment.GetEnvironmentVariable("VULKAN_ACTOR_BOX");
+    public static readonly bool ActorBoxAb = ActorBoxSetting == "ab";
+    public static uint ActorBoxMode = uint.TryParse(ActorBoxSetting, out var bits) ? bits : 3u;
     // Two-phase occlusion culling (see Culling.slang): phase, pyramid mip count, per-actor visibility bits,
     // depth pyramid buffer and per-mip (offset, width, height, 0).
     public uint OcclusionPhase;
@@ -162,6 +169,19 @@ internal unsafe struct CullParams
     public uint BlockLod; // 1: block-culled actors draw per-block LOD sub-lists (ModelPass.BlockLodEnabled; main view)
     public uint DebugOneTriangle; // VULKAN_DEBUG_ONE_TRIANGLE=1 (per-draw overhead measurement)
     public uint MeshletMode; // forward draws also write mesh-task commands (VULKAN_MESHLETS=1)
+    public float ShadowTexelDistance1; // LOD distance whose pixel is as large as a texel of sun cascade 1-3 (0 = off)
+    public float ShadowTexelDistance2;
+    public float ShadowTexelDistance3;
+
+    // VULKAN_SHADOW_TEXEL_LOD=<factor>: scales those distances (default 1, 0 = off); "ab" alternates 0 and 1 every 120 frames.
+    private static readonly string ShadowTexelSetting = Environment.GetEnvironmentVariable("VULKAN_SHADOW_TEXEL_LOD");
+    public static readonly bool ShadowTexelAb = ShadowTexelSetting == "ab";
+    public static float ShadowTexelFactor = float.TryParse(ShadowTexelSetting, System.Globalization.NumberStyles.Float,
+        System.Globalization.CultureInfo.InvariantCulture, out var factor) ? factor : 1f;
+
+    // LOD distances are authored for a 1080-line image with 70 degrees (CameraState.LodCoefficient).
+    public static float ShadowTexelDistance(int cascade) => 2f * ShadowMap.Extents[cascade] / ShadowMap.Size /
+        (2f * 0.70021f / 1080f) * ShadowTexelFactor / Math.Max(Config.EffectiveModelDetail, 0.01f);
 }
 
 // Must match Shaders/Scene/Culling.slang and Scene/Model.slang (240 bytes)
@@ -350,12 +370,69 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
 
     public Action BeforeSlotReuse; // mesh path: ModelPass.UpdateMeshletGuard
 
+    // VULKAN_SHADOW_CHECK=1: every 60 frames, checks on the CPU that each command of the per-cascade shadow lists points at
+    // its own draw data (a mismatch makes the vertex stage follow a wild address and hangs the GPU, 2026-12-17 20:00).
+    // "dry": the same check, but the model casters are not drawn, so a wrong list is harmless. Use it first after any
+    // change to appendShadowCasters (Scene/Culling.slang) or DrawShadowCasters.
+    private static readonly string ShadowCheckSetting = Environment.GetEnvironmentVariable("VULKAN_SHADOW_CHECK");
+    public static readonly bool ShadowCheck = ShadowCheckSetting is "1" or "dry";
+    public static readonly bool ShadowCheckDry = ShadowCheckSetting == "dry";
+    private int shadowCheckFrame;
+
+    private void CheckShadowLists()
+    {
+        var lists = cascadeListBuffers[slot];
+        if (lists == null)
+            return;
+        var capacity = (uint)capacities[slot];
+        var counters = (uint*)lists.Mapped;
+        var total = 0u;
+        var maskedCommands = 0u;
+        var bad = 0u;
+        var first = "";
+        for (var region = 0; region < CascadeListRegions; region++)
+        {
+            var kind = region / 4;
+            var cascade = region % 4;
+            var bucket = (byte*)bucketBuffers[slot, (kind & 1) != 0 ? 3 : 2].Mapped; // as in ModelPass.DrawShadowCasters
+            var drawCount = Math.Min(*(uint*)bucket, capacity);
+            var draws = (GpuDrawData*)(bucket + CommandOffset + (long)capacity * CommandStride);
+            var commands = (uint*)((byte*)lists.Mapped + CascadeListCommandOffset(kind, cascade));
+            var count = Math.Min(counters[region], capacity);
+            for (var i = 0u; i < count; i++)
+            {
+                var command = commands + i * (CommandStride / sizeof(uint));
+                var drawSlot = command[4];
+                total++;
+                string problem = null;
+                if (drawSlot >= drawCount)
+                    problem = $"draw slot {drawSlot} of {drawCount}";
+                else
+                {
+                    var draw = draws + drawSlot;
+                    var masked = (draw->Material.Flags & 40u) == 40u;
+                    if (masked)
+                        maskedCommands++;
+                    if (draw->IndexCount != command[0] || draw->IndexStart != command[2])
+                        problem = $"draw slot {drawSlot} belongs to another part";
+                    else if (draw->Vertices == 0 || (draw->Pad2 & (1u << cascade)) == 0)
+                        problem = $"draw slot {drawSlot}: vertices 0x{draw->Vertices:X}, cascade mask {draw->Pad2}";
+                }
+                if (problem != null && bad++ == 0)
+                    first = $", first: kind {kind} cascade {cascade} command {i}: {problem}";
+            }
+        }
+        RenderLog.Info($"Shadow list check: {total} commands ({maskedCommands} alpha-masked), {bad} bad{first}");
+    }
+
     public void Begin(int frameSlot, int maxDraws)
     {
         slot = frameSlot;
         // The fence for this slot was waited on, so the previous use's counters are complete.
         peakDemand[slot] = MeasureDemand(frameSlot);
         BeforeSlotReuse?.Invoke(); // the slot's finished buckets are still intact here
+        if (ShadowCheck && ++shadowCheckFrame % 60 == 0)
+            CheckShadowLists();
         Counters = *(GpuDiagnosticsCounters*)diagnosticsBuffers[slot].Mapped;
         OcclusionCounters = *(GpuDiagnosticsCounters*)occlusionDiagnosticsBuffers[slot].Mapped;
         ProbeCounters = *(GpuDiagnosticsCounters*)probeDiagnosticsBuffers[slot].Mapped;
@@ -499,6 +576,8 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
         capacities[slot] = newCapacity;
     }
 
+    private long actorBoxFrame;
+
     public void Dispatch(VkCommandBuffer commands, Matrix cullingViewProjection, Vector3D cameraPosition,
         float lodCoefficient, ulong actors, uint actorCount, ulong parts, ulong ranges, ulong lodStates,
         MyNewLoddingSettings lodding, uint textureSlotBound, Matrix[] cascades = null, uint staticCascadeMask = 0xFu,
@@ -507,6 +586,10 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
     {
         if (actorCount == 0)
             return;
+        if (CullParams.ActorBoxAb)
+            CullParams.ActorBoxMode = actorBoxFrame++ / 120 % 2 == 0 ? 3u : 0u;
+        if (CullParams.ShadowTexelAb)
+            CullParams.ShadowTexelFactor = actorBoxFrame++ / 120 % 2 == 0 ? 1f : 0f;
 
         var api = context.Device.Api;
         var hostBarrier = new VkMemoryBarrier2
@@ -539,6 +622,9 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             ShadowLodShift3 = (uint)Math.Clamp(cascade3.LodShift, 0, 7),
             ShadowMinLod2 = (uint)Math.Clamp(cascade2.MinLod, 0, 7),
             ShadowMinLod3 = (uint)Math.Clamp(cascade3.MinLod, 0, 7),
+            ShadowTexelDistance1 = CullParams.ShadowTexelDistance(1),
+            ShadowTexelDistance2 = CullParams.ShadowTexelDistance(2),
+            ShadowTexelDistance3 = CullParams.ShadowTexelDistance(3),
             LodCoefficient = lodCoefficient,
             ObjectDistanceAdd = settings.ObjectDistanceAdd,
             ObjectDistanceMult = settings.ObjectDistanceMult,
@@ -570,6 +656,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             BlockLod = occlusionVisibility != 0 && cubeIndices != 0 && ModelPass.BlockLodEnabled ? 1u : 0u,
             MeshletMode = MeshletsActive ? 1u : 0u,
             DebugOneTriangle = CullParams.DebugOneTriangleMode,
+            ActorBox = CullParams.ActorBoxMode,
             TreeIndices = occlusionVisibility != 0 ? treeIndices : 0,
             TreeCounts = occlusionVisibility != 0 ? treeCounts : 0,
         };
@@ -671,6 +758,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             BlockLod = cubeIndices != 0 && ModelPass.BlockLodEnabled ? 1u : 0u,
             MeshletMode = MeshletsActive ? 1u : 0u,
             DebugOneTriangle = CullParams.DebugOneTriangleMode,
+            ActorBox = CullParams.ActorBoxMode,
             TreeIndices = treeIndices,
             TreeCounts = treeCounts,
             Visibility = visibility,
@@ -761,6 +849,7 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             ActorCount = actorCount,
             SkipEnvironment = skipEnvironment ? 1u : 0u,
             ProbeMinAngular = probeMinAngular,
+            ActorBox = CullParams.ActorBoxMode,
             MaxParts = (uint)capacities[slot],
             TextureSlotBound = textureSlotBound,
             Bucket0 = bucketBuffers[slot, 4].DeviceAddress,
@@ -855,11 +944,14 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
 
     // Guard for the mesh path: checks on the CPU the task commands the culling shader wrote for this slot's previous frame
     // (finished: call it before the slot is reused). Returns null when all are valid, otherwise the first problem.
-    public unsafe string CheckMeshCommands(out uint commands, out uint largestX, out uint largestY, out ulong groups,
-        out uint withoutMeshlets)
+    // sample: check at most this many commands per bucket, a different part each time (the buckets are video memory: a full
+    // check of 16k commands costs the CPU ~80 ms).
+    public unsafe string CheckMeshCommands(int sample, out MeshCommandStats stats)
     {
-        commands = largestX = largestY = withoutMeshlets = 0;
-        groups = 0;
+        stats = default;
+        uint commands = 0, largestX = 0, largestY = 0, withoutMeshlets = 0;
+        ulong groups = 0, meshlets = 0, packed = 0;
+        meshCheckOffset += 7919;
         var capacity = capacities[slot];
         for (var bucket = 0; bucket < 2 && capacity > 0; bucket++)
         {
@@ -870,8 +962,10 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
             var count = Math.Min(*(uint*)mapped, (uint)capacity);
             var draws = (GpuDrawData*)(mapped + CommandOffset + (ulong)capacity * CommandStride);
             var mesh = (uint*)(mapped + MeshCommandOffset);
-            for (var i = 0u; i < count; i++)
+            var checks = Math.Min(count, (uint)sample);
+            for (var n = 0u; n < checks; n++)
             {
+                var i = checks == count ? n : (uint)((meshCheckOffset + (ulong)n * (count / checks)) % count);
                 uint x = mesh[i * 3], y = mesh[i * 3 + 1], z = mesh[i * 3 + 2];
                 commands++;
                 largestX = Math.Max(largestX, x);
@@ -889,10 +983,19 @@ internal sealed unsafe class GpuSceneDraws : IDisposable
                     return $"bucket {bucket} command {i}: {x} groups for meshlet start {start} (uploaded: {expected} meshlets)";
                 if (draws[i].Vertices == 0)
                     return $"bucket {bucket} command {i}: no vertex buffer";
+                meshlets += (ulong)expected * y;
+                packed += ((ulong)expected * y + 31) / 32;
             }
         }
+        stats = new MeshCommandStats(commands, largestX, largestY, withoutMeshlets, groups, meshlets, packed);
         return null;
     }
+
+    // Meshlets = meshlet instances before culling; PackedGroups = task groups if every group were filled with 32 of them.
+    public readonly record struct MeshCommandStats(uint Commands, uint LargestX, uint LargestY, uint WithoutMeshlets,
+        ulong Groups, ulong Meshlets, ulong PackedGroups);
+
+    private ulong meshCheckOffset;
 
     public VkBuffer BucketBuffer(int bucket) => bucketBuffers[slot, bucket].Handle;
 

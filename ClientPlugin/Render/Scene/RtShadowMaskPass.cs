@@ -45,24 +45,35 @@ internal sealed unsafe class RtShadowMaskPass : IDisposable
         }.Build(context, "rt-shadow-mask");
     }
 
-    // After the opaque pass: depth and G-buffer are in ShaderReadOnly. quality: 0 off/low (no mask), 2 medium, 3 high.
-    public void Record(VkCommandBuffer commands, FrameLoop frameLoop, SceneTargets targets, ulong frameConstants,
-        uint quality)
+    // After the opaque pass: depth (DepthReadOnlyOptimal) and G-buffer are readable. quality: 0 off/low (no mask), 2 medium,
+    // 3 high. Prepare, Draw and Finish are separate so that independent passes can run side by side between the barriers
+    // (VulkanRender "side-by-side passes"); only Draw runs when Prepare returned true.
+    public bool Prepare(FrameLoop frameLoop, SceneTargets targets, ulong frameConstants, uint quality)
     {
         ValidForNextFrame = false;
-        if (quality < 2 || quality > 3 || frameConstants == 0 || targets.RtShadowMask == null ||
-            targets.DepthLayout != VkImageLayout.ShaderReadOnlyOptimal ||
-            targets.GBufferLayout != VkImageLayout.ShaderReadOnlyOptimal)
+        prepared = quality is 2 or 3 && frameConstants != 0 && targets.RtShadowMask != null &&
+                   targets.DepthLayout == VkImageLayout.DepthReadOnlyOptimal &&
+                   targets.GBufferLayout == VkImageLayout.ShaderReadOnlyOptimal;
+        if (!prepared)
+            return false;
+        // Medium: half resolution (a quarter of the rays); High: full resolution.
+        half = quality == 2;
+        ToAttachment(frameLoop, half ? targets.RtShadowMaskHalf : targets.RtShadowMask,
+            half ? targets.RtShadowMaskHalfLayout : targets.RtShadowMaskLayout);
+        ToAttachment(frameLoop, half ? targets.RtLightMaskHalf : targets.RtLightMask,
+            half ? targets.RtLightMaskHalfLayout : targets.RtLightMaskLayout);
+        return true;
+    }
+
+    private bool prepared, half;
+
+    public void Draw(VkCommandBuffer commands, SceneTargets targets, ulong frameConstants)
+    {
+        if (!prepared)
             return;
         var api = context.Device.Api;
-        // Medium: half resolution (a quarter of the rays); High: full resolution.
-        var half = quality == 2;
         var mask = half ? targets.RtShadowMaskHalf : targets.RtShadowMask;
-        var layout = half ? targets.RtShadowMaskHalfLayout : targets.RtShadowMaskLayout;
         var lightMask = half ? targets.RtLightMaskHalf : targets.RtLightMask;
-        var lightLayout = half ? targets.RtLightMaskHalfLayout : targets.RtLightMaskLayout;
-        ToAttachment(frameLoop, mask, layout);
-        ToAttachment(frameLoop, lightMask, lightLayout);
         var attachments = stackalloc VkRenderingAttachmentInfo[2];
         attachments[0] = new VkRenderingAttachmentInfo
         {
@@ -96,16 +107,23 @@ internal sealed unsafe class RtShadowMaskPass : IDisposable
         var push = new Push
         {
             Frame = frameConstants,
-            DepthTexture = targets.DepthSlot,
+            DepthTexture = targets.DepthReadOnlySlot,
             GBufferTexture = targets.GBufferSlot,
-            Soft = quality == 3 ? 1u : 0u,
+            Soft = half ? 0u : 1u,
         };
         api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0,
             (uint)sizeof(Push), &push);
         api.vkCmdDraw(commands, 3, 1, 0, 0);
         api.vkCmdEndRendering(commands);
-        ToSampled(frameLoop, mask);
-        ToSampled(frameLoop, lightMask);
+    }
+
+    public void Finish(FrameLoop frameLoop, SceneTargets targets)
+    {
+        if (!prepared)
+            return;
+        prepared = false;
+        ToSampled(frameLoop, half ? targets.RtShadowMaskHalf : targets.RtShadowMask);
+        ToSampled(frameLoop, half ? targets.RtLightMaskHalf : targets.RtLightMask);
         if (half)
         {
             targets.RtShadowMaskHalfLayout = VkImageLayout.ShaderReadOnlyOptimal;

@@ -109,7 +109,7 @@ off-screen blocks cast shadows, rain wetness is in, and screen-space ambient occ
 disables) is added. See the roadmap session log for measurements.
 
 **2026-10-30 evening session:** matching vanilla (stock bloom bright pass and strength, stock sky haze, Exposure and
-Bloom 1.0 = vanilla, soft spotlight cones from the stock reflector masks, a **Suit lamps** brightness slider, all
+Bloom 1.0 = vanilla, soft spotlight cones from the stock reflector masks, a **Suit lamps** brightness slider, a **Light emitters** choice (vanilla light positions, or the lamp's own glowing part as a shaped emitter with soft ray-traced shadows), all
 stock billboard blend types incl. build-mode hints, glass without screen-space artefacts), fewer pop-ins (skin and
 environment textures preloaded), less work (per-tree occlusion, GPU-driven glass, stock LODs for the sky map, far
 shadow cascades and the reflection probe: GPU 9.4 -> 8.4 ms and render-thread CPU 3.9 -> 2.5 ms at the test view),

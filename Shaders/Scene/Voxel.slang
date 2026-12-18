@@ -207,12 +207,19 @@ struct FragmentOutput
     float4 gbuffer2 : SV_Target2;
 };
 
-// Stock GetTriplanarWeights (high quality: no TRIPLANAR_STEEP_WEIGHTS).
+// Blend weights below this cannot change an 8-bit texture value: such axes, taps and materials are not sampled.
+static const float MinWeight = 1.0 / 256.0;
+
+// Stock GetTriplanarWeights (high quality: no TRIPLANAR_STEEP_WEIGHTS), without the axes that do not matter. On a planet
+// the ground normal is the same over kilometres: where one component is just above 0.55, the stock weights sampled a second
+// axis for a weight of 1e-9 on every pixel.
 float3 triplanarWeights(float3 n)
 {
     float3 w = saturate(abs(n) - 0.55);
     w *= w;
     w *= w;
+    w /= max(dot(w, 1.0), 1e-6);
+    w = select(w < MinWeight, float3(0.0), w);
     return w / max(dot(w, 1.0), 1e-6);
 }
 
@@ -260,8 +267,8 @@ float randomTexture(float2 uv)
 
 // Stock SampleTiled: two taps at random-offset coordinates blended by a low-frequency random value,
 // which hides the texture repetition. The taps depend only on the coordinates, so they are computed once per
-// projection axis and shared by the colour, normal and extension textures; a tap whose blend weight is exactly 0
-// or 1 is not sampled (identical result, ~40 % of pixels need one tap).
+// projection axis and shared by the colour, normal and extension textures; a tap whose blend weight does not matter
+// is not sampled (~40 % of pixels need one tap).
 struct TiledTaps
 {
     float2 uvA;
@@ -288,9 +295,9 @@ TiledTaps tiledTaps(float2 uv, float2 ddxUv, float2 ddyUv, float tilingScale)
 
 float4 sampleTaps(uint slot, TiledTaps taps)
 {
-    if (taps.blend <= 0.0)
+    if (taps.blend <= MinWeight)
         return sampleTextureGrad(slot, SamplerSlot.AnisotropicWrap, taps.uvA, taps.ddxUv, taps.ddyUv);
-    if (taps.blend >= 1.0)
+    if (taps.blend >= 1.0 - MinWeight)
         return sampleTextureGrad(slot, SamplerSlot.AnisotropicWrap, taps.uvB, taps.ddxUv, taps.ddyUv);
     float4 a = sampleTextureGrad(slot, SamplerSlot.AnisotropicWrap, taps.uvA, taps.ddxUv, taps.ddyUv);
     float4 b = sampleTextureGrad(slot, SamplerSlot.AnisotropicWrap, taps.uvB, taps.ddxUv, taps.ddyUv);
@@ -325,11 +332,16 @@ void sampleTriplanarSet(VoxelMaterial material, uint set, bool withColor, float3
     ext = extSum;
 }
 
-// Stock SampleTriplanarDistance: far texture sets replace the near set beyond their switch distance;
-// beyond Far3 the colour is the flat Far3Color.
-TriplanarSample sampleDistance(VoxelMaterial material, Triplanar t, float scale, float distance, float3 offset)
+// Texture set and scale of one distance step (stock SampleTriplanarDistance): far texture sets replace the near set
+// beyond their switch distance; beyond Far3 the colour is the flat Far3Color.
+struct DistanceStep
 {
-    TilingSetup tiling = material.tiling;
+    float scale;
+    int textureIndex;
+};
+
+DistanceStep distanceStep(TilingSetup tiling, float scale, float distance)
+{
     int textureIndex = 0;
     if (tiling.far1.y > 0.0 && distance >= tiling.far1.y)
     {
@@ -346,13 +358,21 @@ TriplanarSample sampleDistance(VoxelMaterial material, Triplanar t, float scale,
         scale = tiling.far3.x;
         textureIndex = int(tiling.far3.z);
     }
-    scale = 1.0 / max(scale, 1e-4);
-    uint set = uint(clamp(textureIndex, 0, 2)) * 6u;
+    DistanceStep result;
+    result.scale = scale;
+    result.textureIndex = textureIndex;
+    return result;
+}
+
+TriplanarSample sampleDistance(VoxelMaterial material, Triplanar t, DistanceStep step, float3 offset)
+{
+    float scale = 1.0 / max(step.scale, 1e-4);
+    uint set = uint(clamp(step.textureIndex, 0, 2)) * 6u;
     float3 texCoord = (t.texCoord + offset) * scale;
 
     TriplanarSample output;
     output.cm = float4(material.colorFar3, 0.0);
-    sampleTriplanarSet(material, set, textureIndex < 3, texCoord, t, scale, tiling.tilingScale, output.cm,
+    sampleTriplanarSet(material, set, step.textureIndex < 3, texCoord, t, scale, material.tiling.tilingScale, output.cm,
         output.ng, output.ext);
     return output;
 }
@@ -378,15 +398,20 @@ TriplanarSample sampleMaterial(VoxelMaterial material, Triplanar t)
                              (1.0 - NearFarTransition)) / NearFarTransition);
     // Stock: the first (nearest) scale samples cell-local coordinates (full precision; seams between cells are
     // invisible at that tiling), every farther scale adds the cell offset so tiling continues across cells.
-    float3 nearOffset = t.distance >= settings.y ? t.voxelOffset : float3(0.0);
+    bool firstStep = t.distance < settings.y;
+    float3 nearOffset = firstStep ? float3(0.0) : t.voxelOffset;
     float3 farOffset = t.voxelOffset;
-    if (weight <= 0.005)
-        return sampleDistance(material, t, nearScale, nearDistance, nearOffset);
+    DistanceStep nearStep = distanceStep(material.tiling, nearScale, nearDistance);
+    DistanceStep farStep = distanceStep(material.tiling, farScale, farDistance);
+    // Past a far switch distance both steps often use the same far set, whose scale is fixed: one sample is the result.
+    bool sameStep = !firstStep && nearStep.textureIndex == farStep.textureIndex && nearStep.scale == farStep.scale;
+    if (weight <= 0.005 || sameStep)
+        return sampleDistance(material, t, nearStep, nearOffset);
     if (weight >= 0.995)
-        return sampleDistance(material, t, farScale, farDistance, farOffset);
+        return sampleDistance(material, t, farStep, farOffset);
 
-    TriplanarSample nearSample = sampleDistance(material, t, nearScale, nearDistance, nearOffset);
-    TriplanarSample farSample = sampleDistance(material, t, farScale, farDistance, farOffset);
+    TriplanarSample nearSample = sampleDistance(material, t, nearStep, nearOffset);
+    TriplanarSample farSample = sampleDistance(material, t, farStep, farOffset);
     TriplanarSample output;
     output.cm = lerp(nearSample.cm, farSample.cm, weight);
     output.ng = lerp(nearSample.ng, farSample.ng, weight);
@@ -469,11 +494,12 @@ FragmentOutput fragmentScene(VertexOutput input)
     float4 ext = 0.0;
     uint flags = 0xFFFFFFFFu;
     float3 far3 = 0.0;
+    float total = 0.0;
     [unroll]
     for (int m = 0; m < 3; m++)
     {
         float w = input.materialWeights[m];
-        if (w < 0.0005)
+        if (w < MinWeight || (int)frame.colorizeHsv.w == 73) // debug view 73: no terrain textures (cost measurement)
             continue;
         VoxelMaterial material = push.materials[min(input.materials[m], 255u)];
         TriplanarSample s = sampleMaterial(material, t);
@@ -482,7 +508,13 @@ FragmentOutput fragmentScene(VertexOutput input)
         ext += s.ext * w;
         flags &= material.flags;
         far3 += material.colorFar3 * w;
+        total += w;
     }
+    float inverseTotal = 1.0 / max(total, 1e-4);
+    cm *= inverseTotal;
+    ng *= inverseTotal;
+    ext *= inverseTotal;
+    far3 *= inverseTotal;
 
     // Textures load asynchronously; until the near set is ready use the material's far colour, flat.
     if ((flags & 1u) == 0)
@@ -544,26 +576,48 @@ FragmentOutput fragmentScene(VertexOutput input)
     float3 specular = specularPhong(nol, noh, nov, voh, f0, gloss);
     float3 direct = albedo * (nol / PI) * sunColor + specular * nol * renderSettings[0].tuning0.z * sunSpecularColor;
 
-    float shadowFactor = sunShadowFactor(push.frame, input.worldPosition, geometricNormal, toSun);
     float terrainPlanetOcclusion = planetSunOcclusion(push.frame, input.worldPosition, toSun);
-    float terrainSun = lerp(1.0, shadowFactor, saturate(frame.shadowParams.x));
+    float shadowFactor;
+    float terrainSun;
     RtLightSamples rtLightVisibility = noRtLightSamples();
     uint2 rtLightChannels = uint2(0u, 0u);
 #if defined(RAY_TRACING)
     // Ray-traced shadows on terrain (ships, blocks and terrain casting; sun and dynamic-light channels),
     // Common/Lighting.slang. Terrain is static: its previous-frame position is the current camera-relative one plus the
     // camera delta.
-    if (frame.tlas != 0 && frame.rtShadowQuality != 0)
+    float4 previous = float4(input.worldPosition + frame.cameraDelta.xyz, 1.0);
+    float4 previousClip = float4(dot(previous, frame.prevViewProj0), dot(previous, frame.prevViewProj1),
+                                 dot(previous, frame.prevViewProj2), dot(previous, frame.prevViewProj3));
+    if (frame.tlas != 0 && frame.rtShadowQuality >= 2)
     {
-        float4 previous = float4(input.worldPosition + frame.cameraDelta.xyz, 1.0);
-        float4 previousClip = float4(dot(previous, frame.prevViewProj0), dot(previous, frame.prevViewProj1),
-                                     dot(previous, frame.prevViewProj2), dot(previous, frame.prevViewProj3));
-        bool sunLit = nol > 0.0 && terrainPlanetOcclusion > 0.0 && terrainSun > 0.01;
-        terrainSun = min(terrainSun, rtSunShadowAndLights(push.frame, input.worldPosition, previousClip, geometricNormal,
-                                                          toSun, input.position.xy, sunLit, rtLightVisibility));
+        // Medium/High, as Scene/Model.slang: the mask first, the cascades and the terrain map only where the mask leaves
+        // the sun visible and the surface faces it.
+        bool sunLit = nol > 0.0 && terrainPlanetOcclusion > 0.0;
+        float rtShadow = rtSunShadowAndLights(push.frame, input.worldPosition, previousClip, geometricNormal, toSun,
+                                              input.position.xy, sunLit, rtLightVisibility);
+        float cascade = sunLit && rtShadow > 0.01
+            ? sunShadowFactor(push.frame, input.worldPosition, geometricNormal, toSun)
+            : (sunLit ? 1.0 : 0.0);
+        shadowFactor = min(cascade, rtShadow);
+        terrainSun = min(lerp(1.0, cascade, saturate(frame.shadowParams.x)), rtShadow);
         rtLightChannels = frame.rtLights.xy;
     }
+    else
 #endif
+    {
+        shadowFactor = sunShadowFactor(push.frame, input.worldPosition, geometricNormal, toSun);
+        terrainSun = lerp(1.0, shadowFactor, saturate(frame.shadowParams.x));
+#if defined(RAY_TRACING)
+        if (frame.tlas != 0 && frame.rtShadowQuality != 0)
+        {
+            bool sunLit = nol > 0.0 && terrainPlanetOcclusion > 0.0 && terrainSun > 0.01;
+            terrainSun = min(terrainSun, rtSunShadowAndLights(push.frame, input.worldPosition, previousClip,
+                                                              geometricNormal, toSun, input.position.xy, sunLit,
+                                                              rtLightVisibility));
+            rtLightChannels = frame.rtLights.xy;
+        }
+#endif
+    }
     // Stock lightAO (see Scene/Model.slang): the material AO also scales the direct sun (AODirLight = 1).
     direct *= terrainSun * terrainPlanetOcclusion * ((int)frame.colorizeHsv.w == 54 ? 1.0 : saturate(ao));
     // GPU-driven draws carry the lights overlapping the cell; CPU-path draws (probe, sky map) test all.
@@ -580,10 +634,7 @@ FragmentOutput fragmentScene(VertexOutput input)
     // camera-relative one plus the camera delta): bounce/emissive light from ships and blocks, as in Scene/Model.slang.
     if (frame.rtGi != 0)
     {
-        float4 giPrevious = float4(input.worldPosition + frame.cameraDelta.xyz, 1.0);
-        float4 giClip = float4(dot(giPrevious, frame.prevViewProj0), dot(giPrevious, frame.prevViewProj1),
-                               dot(giPrevious, frame.prevViewProj2), dot(giPrevious, frame.prevViewProj3));
-        float3 gi = sampleRtGi(push.frame, giClip) * frame.rtGiStrength;
+        float3 gi = sampleRtGi(push.frame, previousClip) * frame.rtGiStrength;
         ambient = max(ambient + albedo * gi, ambient * 0.25);
     }
 #endif

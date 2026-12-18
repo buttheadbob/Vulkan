@@ -37,13 +37,20 @@ internal sealed unsafe class GpuImage : IDisposable
         IsCube = isCube;
     }
 
+    // VULKAN_SHARED_TARGETS=1: create render targets with concurrent sharing like textures (the old way, for comparison).
+    private static readonly bool SharedTargets = Environment.GetEnvironmentVariable("VULKAN_SHARED_TARGETS") == "1";
+
     public static GpuImage Create2D(GpuContext context, uint width, uint height, uint mipLevels, uint arrayLayers,
         VkFormat format, VkImageUsageFlags usage, bool isCube = false, VkSampleCountFlags samples = VkSampleCountFlags.Count1)
     {
         var api = context.Device.Api;
 
+        // Render targets and storage images are only used on the graphics queue: exclusive, so the driver may keep them
+        // compressed and fast-clear them (concurrent images cannot on AMD). Only textures are uploaded by the transfer queue.
+        var shared = SharedTargets || (usage & (VkImageUsageFlags.ColorAttachment | VkImageUsageFlags.DepthStencilAttachment |
+                                                VkImageUsageFlags.Storage)) == 0;
         VkImage image;
-        fixed (uint* queueFamilies = context.QueueFamilies)
+        fixed (uint* queueFamilies = shared ? context.QueueFamilies : null)
         {
             var createInfo = new VkImageCreateInfo
             {
@@ -56,8 +63,8 @@ internal sealed unsafe class GpuImage : IDisposable
                 samples = samples,
                 tiling = VkImageTiling.Optimal,
                 usage = usage,
-                sharingMode = context.SharingMode,
-                queueFamilyIndexCount = (uint)(context.QueueFamilies?.Length ?? 0),
+                sharingMode = shared ? context.SharingMode : VkSharingMode.Exclusive,
+                queueFamilyIndexCount = shared ? (uint)(context.QueueFamilies?.Length ?? 0) : 0u,
                 pQueueFamilyIndices = queueFamilies,
                 initialLayout = VkImageLayout.Undefined,
             };

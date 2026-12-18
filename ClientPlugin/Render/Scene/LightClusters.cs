@@ -7,14 +7,14 @@ using VRageMath;
 
 namespace ClientPlugin.Render.Scene;
 
-// Clustered dynamic lights (Scene/LightClusters.slang): a 32x18 screen-tile x 48 depth-slice grid; each cluster
+// Clustered dynamic lights (Scene/LightClusters.slang): a 64x36 screen-tile x 48 depth-slice grid; each cluster
 // gets a mask of the lights overlapping it (64 bits for the primary lights; lights 64..1023 in a second table of 32 words, word 0 = which words are not empty), and Common/Lighting.slang dynamicLights visits only those lights.
 // Before this, every shaded pixel tested every light its actor/cell overlapped (~1.9 ms of the opaque pass at the
 // user's close grid view). VULKAN_NO_LIGHT_CLUSTERS=1 disables it.
 internal sealed unsafe class LightClusters : IDisposable
 {
-    private const uint TilesX = 32;
-    private const uint TilesY = 18;
+    private const uint TilesX = 64;
+    private const uint TilesY = 36;
     private const uint Slices = 48;
     private const float NearDepth = 0.5f;
     private static readonly bool Disabled = Environment.GetEnvironmentVariable("VULKAN_NO_LIGHT_CLUSTERS") == "1";
@@ -74,7 +74,7 @@ internal sealed unsafe class LightClusters : IDisposable
         context.Bindless.Bind(commands, VkPipelineBindPoint.Compute);
         api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All, 0,
             (uint)sizeof(PushConstants), &push);
-        api.vkCmdDispatch(commands, (TilesX * TilesY * Slices + 63) / 64, 1, 1);
+        api.vkCmdDispatch(commands, TilesX, TilesY, 1); // one group per tile, one thread per slice (Slices <= 64)
         Barrier(commands, VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderWrite,
             VkPipelineStageFlags2.VertexShader | VkPipelineStageFlags2.FragmentShader | VkPipelineStageFlags2.ComputeShader,
             VkAccessFlags2.ShaderRead);

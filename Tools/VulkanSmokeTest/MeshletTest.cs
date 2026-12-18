@@ -10,7 +10,7 @@ using VRageMath;
 
 namespace VulkanSmokeTest;
 
-// --meshlets [--draws N] [--max-draws N] [--frames N]: draws one scene through the plugin's vertex depth pre-pass and
+// --meshlets [--draws N] [--max-draws N] [--frames N] [--gpu]: draws one scene through the plugin's vertex depth pre-pass and
 // through its task + mesh pre-pass (same SPIR-V, MeshletBuilder and buffer layouts as the game) and compares the depth
 // images. Run with VULKAN_MESHLETS=1, FIRST on the software driver, where a mistake is a wrong picture or a CPU fault
 // instead of a GPU hang:
@@ -18,7 +18,7 @@ namespace VulkanSmokeTest;
 internal static unsafe class MeshletTest
 {
     private const uint Size = 1024;
-    private const ulong FenceTimeout = 10_000_000_000; // 10 s
+    private const ulong FenceTimeout = 5_000_000_000; // 5 s
 
     // The layouts below mirror ModelPass.cs / GpuSceneDraws.cs / ModelCache.cs (those files need the whole game).
     [StructLayout(LayoutKind.Sequential)]
@@ -90,6 +90,14 @@ internal static unsafe class MeshletTest
             var i = Array.IndexOf(args, name);
             return i >= 0 ? int.Parse(args[i + 1]) : fallback;
         }
+        // Real hardware only on request: a mistake there can hang the GPU and take the desktop session down.
+        VkPhysicalDeviceProperties properties;
+        instance.Api.vkGetPhysicalDeviceProperties(device.PhysicalDevice, &properties);
+        var software = properties.deviceType == VkPhysicalDeviceType.Cpu;
+        if (!software && Array.IndexOf(args, "--gpu") < 0)
+            return Fail("this is a real GPU: pass --gpu to run the task + mesh path on it");
+        Console.WriteLine($"device type {properties.deviceType}");
+        var timestampMs = properties.limits.timestampPeriod / 1e6;
         var drawCount = Arg("--draws", 64);
         var maxDraws = (uint)Arg("--max-draws", drawCount);
         var frames = Arg("--frames", 1);
@@ -234,6 +242,12 @@ internal static unsafe class MeshletTest
         using var readback = GpuBuffer.Create(context, Size * Size * 4, VkBufferUsageFlags.TransferDst, hostVisible: true,
             hostCached: true);
 
+        var queryInfo = new VkQueryPoolCreateInfo { queryType = VkQueryType.Timestamp, queryCount = 2 };
+        VkQueryPool queryPool;
+        api.vkCreateQueryPool(&queryInfo, null, &queryPool).CheckResult("vkCreateQueryPool");
+        var timestamps = queryPool; // the lambda below captures this copy
+        var gpuTimes = new Dictionary<string, List<double>>(); // per path: GPU time of the draws alone
+
         float[] Render(string name, bool mesh, GpuBuffer drawData, GpuBuffer frameConstants, uint limit)
         {
             var poolInfo = new VkCommandPoolCreateInfo { queueFamilyIndex = device.QueueFamily };
@@ -266,6 +280,8 @@ internal static unsafe class MeshletTest
                 layerCount = 1,
                 pDepthAttachment = &attachment,
             };
+            api.vkCmdResetQueryPool(commands, timestamps, 0, 2);
+            api.vkCmdWriteTimestamp2(commands, VkPipelineStageFlags2.AllCommands, timestamps, 0);
             api.vkCmdBeginRendering(commands, &rendering);
             var viewport = new VkViewport(0, 0, Size, Size, 0, 1);
             var scissor = new VkRect2D(0, 0, Size, Size);
@@ -288,6 +304,7 @@ internal static unsafe class MeshletTest
                 api.vkCmdDrawIndexedIndirectCount(commands, indexedBuffer.Handle, 0, countBuffer.Handle, 0, limit, 20);
             }
             api.vkCmdEndRendering(commands);
+            api.vkCmdWriteTimestamp2(commands, VkPipelineStageFlags2.AllCommands, timestamps, 1);
 
             Transition(api, commands, depth, VkImageLayout.DepthAttachmentOptimal, VkImageLayout.TransferSrcOptimal,
                 VkPipelineStageFlags2.LateFragmentTests, VkAccessFlags2.DepthStencilAttachmentWrite,
@@ -326,13 +343,22 @@ internal static unsafe class MeshletTest
             var covered = 0;
             foreach (var d in result)
                 covered += d > 0f ? 1 : 0;
-            Console.WriteLine($"{name}: {covered} covered pixels, {milliseconds:0.00} ms (submit to fence)");
+            var ticks = stackalloc ulong[2];
+            api.vkGetQueryPoolResults(timestamps, 0, 2, 16, ticks, 8, VkQueryResultFlags.Bit64 | VkQueryResultFlags.Wait)
+                .CheckResult("vkGetQueryPoolResults");
+            var gpu = (ticks[1] - ticks[0]) * timestampMs;
+            if (!gpuTimes.TryGetValue(name, out var list))
+                gpuTimes[name] = list = [];
+            list.Add(gpu);
+            if (list.Count == 1)
+                Console.WriteLine($"{name}: {covered} covered pixels, GPU {gpu:0.000} ms, {milliseconds:0.00} ms submit to fence");
             return result;
         }
 
         try
         {
             var failures = 0;
+            var reported = new HashSet<string>(); // a comparison is printed once, then only when it fails
             void Compare(string name, float[] expected, float[] actual)
             {
                 int different = 0, missing = 0, extra = 0;
@@ -344,12 +370,14 @@ internal static unsafe class MeshletTest
                     if (actual[i] == 0f) missing++;
                     else if (expected[i] == 0f) extra++;
                 }
-                Console.WriteLine($"  {name}: {(different == 0 ? "IDENTICAL" : $"{different} pixels differ ({missing} missing, {extra} extra)")}");
+                if (different != 0 || !reported.Contains(name))
+                    Console.WriteLine($"  {name}: {(different == 0 ? "IDENTICAL" : $"{different} pixels differ ({missing} missing, {extra} extra)")}");
+                reported.Add(name);
                 if (different != 0)
                     failures++;
             }
 
-            for (var n = 0; n < frames; n++)
+            for (var n = 0; n < frames && failures == 0; n++)
             {
                 var reference = Render("vertex path", mesh: false, drawBuffer, frameBuffer, maxDraws);
                 var culled = Render("task + mesh, everything culled", mesh: true, drawBuffer, frameBufferCulled, maxDraws);
@@ -357,11 +385,17 @@ internal static unsafe class MeshletTest
                 Compare("no culling", reference, Render("task + mesh, no culling", mesh: true, drawBufferNoCull, frameBuffer, maxDraws));
                 Compare("with culling", reference, Render("task + mesh, frustum + cone culling", mesh: true, drawBuffer, frameBuffer, maxDraws));
             }
+            foreach (var (name, list) in gpuTimes)
+            {
+                list.Sort();
+                Console.WriteLine($"GPU time {name}: median {list[list.Count / 2]:0.000} ms, min {list[0]:0.000}, max {list[^1]:0.000} ({list.Count} runs)");
+            }
             Console.WriteLine(failures == 0 ? "OK: mesh path matches the vertex path" : $"FAILED: {failures} comparisons differ");
             return failures == 0 ? 0 : 1;
         }
         finally
         {
+            api.vkDestroyQueryPool(timestamps, null);
             api.vkDestroyPipeline(vertexPipeline, null);
             api.vkDestroyPipeline(meshPipeline, null);
         }
@@ -389,7 +423,8 @@ internal static unsafe class MeshletTest
 
     private static GpuBuffer Upload<T>(GpuContext context, T[] data, VkBufferUsageFlags usage) where T : unmanaged
     {
-        var buffer = GpuBuffer.Create(context, (ulong)Math.Max(data.Length, 1) * (ulong)sizeof(T), usage, hostVisible: true);
+        var buffer = GpuBuffer.Create(context, (ulong)Math.Max(data.Length, 1) * (ulong)sizeof(T), usage, hostVisible: true,
+            deviceLocalPreferred: true); // video memory, like the game's buckets: over PCIe the command reads dominate every time
         data.AsSpan().CopyTo(new Span<T>(buffer.Mapped, data.Length));
         return buffer;
     }

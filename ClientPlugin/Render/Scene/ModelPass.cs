@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using ClientPlugin.Render.Models;
 using ClientPlugin.Render.Shaders;
 using ClientPlugin.Render.Textures;
@@ -101,7 +102,7 @@ internal struct TransparentPushConstants
     public ulong Vertices;
     public ulong Instances;
     public uint InstanceStart;
-    public uint Pad;
+    public uint DepthTexture; // scene depth, readable while it is the read-only depth attachment
     public ulong Draws; // GPU-driven path: TransparentDraw records (0 = the fields above)
 }
 
@@ -164,6 +165,9 @@ internal sealed unsafe partial class ModelPass : IDisposable
         // not run three string searches per actor every frame.
         public bool Environment;
         public bool InstancedListed;
+        // Block models carry bone data too (grid deformation), so Skinned is also set for instanced grid cells, which the
+        // skinning pass never touches. Only these actors really get skinned vertices.
+        public bool Deforms => Skinned && StaticIndex < 0 && !Actor.HasInstances;
         // Shadow caching: recently changed transform/visibility -> dynamic caster until it has been still for a while.
         public bool Dynamic;
         // Cascades whose static layer still lacks this actor after it stopped moving (GpuSceneActor.DemotePending).
@@ -239,6 +243,10 @@ internal sealed unsafe partial class ModelPass : IDisposable
     // Records currently drawn as dynamic shadow casters (moved within DynamicHoldFrames).
     private readonly List<int> dynamicCached = new();
     private const long DynamicHoldFrames = 120;
+    // Repeatedly moved casters that have been still this long return to the static layers, if there are many (a landed ship).
+    private const long LandedFrames = 300;
+    private const int LandedCasters = 256;
+    private bool demoteLanded;
     private readonly List<GpuScenePart> cachedParts = new();
     private readonly List<GpuLodRange> cachedRanges = new();
     private readonly List<CachedActor> transparentActors = new();
@@ -298,8 +306,44 @@ internal sealed unsafe partial class ModelPass : IDisposable
     private const int MeshletCheckFrames = 240;
     private static readonly int MeshletDrawLimit = MeshletLimit("VULKAN_MESHLETS_DRAWS");
     private static readonly int MeshletFrameLimit = MeshletLimit("VULKAN_MESHLETS_FRAMES");
+    // VULKAN_MESHLETS_AB=1: alternate every 120 frames between the mesh and the vertex path; the GPU profile then shows
+    // both times of the same view ("depth-prepass-mesh" / "depth-prepass").
+    private static readonly bool MeshletAlternate = Environment.GetEnvironmentVariable("VULKAN_MESHLETS_AB") == "1";
+    public bool MeshletsThisFrame => meshletsAllowed;
+    private double meshletCheckMs;
     private int meshletFrames;
     private bool meshletsFailed;
+
+    // Present on disk while task shaders are being launched: found at start = the last run died with them (GPU hang,
+    // session crash), and the path stays off until the file is deleted.
+    private static readonly string MeshletMarker = Path.Combine(Path.GetTempPath(), "vulkan-meshlets-running");
+    private const int MeshletSafeFrames = 1200; // launched without trouble for this long: the marker is removed
+    private bool meshletMarkerSet;
+
+    private void SetMeshletMarker(bool running)
+    {
+        if (running == meshletMarkerSet)
+            return;
+        meshletMarkerSet = running;
+        try
+        {
+            if (running)
+            {
+                using var file = new FileStream(MeshletMarker, FileMode.Create);
+                file.WriteByte((byte)'1');
+                file.Flush(flushToDisk: true); // must survive a machine that stops a moment later
+            }
+            else
+            {
+                File.Delete(MeshletMarker);
+            }
+        }
+        catch (Exception e)
+        {
+            RenderLog.Error($"Meshlets: marker file: {e.Message}; mesh path off");
+            meshletsFailed = true;
+        }
+    }
 
     private static int MeshletLimit(string name) =>
         int.TryParse(Environment.GetEnvironmentVariable(name), out var value) && value >= 0 ? value : int.MaxValue;
@@ -315,7 +359,12 @@ internal sealed unsafe partial class ModelPass : IDisposable
         // Every frame while checking, then every 60th (the buckets live in slow-to-read video memory).
         if (meshletFrames <= MeshletCheckFrames || meshletFrames % 60 == 0)
         {
-            var problem = gpuDraws.CheckMeshCommands(out var commands, out var x, out var y, out var groups, out var without);
+            var started = Stopwatch.GetTimestamp();
+            // While checking: every command in 8 frames spread over the phase, a sample in the others and later on.
+            var full = meshletFrames <= MeshletCheckFrames && meshletFrames % 30 == 0;
+            var problem = gpuDraws.CheckMeshCommands(full ? int.MaxValue : 128, out var stats);
+            var commands = stats.Commands;
+            meshletCheckMs = Stopwatch.GetElapsedTime(started).TotalMilliseconds;
             if (problem != null)
             {
                 meshletsFailed = true;
@@ -324,17 +373,33 @@ internal sealed unsafe partial class ModelPass : IDisposable
             }
             if (commands == 0 && meshletFrames < MeshletCheckFrames)
                 return; // nothing generated yet (loading): does not count as checked
-            if (meshletFrames % 120 == 0)
-                RenderLog.Info($"Meshlets: frame {meshletFrames}: {commands} commands valid, {without} without meshlets, " +
-                               $"largest {x} x {y}, {groups} task groups; draw limit {MeshletDrawLimit}");
+            if (full && meshletFrames % 120 == 0)
+                RenderLog.Info($"Meshlets: frame {meshletFrames}: {commands} commands valid, {stats.WithoutMeshlets} without meshlets, " +
+                               $"largest {stats.LargestX} x {stats.LargestY}, {stats.Groups} task groups ({stats.PackedGroups} if packed), " +
+                               $"{stats.Meshlets} meshlet instances; draw limit {MeshletDrawLimit}; check {meshletCheckMs:F2} ms CPU");
         }
         meshletFrames++;
         var launched = meshletFrames - MeshletCheckFrames;
-        meshletsAllowed = launched > 0 && launched <= MeshletFrameLimit && MeshletDrawLimit > 0;
-        if (launched == 1 && meshletsAllowed)
+        if (launched == 1 && MeshletDrawLimit > 0)
+        {
+            if (File.Exists(MeshletMarker))
+            {
+                meshletsFailed = true;
+                RenderLog.Error($"Meshlets: the last run ended while task shaders were launched; mesh path off. Delete {MeshletMarker} to try again");
+                return;
+            }
+            SetMeshletMarker(true);
+            if (meshletsFailed)
+                return;
             RenderLog.Info("Meshlets: checks passed, launching task shaders from this frame on");
-        else if (launched - 1 == MeshletFrameLimit)
+        }
+        meshletsAllowed = launched > 0 && launched <= MeshletFrameLimit && MeshletDrawLimit > 0 &&
+                          !(MeshletAlternate && launched / 120 % 2 == 1);
+        if (launched - 1 == MeshletFrameLimit)
             RenderLog.Info($"Meshlets: {MeshletFrameLimit} frames launched, back to the vertex path");
+        // The marker goes once the launched frames have certainly finished (3 frames in flight) or the path proved stable.
+        if (launched > 0 && (launched == MeshletSafeFrames || launched - 10 == MeshletFrameLimit))
+            SetMeshletMarker(false);
     }
     private readonly VkPipeline afterPrepassPipeline;
     private readonly VkPipeline afterPrepassPipelineNoCull;
@@ -506,8 +571,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
                 meshPrepassPipelineNoCull = MeshDepthBuilder(VkCullModeFlags.None).Build(context, "model-depth-mesh-nocull");
                 gpuDraws.MeshletsActive = true;
                 gpuDraws.BeforeSlotReuse = UpdateMeshletGuard;
-                RenderLog.Info("Meshlets: mesh-shader depth pre-pass enabled (VULKAN_MESHLETS=1). WARNING: the task " +
-                               "stage hung the GPU on RADV once (2026-12-17, see Docs/Roadmap.md A3) - debugging only");
+                RenderLog.Info("Meshlets: mesh-shader depth pre-pass enabled (VULKAN_MESHLETS=1). The GPU hang " +
+                               "is fixed, but the task stage is ~12x slower than the vertex path (Docs/Roadmap.md A3): tests only");
             }
             afterPrepassPipeline = Builder(VkCullModeFlags.Back, samples, afterPrepass: true).Build(context, "model-after-depth");
             afterPrepassPipelineNoCull = Builder(VkCullModeFlags.None, samples, afterPrepass: true)
@@ -741,7 +806,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
         foreach (var index in dynamicCached)
         {
             var cached = cachedActors[index];
-            if (cached.Dead || (cached.LastChangeFrame <= sinceFrame && !cached.Skinned))
+            if (cached.Dead || (cached.LastChangeFrame <= sinceFrame && !cached.Deforms))
                 continue;
             // Depth views skip environment models (trees, sky helpers such as the camera-following 438 km
             // ShadowHelperSphere, which otherwise "moved" inside every cone every frame).
@@ -830,6 +895,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
             demotePending.RemoveAt(i);
         }
 
+        var landed = 0;
         for (var i = dynamicCached.Count - 1; i >= 0; i--)
         {
             var index = dynamicCached[i];
@@ -851,9 +917,17 @@ internal sealed unsafe partial class ModelPass : IDisposable
             if (!cached.Dead && frameIndex - cached.LastChangeFrame < DynamicHoldFrames)
                 continue;
             // Moved again and again (turrets idling, rotors): stay a dynamic caster; every pause would re-bake the static
-            // shadow layers it is part of twice (once to put it in, once when it starts moving again).
+            // shadow layers it is part of twice (once to put it in, once when it starts moving again). But not a landed
+            // ship: drawing thousands of casters in every frame costs far more than one re-bake.
             if (!cached.Dead && cached.MoveEpisodes >= 2)
-                continue;
+            {
+                if (frameIndex - cached.LastChangeFrame < LandedFrames)
+                    continue;
+                landed++;
+                if (!demoteLanded)
+                    continue;
+                cached.MoveEpisodes = 1;
+            }
             cached.Dynamic = false;
             dynamicCached.RemoveAt(i);
             if (cached.Dead)
@@ -870,6 +944,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
                 demotePending.Add(index);
             }
         }
+        demoteLanded = landed >= LandedCasters;
     }
     public bool ShadowsReady
     {
@@ -1854,9 +1929,13 @@ internal sealed unsafe partial class ModelPass : IDisposable
         }
         rebuildBoundsTicks += Stopwatch.GetTimestamp() - boundsStart;
 
-        var worldBounds = localBounds.Transform(world);
-        var center = (worldBounds.Min + worldBounds.Max) * 0.5f;
-        var radius = (worldBounds.Max - worldBounds.Min).Length() * 0.5f;
+        // Single rigid models are tested with their exact box (Culling.slang actorBoxAxes).
+        var hasBox = !actor.HasInstances && !cached.Deforms;
+        if (hasBox)
+            localBounds = model.GeometryBounds;
+        var center = Vector3.Transform(localBounds.Center, world);
+        var half = (localBounds.Max - localBounds.Min) * 0.5f;
+        var radius = BoxRadius(half, world);
 
         var lodCount = Math.Min(model.LodCount, 8);
         Vector4 lodDistances0 = default;
@@ -1878,7 +1957,9 @@ internal sealed unsafe partial class ModelPass : IDisposable
             flags |= GpuSceneActor.DrawOutsideViewDistance;
         if (visible)
             flags |= GpuSceneActor.Visible;
-        if (cached.Skinned)
+        // Not for grid cells (2026-12-17): with the flag set here they did not count as block actors (CarryCubeJob), so
+        // per-block culling depended on a lucky job rebuild while loading and every moving cell rebuilt all jobs.
+        if (cached.Deforms)
             flags |= GpuSceneActor.Skinned;
         if (cached.Dynamic)
             flags |= GpuSceneActor.Dynamic;
@@ -1932,7 +2013,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
             World0 = new Vector4(worldT.M11, worldT.M12, worldT.M13, worldT.M14),
             World1 = new Vector4(worldT.M21, worldT.M22, worldT.M23, worldT.M24),
             World2 = new Vector4(worldT.M31, worldT.M32, worldT.M33, worldT.M34),
-            World3 = new Vector4(worldT.M41, worldT.M42, worldT.M43, worldT.M44),
+            BoxHalf = hasBox ? new Vector4(half, 0f) : default,
             ColorMaskHsv = new Vector4(actor.ColorMaskHsv, actor.Dithering), // w: dithering/hologram (Model.slang)
             Bounds = new Vector4(center, radius),
             Origin = new Vector4(world.Translation, actor.Scale),
@@ -1951,7 +2032,19 @@ internal sealed unsafe partial class ModelPass : IDisposable
                 ? float.MaxValue
                 : actor.MaxViewDistance,
         };
-        CarryCubeJob(oldState, hadState, ref actorStates[index]);
+        CarryCubeJob(oldState, ref actorStates[index]);
+    }
+
+    // Distance from the centre of a transformed box to its farthest corner. (The half diagonal of the world-aligned box
+    // around it, used until 2026-12-17, is up to 1.7x larger for a rotated grid.)
+    private static float BoxRadius(Vector3 half, in Matrix world)
+    {
+        var x = new Vector3(world.M11, world.M12, world.M13) * half.X;
+        var y = new Vector3(world.M21, world.M22, world.M23) * half.Y;
+        var z = new Vector3(world.M31, world.M32, world.M33) * half.Z;
+        var squared = Math.Max(Math.Max((x + y + z).LengthSquared(), (x + y - z).LengthSquared()),
+            Math.Max((x - y + z).LengthSquared(), (x - y - z).LengthSquared()));
+        return MathF.Sqrt(squared);
     }
 
     // VULKAN_DEBUG_INSTANCES=1 (at capture time): environment instances as the GPU records place them (cached
@@ -2126,15 +2219,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
             cached.LastChangeFrame = frameIndex;
             if (!cached.Dynamic)
             {
-                // Its old position is baked into the static shadow layers: rebuild them without it.
-                cached.Dynamic = true;
-                cached.DemotePendingMask = 0;
-                cached.DynamicSince = frameIndex;
-                cached.MoveEpisodes++;
-                dynamicCached.Add(index);
-                var oldBounds = actorStates.Peek(index).Bounds;
+                BecomeDynamic(cached, index, actorStates.Peek(index).Bounds);
                 BuildActorState(actors, cached, index);
-                InvalidateStaticShadows(oldBounds);
                 continue;
             }
             var buildStart = debugActorDirty ? Stopwatch.GetTimestamp() : 0;
@@ -2147,11 +2233,30 @@ internal sealed unsafe partial class ModelPass : IDisposable
         }
     }
 
+    // VULKAN_TEST_MOVING_CELLS=<n> (measurement only): the first n grid cells count as moved every frame, as in a flying
+    // ship, without needing somebody at the controls.
+    private static readonly int testMovingCells =
+        int.TryParse(Environment.GetEnvironmentVariable("VULKAN_TEST_MOVING_CELLS"), out var movingCells) ? movingCells : 0;
+
     private void UpdateDirtyActorStates(SceneActors actors)
     {
+        if (testMovingCells > 0 && frameIndex > 600)
+        {
+            var left = testMovingCells;
+            foreach (var index in instancedCached)
+            {
+                var cached = cachedActors[index];
+                if (cached.Dead || (actorStates.Peek(index).Flags & GpuSceneActor.GenericInstances) != 0)
+                    continue;
+                ApplyDirtyActor(actors, cached.Actor);
+                if (--left == 0)
+                    break;
+            }
+        }
         if (cachedActors.Count == 0)
         {
             actors.ClearDirty();
+            actors.ClearMovedRoots();
             return;
         }
 
@@ -2178,6 +2283,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
             }
         }
 
+        if (SceneActors.TestFlight && frameIndex > 600)
+            actors.SimulateFlight();
         var watch = Stopwatch.StartNew();
         // Updates held back for far, off-screen, constantly moving actors (below) come due every few frames.
         if (throttledDirty.Count > 0)
@@ -2202,16 +2309,14 @@ internal sealed unsafe partial class ModelPass : IDisposable
         if (throttleActive)
             throttleCamera = (Vector3)(lastCullCamera.Position - renderOrigin);
 
-        var processed = 0;
+        movedRecordCount = slowMoveCount = 0;
+        MoveSubtrees(actors);
+        var subtreeMs = watch.Elapsed.TotalMilliseconds;
+        postponedActors.Clear();
         foreach (var actor in actors.DirtyActorSpan)
         {
-            if (watch.Elapsed.TotalMilliseconds >= 2.0)
-                break;
-
-            processed++;
             if (actor.Removed || !cachedByActor.TryGetValue(actor.Id, out var indices))
                 continue;
-
             // Anything that moves all the time (idle turrets, rotors) and is neither in view nor near cannot change a
             // visible pixel directly; its shadow and its ray-traced reflection/shadow contribution tolerate a few frames
             // of lag. Rebuild such records every ThrottleFrames instead of every frame (the game updates ~450 turret parts
@@ -2240,10 +2345,203 @@ internal sealed unsafe partial class ModelPass : IDisposable
                 }
             }
 
+            if (actor.OnlyMoved)
+            {
+                MoveSlowly(actors, actor);
+                continue;
+            }
+            // Everything else (new visibility, colour, instances) may wait for a frame; the movement has no budget.
+            if (watch.Elapsed.TotalMilliseconds - subtreeMs >= 2.0)
+            {
+                if (actor.AlsoMoved)
+                    MoveSlowly(actors, actor);
+                postponedActors.Add(actor);
+                continue;
+            }
             ApplyDirtyActor(actors, actor);
         }
 
-        actors.TrimDirty(processed);
+        if (SceneActors.TestFlight)
+            LogFlightStats(movedRecordCount, postponedActors.Count, watch.Elapsed.TotalMilliseconds, subtreeMs);
+        actors.KeepDirty(postponedActors);
+    }
+
+    private readonly List<SceneActor> postponedActors = new();
+    private readonly List<SceneActor> slowMoves = new(); // moved, but not by a worker (locked while the workers run)
+    private int movedRecordCount, slowMoveCount;
+
+    // Few threads: the game's own simulation and physics run beside the renderer.
+    private static readonly System.Threading.Tasks.ParallelOptions MoveParallelism =
+        new() { MaxDegreeOfParallelism = Math.Clamp(Environment.ProcessorCount / 4, 1, 8) };
+
+    // A moving ship moves all its blocks at once (the user's: ~21,000 records), in parallel and always in the same frame.
+    // Until 2026-12-17 every block went through the full rebuild (ApplyDirtyActor) with its 2 ms budget: ~18,000 of them
+    // stayed behind in every frame of a flight.
+    private void MoveSubtrees(SceneActors actors)
+    {
+        if (actors.MovedRoots.Count == 0)
+            return;
+        // One work list over all moved grids: waiting for each grid in turn left most threads idle.
+        const int batch = 128;
+        slowMoves.Clear();
+        moveBatches.Clear();
+        foreach (var root in actors.MovedRoots)
+        {
+            if (actors.AncestorMoved(root))
+                continue; // part of another moved subtree: every record must have one writer
+            actors.GetWorldMatrix(root); // cached now: the workers below only read it
+            MoveUnlessRebuilt(actors, root);
+            var childIds = actors.ChildIds(root.Id);
+            for (var from = 0; from < (childIds?.Count ?? 0); from += batch)
+                moveBatches.Add((childIds, from, Math.Min(from + batch, childIds.Count)));
+        }
+        System.Threading.Tasks.Parallel.For(0, moveBatches.Count, MoveParallelism, i =>
+        {
+            var (childIds, from, to) = moveBatches[i];
+            var moved = 0;
+            for (var c = from; c < to; c++)
+                moved += MoveActorTree(actors, childIds[c], 1);
+            System.Threading.Interlocked.Add(ref movedRecordCount, moved);
+        });
+        slowMoveCount = slowMoves.Count;
+        foreach (var actor in slowMoves)
+            MoveSlowly(actors, actor);
+        actors.ClearMovedRoots();
+    }
+
+    private readonly List<(List<uint> ChildIds, int From, int To)> moveBatches = new();
+
+    // Actors with other changes are rebuilt from the dirty list; moving them here too would lose their previous position.
+    private int MoveUnlessRebuilt(SceneActors actors, SceneActor actor)
+    {
+        if (!actor.StateDirty || actor.OnlyMoved)
+            return MoveActor(actors, actor);
+        actor.AlsoMoved = true;
+        return 0;
+    }
+
+    // Returns the number of records moved.
+    private int MoveActorTree(SceneActors actors, uint id, int depth)
+    {
+        var actor = actors.Find(id);
+        if (actor == null || depth > 8)
+            return 0;
+        var moved = MoveUnlessRebuilt(actors, actor);
+        var childIds = actors.ChildIds(id);
+        if (childIds == null)
+            return moved;
+        foreach (var child in childIds)
+            moved += MoveActorTree(actors, child, depth + 1);
+        return moved;
+    }
+
+    private int MoveActor(SceneActors actors, SceneActor actor)
+    {
+        if (actor.Removed || !cachedByActor.TryGetValue(actor.Id, out var indices))
+            return 0;
+        foreach (var index in indices)
+        {
+            var cached = cachedActors[index];
+            if (cached.Dynamic && CanMoveRecord(cached, index))
+                continue;
+            lock (slowMoves)
+                slowMoves.Add(actor);
+            return 0;
+        }
+        foreach (var index in indices)
+            MoveRecord(actors, index);
+        return indices.Count;
+    }
+
+    // First frame of a movement, or a record that has to be rebuilt to move.
+    private void MoveSlowly(SceneActors actors, SceneActor actor)
+    {
+        if (!cachedByActor.TryGetValue(actor.Id, out var indices))
+            return;
+        foreach (var index in indices)
+        {
+            if (CanMoveRecord(cachedActors[index], index))
+                continue;
+            ApplyDirtyActor(actors, actor);
+            return;
+        }
+        foreach (var index in indices)
+        {
+            var cached = cachedActors[index];
+            if (!cached.Dynamic && !cached.Dead)
+                BecomeDynamic(cached, index, actorStates.Peek(index).Bounds);
+            MoveRecord(actors, index);
+        }
+    }
+
+    // Not instanced vegetation (bounds from the instances), characters (skinning), static groups or records never built.
+    private bool CanMoveRecord(CachedActor cached, int index)
+    {
+        ref readonly var state = ref actorStates.Peek(index);
+        return cached.StaticIndex < 0 && !cached.Deforms && (state.Flags & GpuSceneActor.GenericInstances) == 0 &&
+               (state.World0 != Vector4.Zero || state.World1 != Vector4.Zero);
+    }
+
+    // The transform-dependent part of BuildActorState. Once per frame: a second call would lose the previous position.
+    private void MoveRecord(SceneActors actors, int index)
+    {
+        var cached = cachedActors[index];
+        if (cached.Dead || cached.LastChangeFrame == frameIndex)
+            return;
+        cached.LastChangeFrame = frameIndex;
+        var actor = cached.Actor;
+        var world = BuildWorld(actors.GetWorldMatrix(actor), actor.Scale, renderOrigin);
+        actorWorlds[index] = world;
+        var localBounds = actor.HasInstances ? actor.LocalAabb ?? cached.Model.Bounds : cached.Model.GeometryBounds;
+        var center = Vector3.Transform(localBounds.Center, world);
+        ref var state = ref actorStates.Shared(index);
+        var world0 = new Vector4(world.M11, world.M21, world.M31, world.M41);
+        var world1 = new Vector4(world.M12, world.M22, world.M32, world.M42);
+        var world2 = new Vector4(world.M13, world.M23, world.M33, world.M43);
+        // After a render-origin shift the old rows are in the previous origin's space: no motion for that frame.
+        state.PrevWorld0 = rebasingOrigin ? world0 : state.World0;
+        state.PrevWorld1 = rebasingOrigin ? world1 : state.World1;
+        state.PrevWorld2 = rebasingOrigin ? world2 : state.World2;
+        state.World0 = world0;
+        state.World1 = world1;
+        state.World2 = world2;
+        // A rigid motion keeps the radius; it is computed again in case the matrix also scales.
+        state.Bounds = new Vector4(center, BoxRadius((localBounds.Max - localBounds.Min) * 0.5f, world));
+        state.Origin = new Vector4(world.Translation, actor.Scale);
+        state.Flags = state.Flags & ~GpuSceneActor.DemotePending | GpuSceneActor.Dynamic;
+    }
+
+    // Its old position is baked into the static shadow layers: rebuild them without it.
+    private void BecomeDynamic(CachedActor cached, int index, Vector4 oldBounds)
+    {
+        cached.Dynamic = true;
+        cached.DemotePendingMask = 0;
+        cached.DynamicSince = frameIndex;
+        cached.MoveEpisodes++;
+        dynamicCached.Add(index);
+        InvalidateStaticShadows(oldBounds);
+    }
+
+    private long flightLogTime;
+    private int flightFrames, flightLate, flightLateMax;
+    private double flightMs, flightSubtreeMs;
+
+    private void LogFlightStats(int processed, int late, double ms, double subtreeMs)
+    {
+        flightFrames++;
+        flightMs += ms;
+        flightSubtreeMs += subtreeMs;
+        if (late > 0)
+            flightLate++;
+        flightLateMax = Math.Max(flightLateMax, late);
+        if (Environment.TickCount64 - flightLogTime < 5000)
+            return;
+        flightLogTime = Environment.TickCount64;
+        RenderLog.Info($"Flight test: {processed:N0} moved actors applied in {flightMs / flightFrames:F2} ms per frame " +
+                       $"(workers {flightSubtreeMs / flightFrames:F2}; {slowMoveCount} one by one), " +
+                       $"frames with blocks left behind {flightLate} of {flightFrames} (most {flightLateMax:N0})");
+        flightFrames = flightLate = flightLateMax = 0;
+        flightMs = flightSubtreeMs = 0.0;
     }
 
     // The skinning pass runs before this: point cached skinned actors at their deformed vertex
@@ -2254,8 +2552,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
         foreach (var i in CollectionsMarshal.AsSpan(skinnedCached))
         {
             var cached = cachedActors[i];
-            if (cached.Dead)
-                continue;
+            if (cached.Dead || !cached.Deforms)
+                continue; // grid cells: BuildActorState already wrote everything
 
             var actor = cached.Actor;
             var stateIndex = (int)cached.LodStateIndex;
@@ -3644,57 +3942,161 @@ internal sealed unsafe partial class ModelPass : IDisposable
         var largest = 0f;
         var largestIndex = -1;
         var count = 0;
-        void Add(List<int> list, float scale, float margin)
+        var started = shadowStats ? Stopwatch.GetTimestamp() : 0;
+        PrepareShadowTileMath();
+        void Add(List<int> list, float scale, float margin, bool perInstance = false, bool animatedOnly = false)
         {
             foreach (var index in CollectionsMarshal.AsSpan(list))
             {
+                // Grid cells carry bone data too but are never animated (2026-12-17: 5,588 parked cells restored their
+                // tiles every frame).
+                if (animatedOnly && !cachedActors[index].Deforms)
+                    continue;
                 ref readonly var state = ref actorStates.Peek(index);
                 if (cachedActors[index].Dead || (state.Flags & GpuSceneActor.Visible) == 0)
                     continue;
                 var bounds = state.Bounds;
                 bounds.W = bounds.W * scale + margin;
-                AddShadowTiles(bounds);
                 count++;
+                // Plant groups span up to 2 km for a handful of plants: mark the plants, not the group.
+                if (perInstance && bounds.W > 50f && AddInstanceShadowTiles(index))
+                    continue;
+                AddShadowTiles(bounds);
                 if (bounds.W > largest)
                     (largest, largestIndex) = (bounds.W, index);
             }
         }
-        Add(dynamicCached, 1f, 0f);
+        if (dynamicCached.Count > 2048)
+            count = AddMovingShadowTiles();
+        else
+            Add(dynamicCached, 1f, 0f);
+        var moving = count;
         Add(demotePending, 1f, 0f);
-        Add(genericCasters, 1f, 0f);
-        Add(skinnedCached, 1.5f, 1f); // animated limbs can leave the bind-pose sphere
+        Add(genericCasters, 1f, 0f, perInstance: true);
+        var vegetation = count - moving;
+        Add(skinnedCached, 1.5f, 1f, animatedOnly: true); // animated limbs can leave the bind-pose sphere
         if (shadowStats)
-            shadowTileCasters = $"{count}, largest r={largest:F0} m " +
+            shadowTileCasters = $"{count} ({moving} moving of {dynamicCached.Count}, {vegetation} vegetation groups of " +
+                                $"{genericCasters.Count}, {count - moving - vegetation} skinned of {skinnedCached.Count}; " +
+                                $"{Stopwatch.GetElapsedTime(started).TotalMilliseconds:F3} ms CPU), largest r={largest:F0} m " +
                                 (largestIndex >= 0 ? Path.GetFileNameWithoutExtension(cachedActors[largestIndex].Model?.Name ?? "?") : "-");
     }
 
-    private void AddShadowTiles(Vector4 bounds)
+    // Light-space transform of all four cascades, one cascade per lane: ~6000 casters are tested every frame.
+    private Vector128<float> tileXx, tileXy, tileXz, tileXw, tileYx, tileYy, tileYz, tileYw, tileScaleX, tileScaleY;
+    private Vector3 tileOrigin;
+
+    private void PrepareShadowTileMath()
     {
-        var center = new Vector3(bounds.X, bounds.Y, bounds.Z) - (Vector3)(shadowCameraNow - renderOrigin);
-        for (var cascade = 0; cascade < ShadowMap.Count; cascade++)
-        {
-            ref readonly var m = ref shadowViewProjections[cascade];
-            var x = center.X * m.M11 + center.Y * m.M21 + center.Z * m.M31 + m.M41;
-            var y = center.X * m.M12 + center.Y * m.M22 + center.Z * m.M32 + m.M42;
-            var rx = bounds.W * new Vector3(m.M11, m.M21, m.M31).Length();
-            var ry = bounds.W * new Vector3(m.M12, m.M22, m.M32).Length();
-            if (!(MathF.Abs(x) <= 1.01f + rx && MathF.Abs(y) <= 1.01f + ry))
+        tileOrigin = (Vector3)(shadowCameraNow - renderOrigin);
+        var m = shadowViewProjections;
+        tileXx = Vector128.Create(m[0].M11, m[1].M11, m[2].M11, m[3].M11);
+        tileXy = Vector128.Create(m[0].M21, m[1].M21, m[2].M21, m[3].M21);
+        tileXz = Vector128.Create(m[0].M31, m[1].M31, m[2].M31, m[3].M31);
+        tileXw = Vector128.Create(m[0].M41, m[1].M41, m[2].M41, m[3].M41);
+        tileYx = Vector128.Create(m[0].M12, m[1].M12, m[2].M12, m[3].M12);
+        tileYy = Vector128.Create(m[0].M22, m[1].M22, m[2].M22, m[3].M22);
+        tileYz = Vector128.Create(m[0].M32, m[1].M32, m[2].M32, m[3].M32);
+        tileYw = Vector128.Create(m[0].M42, m[1].M42, m[2].M42, m[3].M42);
+        tileScaleX = Vector128.Sqrt(tileXx * tileXx + tileXy * tileXy + tileXz * tileXz);
+        tileScaleY = Vector128.Sqrt(tileYx * tileYx + tileYy * tileYy + tileYz * tileYz);
+    }
+
+    // A flying ship: its thousands of casters in parallel, one tile mask per worker.
+    private int AddMovingShadowTiles()
+    {
+        const int batch = 512;
+        var count = 0;
+        System.Threading.Tasks.Parallel.For(0, (dynamicCached.Count + batch - 1) / batch, MoveParallelism,
+            () => (Tiles: new uint[shadowTilesNow.Length], Count: 0),
+            (b, _, local) =>
             {
-                if (float.IsNaN(x + y + rx + ry)) // broken bounds: restore everything
-                    Array.Fill(shadowTilesNow, uint.MaxValue, cascade * ShadowTileCount, ShadowTileCount);
-                continue;
-            }
-            // NDC -> tiles, two texels of slack for rasterisation and rounding.
-            const float scale = ShadowTileCount * 0.5f;
-            const float slack = 2f / ShadowTileSize;
-            var x0 = (int)Math.Clamp((x - rx + 1f) * scale - slack, 0f, ShadowTileCount - 1);
-            var x1 = (int)Math.Clamp((x + rx + 1f) * scale + slack, 0f, ShadowTileCount - 1);
-            var y0 = (int)Math.Clamp((y - ry + 1f) * scale - slack, 0f, ShadowTileCount - 1);
-            var y1 = (int)Math.Clamp((y + ry + 1f) * scale + slack, 0f, ShadowTileCount - 1);
-            var bits = (uint.MaxValue >> (31 - (x1 - x0))) << x0;
-            for (var row = y0; row <= y1; row++)
-                shadowTilesNow[cascade * ShadowTileCount + row] |= bits;
+                for (var i = b * batch; i < Math.Min((b + 1) * batch, dynamicCached.Count); i++)
+                {
+                    var index = dynamicCached[i];
+                    ref readonly var state = ref actorStates.Peek(index);
+                    if ((state.Flags & GpuSceneActor.Visible) == 0 || cachedActors[index].Dead)
+                        continue;
+                    AddShadowTiles(state.Bounds, local.Tiles);
+                    local.Count++;
+                }
+                return local;
+            },
+            local =>
+            {
+                lock (shadowTilesNow)
+                {
+                    for (var i = 0; i < local.Tiles.Length; i++)
+                        shadowTilesNow[i] |= local.Tiles[i];
+                    count += local.Count;
+                }
+            });
+        return count;
+    }
+
+    private void AddShadowTiles(Vector4 bounds) => AddShadowTiles(bounds, shadowTilesNow);
+
+    private void AddShadowTiles(Vector4 bounds, uint[] target)
+    {
+        var cx = Vector128.Create(bounds.X - tileOrigin.X);
+        var cy = Vector128.Create(bounds.Y - tileOrigin.Y);
+        var cz = Vector128.Create(bounds.Z - tileOrigin.Z);
+        var x = cx * tileXx + cy * tileXy + cz * tileXz + tileXw;
+        var y = cx * tileYx + cy * tileYy + cz * tileYz + tileYw;
+        var rx = tileScaleX * bounds.W;
+        var ry = tileScaleY * bounds.W;
+        var edge = Vector128.Create(1.01f);
+        // "Not outside" instead of "inside": broken (NaN) bounds reach the loop below, which restores the whole cascade.
+        var outside = Vector128.GreaterThan(Vector128.Abs(x), edge + rx) | Vector128.GreaterThan(Vector128.Abs(y), edge + ry);
+        var bits4 = ~outside.ExtractMostSignificantBits() & 0xFu;
+        while (bits4 != 0)
+        {
+            var cascade = System.Numerics.BitOperations.TrailingZeroCount(bits4);
+            bits4 &= bits4 - 1;
+            MarkShadowTiles(target, cascade, x.GetElement(cascade), y.GetElement(cascade), rx.GetElement(cascade), ry.GetElement(cascade));
         }
+    }
+
+    private static void MarkShadowTiles(uint[] target, int cascade, float x, float y, float rx, float ry)
+    {
+        if (float.IsNaN(x + y + rx + ry))
+        {
+            Array.Fill(target, uint.MaxValue, cascade * ShadowTileCount, ShadowTileCount);
+            return;
+        }
+        // NDC -> tiles, two texels of slack for rasterisation and rounding.
+        const float scale = ShadowTileCount * 0.5f;
+        const float slack = 2f / ShadowTileSize;
+        var x0 = (int)Math.Clamp((x - rx + 1f) * scale - slack, 0f, ShadowTileCount - 1);
+        var x1 = (int)Math.Clamp((x + rx + 1f) * scale + slack, 0f, ShadowTileCount - 1);
+        var y0 = (int)Math.Clamp((y - ry + 1f) * scale - slack, 0f, ShadowTileCount - 1);
+        var y1 = (int)Math.Clamp((y + ry + 1f) * scale + slack, 0f, ShadowTileCount - 1);
+        var bits = (uint.MaxValue >> (31 - (x1 - x0))) << x0;
+        for (var row = y0; row <= y1; row++)
+            target[cascade * ShadowTileCount + row] |= bits;
+    }
+
+    // Marks every plant of a group with the sphere Scene/InstanceCull.slang uses. False: no CPU copy of the instances.
+    private bool AddInstanceShadowTiles(int index)
+    {
+        var cached = cachedActors[index];
+        var data = instanceBuffers.Get(cached.Actor.InstanceBufferId)?.GenericData;
+        var start = cached.SourceInstanceStart;
+        var end = start + cached.SourceInstanceCount;
+        if (data == null || cached.Model == null || start < 0 || end > data.Length)
+            return false;
+        var world = actorWorlds[index];
+        var bounds = cached.Model.Bounds;
+        var radius = (bounds.Max - bounds.Min).Length() * 0.5f * MathF.Max(cached.Actor.Scale, 1e-3f);
+        for (var k = start; k < end; k++)
+        {
+            if (!instanceBuffers.TryGetGenericInstanceMatrix(cached.Actor.InstanceBufferId, k, out var local))
+                return false;
+            var center = Vector3.Transform(Vector3.Transform(bounds.Center, local), world);
+            var scale = MathF.Max(local.Right.Length(), MathF.Max(local.Up.Length(), local.Backward.Length()));
+            AddShadowTiles(new Vector4(center, radius * scale));
+        }
+        return true;
     }
 
     // Tiles to restore in this cascade (now | last drawn) -> shadowTilesRestore; returns their number.
@@ -3820,6 +4222,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
     // per-cascade lists exist, otherwise the shadow buckets with the cascade mask.
     private unsafe void DrawShadowCasters(VkCommandBuffer commands, int cascade, int firstKind, int lastKind)
     {
+        if (GpuSceneDraws.ShadowCheckDry)
+            return;
         var api = context.Device.Api;
         var vp = Matrix.Transpose(shadowViewProjections[cascade]);
         var cascadeLists = gpuDraws.CascadeListsEnabled;
@@ -3927,6 +4331,8 @@ internal sealed unsafe partial class ModelPass : IDisposable
         }
     }
 
+    private static readonly bool debugGeometryOnly = Environment.GetEnvironmentVariable("VULKAN_DEBUG_GEOMETRY_ONLY") == "1";
+
     public int Record(VkCommandBuffer commands, SceneTargets targets, CameraState camera,
         MyNewLoddingSettings lodding, SceneActors actors, ulong frameConstants, out int culled,
         bool publishVisibility = true)
@@ -3940,7 +4346,11 @@ internal sealed unsafe partial class ModelPass : IDisposable
         VkPipeline boundPipeline = VkPipeline.Null;
 
         var viewport = new VkViewport(0, 0, targets.Extent.width, targets.Extent.height, 0, 1);
-        var scissor = new VkRect2D(0, 0, targets.Extent.width, targets.Extent.height);
+        // VULKAN_DEBUG_GEOMETRY_ONLY=1: shade one pixel, so the pass time is its geometry cost (broken picture, measuring only;
+        // the depth pre-pass is untouched, so culling and triangle counts stay as they are).
+        var scissor = debugGeometryOnly
+            ? new VkRect2D(0, 0, 1, 1)
+            : new VkRect2D(0, 0, targets.Extent.width, targets.Extent.height);
         api.vkCmdSetViewport(commands, 0, 1, &viewport);
         api.vkCmdSetScissor(commands, 0, 1, &scissor);
 
@@ -4299,10 +4709,12 @@ internal sealed unsafe partial class ModelPass : IDisposable
         if (TransparentOnGpu)
         {
             var viewportGpu = new VkViewport(0, 0, targets.Extent.width, targets.Extent.height, 0, 1);
-            var scissorGpu = new VkRect2D(0, 0, targets.Extent.width, targets.Extent.height);
+            var scissorGpu = debugGeometryOnly
+                ? new VkRect2D(0, 0, 1, 1)
+                : new VkRect2D(0, 0, targets.Extent.width, targets.Extent.height);
             context.Device.Api.vkCmdSetViewport(commands, 0, 1, &viewportGpu);
             context.Device.Api.vkCmdSetScissor(commands, 0, 1, &scissorGpu);
-            RecordTransparentGpu(commands, frameConstants);
+            RecordTransparentGpu(commands, frameConstants, targets.DepthReadOnlySlot);
             LastTransparentMs = 0;
             return 0;
         }
@@ -4381,6 +4793,7 @@ internal sealed unsafe partial class ModelPass : IDisposable
                 Vertices = draw.Vertices,
                 Instances = draw.Instances?.Buffer.DeviceAddress ?? 0,
                 InstanceStart = (uint)draw.InstanceStart,
+                DepthTexture = targets.DepthReadOnlySlot,
             };
 
             api.vkCmdPushConstants(commands, context.Bindless.PipelineLayout, VkShaderStageFlags.All,

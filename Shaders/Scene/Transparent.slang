@@ -68,7 +68,7 @@ struct PushConstants
     ModelVertex* vertices;
     CubeInstance* instances;
     uint instanceStart;
-    uint pad;
+    uint depthTexture;      // scene depth, readable while it is the read-only depth attachment
     TransparentDraw* draws; // GPU-driven path (vkCmdDrawIndexedIndirectCount); null = the direct per-draw fields
 };
 
@@ -201,10 +201,10 @@ float3 glassScreenSpaceReflection(float2 uv, float3 position, float3 normal, flo
     // Stock Glass/Pixel.hlsl reflects only the environment probe (AmbientSpecular); the screen-space hit follows the
     // optional SSR setting (post.z < 0 = off) like the opaque surfaces. Always on, it reflected nearby emissive
     // strips into ship windows with ragged screen-edge artifacts where vanilla's glass stays dark.
-    if (renderSettings[0].post.z < 0.0 || frame.sceneColor == 0 || frame.sceneDepth == 0 || gloss < 0.1)
+    if (renderSettings[0].post.z < 0.0 || frame.sceneColor == 0 || push.depthTexture == 0 || gloss < 0.1)
         return 0.0;
 
-    float depth = sampleTexture(frame.sceneDepth, SamplerSlot.PointClamp, uv).r;
+    float depth = sampleTexture(push.depthTexture, SamplerSlot.PointClamp, uv).r;
     if (depth <= 0.00001)
         return 0.0;
 
@@ -231,7 +231,7 @@ float3 glassScreenSpaceReflection(float2 uv, float3 position, float3 normal, flo
         if (any(hitUv < 0.0) || any(hitUv > 1.0))
             break;
 
-        float storedDepth = sampleTexture(frame.sceneDepth, SamplerSlot.PointClamp, hitUv).r;
+        float storedDepth = sampleTexture(push.depthTexture, SamplerSlot.PointClamp, hitUv).r;
         if (storedDepth <= 0.00001)
             break;
 
@@ -288,7 +288,11 @@ FragmentOutput fragmentMain(VertexOutput input)
     float fresnel = lerp(0.0, 1.0, f * material.params.y);
     // Prefer a screen-space hit (ship parts, blocks) over the skybox IBL when one exists.
     float hit;
-    float3 ssr = glassScreenSpaceReflection(input.uv, input.worldPosition, n, gloss, frame, hit);
+    // Screen position, not the pane's texture coordinates (until 2026-12-17 input.uv: wrong depth and edge fade).
+    uint depthWidth, depthHeight;
+    textures[NonUniformResourceIndex(push.depthTexture)].GetDimensions(depthWidth, depthHeight);
+    float2 screenUv = input.position.xy / float2(max(depthWidth, 1u), max(depthHeight, 1u));
+    float3 ssr = glassScreenSpaceReflection(screenUv, input.worldPosition, n, gloss, frame, hit);
     reflection = lerp(reflection, ssr, hit);
 #if defined(RAY_TRACING)
     // Ray-traced reflections setting on (rtReflections != 0): glass reflects the real scene (terrain, grids, trees

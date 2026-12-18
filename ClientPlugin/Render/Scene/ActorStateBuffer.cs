@@ -28,6 +28,13 @@ internal sealed class ActorStateBuffer
 
     public ref readonly GpuSceneActor Peek(int index) => ref data[index];
 
+    // For parallel writers (each record by one thread only): marks the record like the indexer.
+    public ref GpuSceneActor Shared(int index)
+    {
+        System.Threading.Interlocked.Or(ref dirty[index >> 6], 1UL << (index & 63));
+        return ref data[index];
+    }
+
     public void Resize(int capacity)
     {
         Array.Resize(ref data, capacity);

@@ -46,6 +46,15 @@ public enum RayTracedShadowQuality
     High,
 }
 
+public enum LightEmitterKind
+{
+    // The game's light position: the block's Offset in front of the fixture (stock look; shadows start in mid-air).
+    GameOffset,
+    // The glowing part of the light block's model is the emitter (position and shape); colour, intensity, range and
+    // falloff stay the game's.
+    Fixture,
+}
+
 public enum WeatherRenderingKind
 {
     // Unmodified stock rain/snow/hail is drawn by the plugin's own shader weather; everything else
@@ -74,6 +83,7 @@ public class Config : INotifyPropertyChanged
     private float screenScale = 4f;
     private float lightScale = 1f;
     private float suitLightScale = 1f;
+    private LightEmitterKind lightEmitters = LightEmitterKind.GameOffset;
     private float bloomScale = 1f;
     private float weatherFog = 0f;
     private WeatherRenderingKind weatherRendering = WeatherRenderingKind.Shader;
@@ -564,6 +574,13 @@ public class Config : INotifyPropertyChanged
     {
         get => suitLightScale;
         set => SetField(ref suitLightScale, value);
+    }
+
+    [Dropdown(label: "Light emitters", description: "Where the point light of a light block sits. Game offset: the vanilla position, the block's Offset setting in front of the lamp (ray-traced shadows then start in mid-air). Fixture: the glowing part of the lamp itself is the emitter, with its shape (soft shadows that start at the lamp; recessed lamps light less of the room). Colour, intensity, radius and falloff are always the block's own settings.")]
+    public LightEmitterKind LightEmitters
+    {
+        get => lightEmitters;
+        set => SetField(ref lightEmitters, value);
     }
 
     [Slider(0f, 4f, 0.05f, label: "Bloom", description: "Multiplier on the stock bloom of the world (its BloomMult and threshold): 1.0 matches the vanilla game, lower is subtler, higher glows more.")]

@@ -20,6 +20,7 @@ internal sealed unsafe class SvgfDenoiser : IDisposable
     private struct Push
     {
         public ulong Frame;
+        public ulong RawBuffer;
         public uint Raw;
         public uint Input;
         public uint History;
@@ -30,7 +31,8 @@ internal sealed unsafe class SvgfDenoiser : IDisposable
         public uint Step;
         public uint Iteration;
         public uint FinalPass;
-        public uint Pad;
+        public uint RawWidth;
+        public uint RawHeight;
         public float AlphaMin;
         public float SigmaLuma;
         public float MaxRadiance;
@@ -210,12 +212,14 @@ internal sealed unsafe class SvgfDenoiser : IDisposable
 
     private VkCommandBuffer frameLoopCommands;
 
-    // rawSlot: the noisy estimate (rgb), width x height, ShaderReadOnly. step: full-resolution pixels per texel (the
+    // rawSlot: the noisy estimate (rgb), width x height, ShaderReadOnly; or rawBuffer: the same as four half floats per texel
+    // in a buffer the fragment stage can read. step: full-resolution pixels per texel (the
     // texel's centre pixel is what the trace used). Returns false when nothing was recorded.
     public bool Record(VkCommandBuffer commands, FrameLoop frameLoop, SceneTargets targets, ulong frameConstants,
-        uint rawSlot, uint rawWidth, uint rawHeight, uint step, float alphaMin, float sigmaLuma, float maxRadiance)
+        uint rawSlot, uint rawWidth, uint rawHeight, uint step, float alphaMin, float sigmaLuma, float maxRadiance,
+        ulong rawBuffer = 0)
     {
-        if (frameConstants == 0 || rawSlot == 0 || targets.DepthLayout != VkImageLayout.ShaderReadOnlyOptimal ||
+        if (frameConstants == 0 || (rawSlot == 0 && rawBuffer == 0) || targets.DepthLayout != VkImageLayout.ShaderReadOnlyOptimal ||
             targets.GBufferLayout != VkImageLayout.ShaderReadOnlyOptimal)
             return false;
         frameLoopCommands = commands;
@@ -225,7 +229,10 @@ internal sealed unsafe class SvgfDenoiser : IDisposable
         var basePush = new Push
         {
             Frame = frameConstants,
+            RawBuffer = rawBuffer,
             Raw = rawSlot,
+            RawWidth = rawWidth,
+            RawHeight = rawHeight,
             Depth = targets.DepthSlot,
             GBuffer = targets.GBufferSlot,
             Step = step,

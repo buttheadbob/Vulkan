@@ -75,9 +75,72 @@ internal sealed unsafe class GpuProfiler : IDisposable
         Mark("start");
     }
 
+    // The frame goes on in another command buffer (FrameLoop async compute split).
+    public void Continue(VkCommandBuffer commandBuffer) => commands = commandBuffer;
+
+    // Names this frame's variant (in-run A/B): its frame time is also logged under that name.
+    private readonly string[] variants = new string[FrameLoop.FramesInFlight];
+    public void Variant(string name)
+    {
+        if (slot >= 0)
+            variants[slot] = name;
+    }
+
+    // Work on the async compute queue: its duration and its start relative to the frame's first mark. Not part of the total.
+    private readonly VkQueryPool[] asyncPools = new VkQueryPool[FrameLoop.FramesInFlight];
+    private readonly string[] asyncNames = new string[FrameLoop.FramesInFlight];
+
+    public void BeginAsync(VkCommandBuffer asyncCommands, string name)
+    {
+        if (slot < 0)
+            return;
+        if (asyncPools[slot].IsNull)
+        {
+            var info = new VkQueryPoolCreateInfo { queryType = VkQueryType.Timestamp, queryCount = 2 };
+            VkQueryPool pool;
+            context.Device.Api.vkCreateQueryPool(&info, null, &pool).CheckResult("vkCreateQueryPool (async compute)");
+            asyncPools[slot] = pool;
+        }
+        context.Device.Api.vkCmdResetQueryPool(asyncCommands, asyncPools[slot], 0, 2);
+        context.Device.Api.vkCmdWriteTimestamp2(asyncCommands, VkPipelineStageFlags2.AllCommands, asyncPools[slot], 0);
+        asyncNames[slot] = name;
+    }
+
+    public void EndAsync(VkCommandBuffer asyncCommands)
+    {
+        if (slot >= 0 && asyncNames[slot] != null)
+            context.Device.Api.vkCmdWriteTimestamp2(asyncCommands, VkPipelineStageFlags2.AllCommands, asyncPools[slot], 1);
+    }
+
+    private void CollectAsync(int frameSlot, ulong frameStart)
+    {
+        var name = asyncNames[frameSlot];
+        if (name == null)
+            return;
+        asyncNames[frameSlot] = null;
+        var results = stackalloc ulong[2];
+        if (!logging || context.Device.Api.vkGetQueryPoolResults(asyncPools[frameSlot], 0, 2, (nuint)(sizeof(ulong) * 2), results,
+                sizeof(ulong), VkQueryResultFlags.Bit64) != VkResult.Success)
+            return;
+        AddTotal($"[{name}]", (results[1] - results[0]) * periodMs);
+        AddTotal($"[{name}-starts-at]", ((double)results[0] - frameStart) * periodMs);
+    }
+
+    private void AddTotal(string name, double ms)
+    {
+        if (!totals.TryGetValue(name, out var total))
+            order.Add(name);
+        totals[name] = (total.Sum + ms, total.Count + 1);
+    }
+
+    // VULKAN_GPU_PROFILE_SKIP=<name,name>: leave these time stamps out (their time counts for the next mark), to see whether
+    // the stamps themselves change the timing of overlapping passes.
+    private static readonly string[] SkippedMarks =
+        Environment.GetEnvironmentVariable("VULKAN_GPU_PROFILE_SKIP") is { Length: > 0 } skipped ? skipped.Split(',') : null;
+
     public void Mark(string name)
     {
-        if (slot < 0 || counts[slot] >= MaxMarks)
+        if (slot < 0 || counts[slot] >= MaxMarks || (SkippedMarks != null && Array.IndexOf(SkippedMarks, name) >= 0))
             return;
         var index = counts[slot]++;
         names[slot][index] = name;
@@ -110,6 +173,10 @@ internal sealed unsafe class GpuProfiler : IDisposable
                 maxima[name] = ms;
         }
         var frameMs = (results[count - 1] - results[0]) * periodMs;
+        CollectAsync(frameSlot, results[0]);
+        if (logging && variants[frameSlot] != null)
+            AddTotal($"<total {variants[frameSlot]}>", frameMs);
+        variants[frameSlot] = null;
         smoothedFrameMs = CollectedFrames == 0 ? frameMs : smoothedFrameMs + (frameMs - smoothedFrameMs) * Alpha;
         CollectedFrames++;
         if (!logging)
@@ -154,6 +221,12 @@ internal sealed unsafe class GpuProfiler : IDisposable
 
     public void Dispose()
     {
+        foreach (var pool in asyncPools)
+        {
+            var handle = pool;
+            if (handle.IsNotNull)
+                context.Release(() => context.Device.Api.vkDestroyQueryPool(handle, null));
+        }
         foreach (var pool in pools)
         {
             var handle = pool;

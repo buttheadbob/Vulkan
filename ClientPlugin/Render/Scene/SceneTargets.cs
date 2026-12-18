@@ -83,6 +83,8 @@ internal sealed class SceneTargets : IDisposable
     public VkImageLayout RtShadowMaskHalfLayout = VkImageLayout.Undefined;
     public uint ColorSlot { get; private set; }
     public uint DepthSlot { get; private set; }
+    // The same depth in DepthReadOnlyOptimal: readable while it is also the (read-only) depth attachment.
+    public uint DepthReadOnlySlot { get; private set; }
     public uint GBufferSlot { get; private set; }
     public uint GBuffer2Slot { get; private set; }
     public uint OitAccumSlot { get; private set; }
@@ -198,6 +200,8 @@ internal sealed class SceneTargets : IDisposable
         context.Bindless.WriteTexture(ColorSlot, Color.View);
         DepthSlot = context.Bindless.AllocateTextureSlot();
         context.Bindless.WriteTexture(DepthSlot, Depth.View);
+        DepthReadOnlySlot = context.Bindless.AllocateTextureSlot();
+        context.Bindless.WriteTexture(DepthReadOnlySlot, Depth.View, VkImageLayout.DepthReadOnlyOptimal);
         GBufferSlot = context.Bindless.AllocateTextureSlot();
         context.Bindless.WriteTexture(GBufferSlot, GBuffer.View);
         GBuffer2Slot = context.Bindless.AllocateTextureSlot();
@@ -281,6 +285,7 @@ internal sealed class SceneTargets : IDisposable
         }
         context.Bindless.FreeTextureSlot(ColorSlot);
         context.Bindless.FreeTextureSlot(DepthSlot);
+        context.Bindless.FreeTextureSlot(DepthReadOnlySlot);
         context.Bindless.FreeTextureSlot(GBufferSlot);
         context.Bindless.FreeTextureSlot(GBuffer2Slot);
         context.Bindless.FreeTextureSlot(OitAccumSlot);

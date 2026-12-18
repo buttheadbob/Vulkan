@@ -21,8 +21,12 @@ internal sealed class RtGovernor
     }
 
     private const int FeatureCount = 5;
-    private static readonly string[] SegmentNames =
-        ["rt-shadow-mask", "rt-reflections", "rt-gi", "ssao", "volumetric"];
+    private static readonly string[][] SegmentNames = // the GpuProfiler marks of each feature
+        [[], [], ["rt-gi-denoise"], ["ssao-trace", "ssao-denoise"], ["volumetric"]];
+    // The shadow mask, the reflections and the GI trace run side by side (VulkanRender): only the sum of their marks means
+    // something. It is shared out by what the features cost on their own at Medium (ms at 4K, 2026-12-17).
+    private static readonly string[] GroupNames = ["rt-shadow-mask", "rt-reflections", "rt-gi-trace"];
+    private static readonly double[] GroupWeights = [0.4, 0.25, 1.0, 0.0, 0.0];
     private static readonly string[] DisplayNames =
         ["ray-traced shadows", "ray-traced reflections", "ray-traced GI", "ray-traced AO", "volumetric lighting"];
     // Ray-traced shadows never drop below Low (the shadow-map result stays); the others can switch off.
@@ -83,12 +87,21 @@ internal sealed class RtGovernor
     {
         var best = -1;
         var bestMs = 0.25; // ignore passes that cost next to nothing
+        var groupMs = 0.0;
+        foreach (var name in GroupNames)
+            groupMs += profiler.SmoothedMs(name);
+        var activeWeight = 0.0;
+        for (var i = 0; i < FeatureCount; i++)
+            if (Math.Min(configured[i], caps[i]) > 0)
+                activeWeight += GroupWeights[i];
         for (var i = 0; i < FeatureCount; i++)
         {
             var effective = Math.Min(configured[i], caps[i]);
             if (effective <= Floors[i])
                 continue;
-            var ms = profiler.SmoothedMs(SegmentNames[i]);
+            var ms = activeWeight > 0.0 ? groupMs * GroupWeights[i] / activeWeight : 0.0;
+            foreach (var name in SegmentNames[i])
+                ms += profiler.SmoothedMs(name);
             if (ms > bestMs)
             {
                 best = i;

@@ -208,17 +208,54 @@ float3 colorizeGray(float3 texel, float3 hsvmask, float coloring)
 
 struct VertexOutput
 {
+    float4 position;
+    float2 uv;
+    float3 normal;
+    float4 tangent;
+    float3 worldPosition;
+    float4 colorMaskHsv; // per draw / instance
+    uint drawIndex;
+    float4 previousClip; // TAA motion: the previous frame's clip position (unjittered), z unused
+};
+
+// What travels from the vertex to the fragment stage, packed into 5 slots instead of 8: every slot is exported per vertex.
+struct VertexPacket
+{
     float4 position : SV_Position;
-    float2 uv : TEXCOORD0;
-    float3 normal : TEXCOORD1;
+    float4 uvPrevious : TEXCOORD0;     // uv, previousClip.xy
+    float4 normalPrevious : TEXCOORD1; // normal, previousClip.w
     float4 tangent : TEXCOORD2;
     float3 worldPosition : TEXCOORD3;
-    nointerpolation float4 colorMaskHsv : TEXCOORD4;
-    nointerpolation uint drawIndex : TEXCOORD5;
-    // TAA motion: this frame's clip position (jittered) and the previous frame's (unjittered).
-    float4 currentClip : TEXCOORD6;
-    float4 previousClip : TEXCOORD7;
+    nointerpolation uint3 perDraw : TEXCOORD4; // colorMaskHsv as half floats, drawIndex
 };
+
+VertexPacket packVertex(VertexOutput v)
+{
+    VertexPacket p;
+    p.position = v.position;
+    p.uvPrevious = float4(v.uv, v.previousClip.xy);
+    p.normalPrevious = float4(v.normal, v.previousClip.w);
+    p.tangent = v.tangent;
+    p.worldPosition = v.worldPosition;
+    p.perDraw = uint3(f32tof16(v.colorMaskHsv.x) | (f32tof16(v.colorMaskHsv.y) << 16),
+                      f32tof16(v.colorMaskHsv.z) | (f32tof16(v.colorMaskHsv.w) << 16), v.drawIndex);
+    return p;
+}
+
+VertexOutput unpackVertex(VertexPacket p)
+{
+    VertexOutput v;
+    v.position = p.position;
+    v.uv = p.uvPrevious.xy;
+    v.normal = p.normalPrevious.xyz;
+    v.tangent = p.tangent;
+    v.worldPosition = p.worldPosition;
+    v.colorMaskHsv = float4(f16tof32(p.perDraw.x & 0xffffu), f16tof32(p.perDraw.x >> 16),
+                            f16tof32(p.perDraw.y & 0xffffu), f16tof32(p.perDraw.y >> 16));
+    v.drawIndex = p.perDraw.z;
+    v.previousClip = float4(p.uvPrevious.zw, 0.0, p.normalPrevious.w);
+    return v;
+}
 
 VertexOutput invalidVertexOutput()
 {
@@ -230,16 +267,15 @@ VertexOutput invalidVertexOutput()
     output.worldPosition = float3(0.0, 0.0, 0.0);
     output.colorMaskHsv = float4(0.0, 0.0, 0.0, 0.0);
     output.drawIndex = 0;
-    output.currentClip = float4(0.0, 0.0, 0.0, 1.0);
     output.previousClip = float4(0.0, 0.0, 0.0, 1.0);
     return output;
 }
 
 [shader("vertex")]
-VertexOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+VertexPacket vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
     uint drawIndex : SV_DrawIndex)
 {
-    return modelVertex(vertexId, instanceId, drawIndex);
+    return packVertex(modelVertex(vertexId, instanceId, drawIndex));
 }
 
 // Per-block occlusion: draw instance N is the N-th visible block of the phase's compacted list (null = all blocks).
@@ -400,7 +436,7 @@ void taskMain(uint3 threadId : SV_GroupThreadID, uint3 groupId : SV_GroupID, uin
 [numthreads(64, 1, 1)]
 [outputtopology("triangle")]
 void meshMain(uint3 threadId : SV_GroupThreadID, uint3 groupId : SV_GroupID,
-              in payload MeshletPayload payload, out vertices VertexOutput verts[64], out indices uint3 triangles[124])
+              in payload MeshletPayload payload, out vertices VertexPacket verts[64], out indices uint3 triangles[124])
 {
     uint* pool = (uint*)push.vertices;
     uint descriptor = payload.meshlets[groupId.x];
@@ -416,7 +452,7 @@ void meshMain(uint3 threadId : SV_GroupThreadID, uint3 groupId : SV_GroupID,
     SetMeshOutputCounts(vertexCount, triangleCount);
     uint lane = threadId.x;
     if (lane < vertexCount)
-        verts[lane] = modelVertex(pool[vertexOffset + lane], instance, drawIndex);
+        verts[lane] = packVertex(modelVertex(pool[vertexOffset + lane], instance, drawIndex));
     for (uint t = lane; t < triangleCount; t += 64u)
     {
         uint packed = pool[triangleOffset + t];
@@ -560,7 +596,6 @@ VertexOutput modelVertex(uint vertexId, uint instanceId, uint drawIndex)
                                  dot(previousPosition, push.frame.prevViewProj1),
                                  dot(previousPosition, push.frame.prevViewProj2),
                                  dot(previousPosition, push.frame.prevViewProj3));
-    float4 currentClip = clip;
 
     // MyRenderableComponent.ApplyDepthBias: added to clip z, before the perspective divide
     clip.z += material.depthBias * 1e-6;
@@ -577,7 +612,6 @@ VertexOutput modelVertex(uint vertexId, uint instanceId, uint drawIndex)
 
     VertexOutput output;
     output.position = clip;
-    output.currentClip = currentClip;
     output.previousClip = previousClip;
     output.uv = vertex.texcoord;
     output.normal = normalize(mul(normal, worldRotation));
@@ -764,7 +798,8 @@ ShadowVertexOutput shadowMain(uint vertexId : SV_VertexID, uint instanceId : SV_
 
 // Alpha-masked casters (DECAL_CUTOUT, fences, grilles) keep their cutout silhouette in the
 // shadow map instead of casting a full quad. Opaque casters still pay one fragment stage;
-// the branch only samples the alphamask for alpha-masked materials.
+// the branch only samples the alphamask for alpha-masked materials. (A separate pipeline without fragment stage for
+// them was measured 2026-12-17: no gain, 9.13 vs 9.09 ms in flight.)
 [shader("fragment")]
 void shadowFragment(ShadowVertexOutput input)
 {
@@ -800,23 +835,24 @@ FragmentOutput makeOutput(float4 color, float3 n, float gloss)
 // NDC motion of this fragment between the previous and the current frame, without the projection jitter.
 float2 motionVector(VertexOutput input)
 {
-    float2 current = input.currentClip.xy / max(input.currentClip.w, 1e-6) - push.frame.jitter.xy;
+    float2 current = input.position.xy * push.frame.pixelToNdc - 1.0 - push.frame.jitter.xy;
     float2 previous = input.previousClip.xy / max(input.previousClip.w, 1e-6);
     return current - previous;
 }
 
 [shader("fragment")]
-FragmentOutput fragmentMain(VertexOutput input)
+FragmentOutput fragmentMain(VertexPacket packet)
 {
-    return shadeFragment(input);
+    return shadeFragment(unpackVertex(packet));
 }
 
 // Depth pre-pass (ModelPass.RecordDepthPrepass): exactly the discards of shadeFragment (dither / hologram screen-door,
 // alpha mask with the same slot guard and cutoff), so the colour pass that follows with depth-equal shading sees the
 // same coverage. No other work: hidden fragments are never shaded afterwards.
 [shader("fragment")]
-void fragmentDepth(VertexOutput input)
+void fragmentDepth(VertexPacket packet)
 {
+    VertexOutput input = unpackVertex(packet);
     DrawMaterial material = push.drawData != nullptr
         ? push.drawData[input.drawIndex].material
         : *push.material;
@@ -843,7 +879,7 @@ void fragmentDepth(VertexOutput input)
 // Highlight mask (Render/Scene/HighlightPass.cs, stock MyHighlight): the outline colour from colorMaskHsv. Alpha
 // is stored as colour alpha + 1 so covered pixels are recognisable even when the colour's alpha is 0.
 [shader("fragment")]
-float4 fragmentHighlight(VertexOutput input) : SV_Target0
+float4 fragmentHighlight(VertexPacket packet) : SV_Target0
 {
     return float4(push.colorMaskHsv.rgb, push.colorMaskHsv.a + 1.0);
 }
@@ -857,9 +893,9 @@ struct ProbeFragmentOutput
 };
 
 [shader("fragment")]
-ProbeFragmentOutput fragmentProbe(VertexOutput input)
+ProbeFragmentOutput fragmentProbe(VertexPacket packet)
 {
-    FragmentOutput full = shadeFragment(input);
+    FragmentOutput full = shadeFragment(unpackVertex(packet));
     ProbeFragmentOutput output;
     output.color = full.color;
     output.gbuffer = full.gbuffer;

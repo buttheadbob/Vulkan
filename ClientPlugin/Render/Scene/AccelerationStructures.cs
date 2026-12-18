@@ -1191,7 +1191,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
 
     // Outside any rendering scope, after the main culling dispatch (the actor records are this frame's).
     public void RecordTlas(VkCommandBuffer commands, int frameSlot, ulong actors, uint actorCount, ulong blasTable,
-        uint capacity, VRageMath.Vector3 cameraFromOrigin, ulong cubeAges = 0, uint cubeAgeMax = 0)
+        uint capacity, VRageMath.Vector3 cameraFromOrigin, ulong cubeAges = 0, uint cubeAgeMax = 0, bool asyncQueue = false)
     {
         TlasAddress = 0;
         UploadGeometryInfos();
@@ -1247,7 +1247,8 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         api.vkCmdFillBuffer(commands, counter.Handle, 0, 64, 0);
         Barrier(commands, VkPipelineStageFlags2.Transfer, VkAccessFlags2.TransferWrite,
             VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderRead | VkAccessFlags2.ShaderWrite);
-        ProfileMark?.Invoke("tlas-clear");
+        if (!asyncQueue)
+            ProfileMark?.Invoke("tlas-clear");
 
         instancesPipeline = instancesPipeline != VkPipeline.Null ? instancesPipeline : CreateInstancesPipeline(ShaderBytecode.TlasInstances.InstancesMain);
         api.vkCmdBindPipeline(commands, VkPipelineBindPoint.Compute, instancesPipeline);
@@ -1282,7 +1283,8 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         api.vkCmdDispatchIndirect(commands, workBuffer.Handle, 0); // emit: one group per 64-instance chunk
         Barrier(commands, VkPipelineStageFlags2.ComputeShader, VkAccessFlags2.ShaderWrite,
             VkPipelineStageFlags2.AccelerationStructureBuildKHR, VkAccessFlags2.ShaderRead);
-        ProfileMark?.Invoke("tlas-emit");
+        if (!asyncQueue)
+            ProfileMark?.Invoke("tlas-emit");
 
         var instancesData = new VkAccelerationStructureGeometryInstancesDataKHR { arrayOfPointers = false };
         instancesData.data.deviceAddress = instanceBuffer.DeviceAddress;
@@ -1291,7 +1293,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         var buildInfo = new VkAccelerationStructureBuildGeometryInfoKHR
         {
             type = VkAccelerationStructureTypeKHR.TopLevel,
-            flags = VkBuildAccelerationStructureFlagsKHR.PreferFastTrace,
+            flags = TlasFlags,
             mode = VkBuildAccelerationStructureModeKHR.Build,
             geometryCount = 1,
             pGeometries = &geometry,
@@ -1303,9 +1305,11 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         var range = new VkAccelerationStructureBuildRangeInfoKHR { primitiveCount = instanceCapacity };
         var pRange = &range;
         api.vkCmdBuildAccelerationStructuresKHR(commands, 1, &buildInfo, &pRange);
-        Barrier(commands, VkPipelineStageFlags2.AccelerationStructureBuildKHR, VkAccessFlags2.AccelerationStructureWriteKHR,
-            VkPipelineStageFlags2.FragmentShader | VkPipelineStageFlags2.ComputeShader,
-            VkAccessFlags2.AccelerationStructureReadKHR);
+        // Async compute queue: the semaphore makes everything visible to the graphics queue (no fragment stage here).
+        if (!asyncQueue)
+            Barrier(commands, VkPipelineStageFlags2.AccelerationStructureBuildKHR, VkAccessFlags2.AccelerationStructureWriteKHR,
+                VkPipelineStageFlags2.FragmentShader | VkPipelineStageFlags2.ComputeShader,
+                VkAccessFlags2.AccelerationStructureReadKHR);
         counterWritten[frameSlot] = true;
         var addressInfo = new VkAccelerationStructureDeviceAddressInfoKHR { accelerationStructure = tlas };
         TlasAddress = api.vkGetAccelerationStructureDeviceAddressKHR(&addressInfo);
@@ -1326,6 +1330,12 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         if (lastDropped > 0 && Debug)
             RenderLog.Warning($"Ray tracing: TLAS capacity exceeded, {lastDropped} instances dropped");
     }
+
+    // VULKAN_TLAS_FAST_BUILD=1: build the TLAS for build speed instead of trace speed (comparison).
+    private static readonly VkBuildAccelerationStructureFlagsKHR TlasFlags =
+        Environment.GetEnvironmentVariable("VULKAN_TLAS_FAST_BUILD") == "1"
+            ? VkBuildAccelerationStructureFlagsKHR.PreferFastBuild
+            : VkBuildAccelerationStructureFlagsKHR.PreferFastTrace;
 
     private void EnsureTlas(uint capacity)
     {
@@ -1358,7 +1368,7 @@ internal sealed unsafe class AccelerationStructures : IDisposable
         var buildInfo = new VkAccelerationStructureBuildGeometryInfoKHR
         {
             type = VkAccelerationStructureTypeKHR.TopLevel,
-            flags = VkBuildAccelerationStructureFlagsKHR.PreferFastTrace,
+            flags = TlasFlags,
             mode = VkBuildAccelerationStructureModeKHR.Build,
             geometryCount = 1,
             pGeometries = &geometry,
